@@ -19,6 +19,7 @@ import {
   RoomConfig,
   SceneBackdropTheme,
   ScrewType,
+  SectionPlaneState,
   StudioLighting,
 } from '../types/furniture';
 import { MaterialLibrary } from '../engine/materials';
@@ -144,6 +145,12 @@ interface Viewport3DProps {
   fitPickActive?: boolean;
   fitPickSourcePartId?: string | null;
   onPickFitTarget?: (targetPartId: string, faceNormal: [number, number, number]) => void;
+  sectionPlane?: SectionPlaneState;
+  p2pMoveActive?: boolean;
+  p2pAnchorMm?: [number, number, number] | null;
+  onPickP2PPoint?: (worldMm: [number, number, number]) => void;
+  roofTrimPickActive?: boolean;
+  onPickRoofTrimPart?: (roofPartId: string) => void;
 }
 
 const _vec3A = new THREE.Vector3();
@@ -764,6 +771,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       resizeHandlesRoot: THREE.Group;
       measureRoot: THREE.Group;
       measureLiveRoot: THREE.Group;
+      p2pLiveRoot: THREE.Group;
+      sectionFrameRoot: THREE.Group;
+      clipPlane: THREE.Plane;
       partNodes: Map<string, THREE.Group>;
       partBasePos: Map<string, THREE.Vector3>;
       partBaseQuat: Map<string, THREE.Quaternion>;
@@ -890,12 +900,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const prevJointsVis = rt.jointZonesRoot.visible;
         const prevResizeVis = rt.resizeHandlesRoot.visible;
         const prevMeasureLiveVis = rt.measureLiveRoot.visible;
+        const prevP2PVis = rt.p2pLiveRoot.visible;
+        const prevSectionFrameVis = rt.sectionFrameRoot.visible;
         if (helper) helper.visible = false;
         rt.screwPreview.visible = false;
         rt.guidesRoot.visible = false;
         rt.jointZonesRoot.visible = false;
         rt.resizeHandlesRoot.visible = false;
         rt.measureLiveRoot.visible = false;
+        rt.p2pLiveRoot.visible = false;
+        rt.sectionFrameRoot.visible = false;
 
         let dataUrl: string | null = null;
         if (options?.highRes) {
@@ -927,6 +941,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.jointZonesRoot.visible = prevJointsVis;
         rt.resizeHandlesRoot.visible = prevResizeVis;
         rt.measureLiveRoot.visible = prevMeasureLiveVis;
+        rt.p2pLiveRoot.visible = prevP2PVis;
+        rt.sectionFrameRoot.visible = prevSectionFrameVis;
         rt.requestRender();
         return dataUrl;
       },
@@ -950,6 +966,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.localClippingEnabled = true;
       renderer.domElement.style.display = 'block';
       renderer.domElement.style.width = '100%';
       renderer.domElement.style.height = '100%';
@@ -1144,6 +1161,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       const measureLiveRoot = new THREE.Group();
       scene.add(measureLiveRoot);
+
+      const p2pLiveRoot = new THREE.Group();
+      scene.add(p2pLiveRoot);
+
+      const sectionFrameRoot = new THREE.Group();
+      scene.add(sectionFrameRoot);
+
+      const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
 
       // Screw placement hover preview marker (dynamically tinted Green=OK / Red=Invalid)
       const screwPreview = new THREE.Group();
@@ -1720,6 +1745,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         resizeHandlesRoot,
         measureRoot,
         measureLiveRoot,
+        p2pLiveRoot,
+        sectionFrameRoot,
+        clipPlane,
         partNodes,
         partBasePos,
         partBaseQuat,
@@ -2436,6 +2464,48 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           }
         }
 
+        // Live 3D Point-to-Point Move CAD OSNAP hover reticle & rubber-band A->B vector
+        if (propsRef.current.p2pMoveActive) {
+          const now = performance.now();
+          if (now - lastMoveRaycast < 24) return;
+          lastMoveRaycast = now;
+
+          const snap = pickMeasureSnap(e.clientX, e.clientY);
+          disposeObjectTree(p2pLiveRoot);
+          p2pLiveRoot.clear();
+
+          const anchor = propsRef.current.p2pAnchorMm;
+          if (anchor) {
+            p2pLiveRoot.add(buildSnapReticle(anchor, '#10B981', 'corner'));
+          }
+          if (snap) {
+            p2pLiveRoot.add(buildSnapReticle(snap.pointMm, anchor ? '#38BDF8' : '#F59E0B', snap.kind));
+            if (anchor) {
+              const lineGeo = new THREE.BufferGeometry().setFromPoints([
+                new THREE.Vector3(anchor[0] * MM_TO_M, anchor[1] * MM_TO_M, anchor[2] * MM_TO_M),
+                new THREE.Vector3(
+                  snap.pointMm[0] * MM_TO_M,
+                  snap.pointMm[1] * MM_TO_M,
+                  snap.pointMm[2] * MM_TO_M
+                ),
+              ]);
+              const lineMat = new THREE.LineDashedMaterial({
+                color: '#38BDF8',
+                dashSize: 0.025,
+                gapSize: 0.015,
+                depthTest: false,
+              });
+              const line = new THREE.Line(lineGeo, lineMat);
+              line.computeLineDistances();
+              line.renderOrder = 999;
+              p2pLiveRoot.add(line);
+            }
+          }
+          renderer.domElement.style.cursor = 'crosshair';
+          requestRender();
+          return;
+        }
+
         // Live 3D Tape Measure preview cursor & rubber-band segment with OSNAP reticle
         if (propsRef.current.tool === 'measure') {
           const now = performance.now();
@@ -2778,6 +2848,28 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           return null;
         };
 
+        // Interactive 3D Point-to-Point Move Pick Mode (Anchor A -> Target B)
+        if (propsRef.current.p2pMoveActive && propsRef.current.onPickP2PPoint) {
+          const snap = pickMeasureSnap(e.clientX, e.clientY);
+          if (snap) {
+            propsRef.current.onPickP2PPoint(snap.pointMm);
+          }
+          return;
+        }
+
+        // Interactive 3D Roof-Plane Trim Pick Mode: click roof slope/board to trim selected columns/walls to it
+        if (propsRef.current.roofTrimPickActive && propsRef.current.onPickRoofTrimPart) {
+          const targets = collectRaycastTargets();
+          const hits = raycaster.intersectObjects(targets, true);
+          for (const h of hits) {
+            const { partId } = resolveHitIds(h.object);
+            if (!partId) continue;
+            propsRef.current.onPickRoofTrimPart(partId);
+            return;
+          }
+          return;
+        }
+
         // Interactive 3D Fit-Target Pick Mode: click ANY part/wall anywhere on screen to fit selected part to it!
         if (propsRef.current.fitPickActive && propsRef.current.onPickFitTarget) {
           const targets = collectRaycastTargets();
@@ -3091,6 +3183,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         disposeObjectTree(resizeHandlesRoot);
         disposeObjectTree(measureRoot);
         disposeObjectTree(measureLiveRoot);
+        disposeObjectTree(p2pLiveRoot);
+        disposeObjectTree(sectionFrameRoot);
         materials.dispose();
         floorGeo.dispose();
         floorMat.dispose();
@@ -4080,6 +4174,134 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       if (!rt) return;
       rt.setProjection(props.cameraProjection ?? 'perspective');
     }, [props.cameraProjection]);
+
+    // Sync Point-to-Point Move anchor marker & clear when deactivated
+    useEffect(() => {
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      disposeObjectTree(rt.p2pLiveRoot);
+      rt.p2pLiveRoot.clear();
+      if (props.p2pMoveActive && props.p2pAnchorMm) {
+        rt.p2pLiveRoot.add(buildSnapReticle(props.p2pAnchorMm, '#10B981', 'corner'));
+      }
+      if (!props.p2pMoveActive && !props.roofTrimPickActive && !props.fitPickActive) {
+        rt.renderer.domElement.style.cursor = '';
+      } else if (props.roofTrimPickActive || props.fitPickActive) {
+        rt.renderer.domElement.style.cursor = 'crosshair';
+      }
+      rt.requestRender();
+    }, [props.p2pMoveActive, props.p2pAnchorMm, props.roofTrimPickActive, props.fitPickActive]);
+
+    // Sync Live 3D Section Plane clipping (X / Y / Z) across parts & room meshes + visual cutting frame
+    useEffect(() => {
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      const sp = props.sectionPlane;
+      disposeObjectTree(rt.sectionFrameRoot);
+      rt.sectionFrameRoot.clear();
+
+      const applyClippingToTree = (root: THREE.Object3D, planes: THREE.Plane[] | null) => {
+        root.traverse((obj) => {
+          if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments || obj instanceof THREE.Line) {
+            const mat = obj.material;
+            if (Array.isArray(mat)) {
+              for (const m of mat) {
+                if (m && 'clippingPlanes' in m) {
+                  m.clippingPlanes = planes;
+                  m.clipShadows = Boolean(planes && planes.length > 0);
+                  m.needsUpdate = true;
+                }
+              }
+            } else if (mat && 'clippingPlanes' in mat) {
+              mat.clippingPlanes = planes;
+              mat.clipShadows = Boolean(planes && planes.length > 0);
+              mat.needsUpdate = true;
+            }
+          }
+        });
+      };
+
+      if (!sp || !sp.enabled) {
+        applyClippingToTree(rt.partsRoot, null);
+        applyClippingToTree(rt.roomRoot, null);
+        rt.requestRender();
+        return;
+      }
+
+      const offsetM = sp.offsetMm * MM_TO_M;
+      const dirSign = sp.invert ? 1 : -1;
+      if (sp.axis === 'x') {
+        rt.clipPlane.set(new THREE.Vector3(dirSign, 0, 0), -dirSign * offsetM);
+      } else if (sp.axis === 'y') {
+        rt.clipPlane.set(new THREE.Vector3(0, dirSign, 0), -dirSign * offsetM);
+      } else {
+        rt.clipPlane.set(new THREE.Vector3(0, 0, dirSign), -dirSign * offsetM);
+      }
+
+      const planes = [rt.clipPlane];
+      applyClippingToTree(rt.partsRoot, planes);
+      applyClippingToTree(rt.roomRoot, planes);
+
+      // Build subtle translucent amber section plane frame spanning project bounds
+      rt.partsRoot.updateWorldMatrix(true, true);
+      const box = new THREE.Box3();
+      if (rt.partsRoot.children.length > 0) {
+        box.setFromObject(rt.partsRoot);
+      } else {
+        box.set(new THREE.Vector3(-0.6, 0, -0.4), new THREE.Vector3(0.6, 1.2, 0.4));
+      }
+      box.expandByScalar(0.18);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+
+      let planeW = Math.max(0.8, size.x);
+      let planeH = Math.max(0.8, size.y);
+      if (sp.axis === 'x') {
+        planeW = Math.max(0.8, size.z);
+        planeH = Math.max(0.8, size.y);
+      } else if (sp.axis === 'y') {
+        planeW = Math.max(0.8, size.x);
+        planeH = Math.max(0.8, size.z);
+      }
+
+      const quadGeo = new THREE.PlaneGeometry(planeW, planeH);
+      const quadMat = new THREE.MeshBasicMaterial({
+        color: '#F59E0B',
+        transparent: true,
+        opacity: 0.08,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const quadMesh = new THREE.Mesh(quadGeo, quadMat);
+
+      const borderGeo = new THREE.EdgesGeometry(quadGeo);
+      const borderMat = new THREE.LineBasicMaterial({
+        color: '#F59E0B',
+        transparent: true,
+        opacity: 0.85,
+      });
+      const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+
+      const frameGrp = new THREE.Group();
+      frameGrp.add(quadMesh, borderLines);
+      if (sp.axis === 'x') {
+        frameGrp.rotation.y = Math.PI / 2;
+        frameGrp.position.set(offsetM, center.y, center.z);
+      } else if (sp.axis === 'y') {
+        frameGrp.rotation.x = Math.PI / 2;
+        frameGrp.position.set(center.x, offsetM, center.z);
+      } else {
+        frameGrp.position.set(center.x, center.y, offsetM);
+      }
+      rt.sectionFrameRoot.add(frameGrp);
+      rt.requestRender();
+    }, [
+      props.sectionPlane,
+      props.parts,
+      props.room,
+      props.materialsVersion,
+      props.xrayMode,
+    ]);
 
     return (
       <div className="relative w-full h-full overflow-hidden">

@@ -62,8 +62,10 @@ import {
   type DoorSwingCollision,
   type FastenerAudit,
   type FitSpaceAxisMode,
+  type CarpentryJoineryActionMode,
   type ShelfDeflectionAudit,
 } from '../engine/carpentry';
+import type { CarpentryJoineryKind, CarpentryJoineryOp } from '../types/furniture';
 
 type InspectorTab = 'dimensions' | 'material' | 'machining' | 'hardware';
 
@@ -132,6 +134,29 @@ interface InspectorDrawerProps {
   canFlipLastFitSide?: boolean;
   onMergeCountertops?: () => void;
   onSyncApplianceCutouts?: () => void;
+  onLinearArray?: (options: {
+    axis: 'x' | 'y' | 'z';
+    count: number;
+    mode: 'gap' | 'span';
+    gapOrSpanMm: number;
+    direction: 1 | -1;
+    groupResult: boolean;
+  }) => void;
+  onGenerateWallCladding?: (
+    partId: string,
+    options: {
+      orientation: 'horizontal' | 'vertical';
+      boardWidthMm: number;
+      thicknessMm: number;
+      gapMm: number;
+      materialId: MaterialId;
+      side: 1 | -1;
+    }
+  ) => void;
+  onMirrorGroup?: (axis: 'x' | 'z', asDuplicate: boolean) => void;
+  onStartP2PMove?: () => void;
+  onStartRoofTrimPick?: () => void;
+  onApplyCarpentryJoinery?: (mode: CarpentryJoineryActionMode) => void;
 }
 
 const THICKNESS_PRESETS = [6, 12, 16, 18, 22, 38];
@@ -254,6 +279,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   canFlipLastFitSide,
   onMergeCountertops,
   onSyncApplianceCutouts,
+  onLinearArray,
+  onGenerateWallCladding,
+  onMirrorGroup,
+  onStartP2PMove,
+  onStartRoofTrimPick,
+  onApplyCarpentryJoinery,
 }) => {
   const textureFileRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>('dimensions');
@@ -268,6 +299,22 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
   const [shelfCopies, setShelfCopies] = useState(3);
   const [shelfSpanMm, setShelfSpanMm] = useState(1100);
+  const [arrAxis, setArrAxis] = useState<'x' | 'y' | 'z'>('x');
+  const [arrCount, setArrCount] = useState<number>(4);
+  const [arrMode, setArrMode] = useState<'gap' | 'span'>('gap');
+  const [arrValMm, setArrValMm] = useState<number>(60);
+  const [arrDir, setArrDir] = useState<1 | -1>(1);
+  const [arrGroup, setArrGroup] = useState<boolean>(true);
+  const [cladOrient, setCladOrient] = useState<'horizontal' | 'vertical'>('horizontal');
+  const [cladBoardW, setCladBoardW] = useState<number>(120);
+  const [cladThick, setCladThick] = useState<number>(18);
+  const [cladGap, setCladGap] = useState<number>(3);
+  const [cladMat, setCladMat] = useState<MaterialId>('pine_wood');
+  const [cladSide, setCladSide] = useState<1 | -1>(1);
+  const [newJoinKind, setNewJoinKind] = useState<CarpentryJoineryKind>('half_lap');
+  const [newJoinEnd, setNewJoinEnd] = useState<'start' | 'end'>('start');
+  const [newJoinLen, setNewJoinLen] = useState<number>(50);
+  const [newJoinDepth, setNewJoinDepth] = useState<number>(22);
   const [newCutShape, setNewCutShape] = useState<PartCutout['shape']>('arch');
   const [newCutArchStyle, setNewCutArchStyle] = useState<ArchCutoutStyle>('semicircle');
   const [newCutOpenEdge, setNewCutOpenEdge] = useState<CutoutOpenEdge>('bottom');
@@ -1028,6 +1075,162 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     Wszystko ({allParts.filter((p) => !p.hidden).length})
                   </button>
                 </div>
+              </div>
+
+              {/* Group / Multi-Selection CAD Actions: Mirror, P2P Move, Roof Trim, Joinery, Array */}
+              <div className="space-y-3 border-t border-zinc-800/80 pt-3">
+                <h3 className="text-xs font-semibold text-zinc-200">
+                  Operacje CAD na zaznaczeniu ({selectedParts.length} elem.)
+                </h3>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {onMirrorGroup && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onMirrorGroup('x', true)}
+                        className="flex min-h-[34px] items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 text-[11px] font-medium text-zinc-200 hover:border-amber-500/50 hover:text-amber-200 cursor-pointer"
+                      >
+                        <FlipHorizontal2 className="h-3.5 w-3.5 text-amber-400" />
+                        <span>Lustro X (kopia)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onMirrorGroup('z', true)}
+                        className="flex min-h-[34px] items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 text-[11px] font-medium text-zinc-200 hover:border-amber-500/50 hover:text-amber-200 cursor-pointer"
+                      >
+                        <FlipHorizontal2 className="h-3.5 w-3.5 text-sky-400" />
+                        <span>Lustro Z (kopia)</span>
+                      </button>
+                    </>
+                  )}
+                  {onStartP2PMove && (
+                    <button
+                      type="button"
+                      onClick={onStartP2PMove}
+                      className="flex min-h-[34px] items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/12 px-2 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/22 cursor-pointer"
+                    >
+                      <span>Przesuń pkt→pkt</span>
+                    </button>
+                  )}
+                  {onStartRoofTrimPick && (
+                    <button
+                      type="button"
+                      onClick={onStartRoofTrimPick}
+                      className="flex min-h-[34px] items-center justify-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/12 px-2 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/22 cursor-pointer"
+                    >
+                      <span>Przytnij do dachu</span>
+                    </button>
+                  )}
+                </div>
+
+                {selectedParts.length === 2 && onApplyCarpentryJoinery && (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-950/15 p-2.5 space-y-2">
+                    <div className="text-[11px] font-semibold text-amber-200">
+                      Połączenie ciesielskie i złącza 3D (2 zaznaczone)
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onApplyCarpentryJoinery('half_lap')}
+                        className="min-h-[32px] rounded-lg border border-amber-500/40 bg-zinc-900 px-2 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                      >
+                        Nakładka (Half-Lap)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onApplyCarpentryJoinery('mortise_tenon')}
+                        className="min-h-[32px] rounded-lg border border-amber-500/40 bg-zinc-900 px-2 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                      >
+                        Czop + Gniazdo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onApplyCarpentryJoinery('angle_bracket_90')}
+                        className="min-h-[32px] rounded-lg border border-emerald-500/40 bg-zinc-900 px-2 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                      >
+                        + Kątownik 90°
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onApplyCarpentryJoinery('joist_hanger')}
+                        className="min-h-[32px] rounded-lg border border-emerald-500/40 bg-zinc-900 px-2 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                      >
+                        + Wieszak belki
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onApplyCarpentryJoinery('nail_plate')}
+                        className="col-span-2 min-h-[32px] rounded-lg border border-emerald-500/40 bg-zinc-900 px-2 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                      >
+                        + Płytka łącznikowa perforowana
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {onLinearArray && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5 space-y-2">
+                    <div className="text-[11px] font-semibold text-zinc-200">
+                      Szyk liniowy (powiel całą grupę / zestaw)
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['x', 'y', 'z'] as const).map((ax) => (
+                        <button
+                          key={ax}
+                          type="button"
+                          onClick={() => setArrAxis(ax)}
+                          className={`min-h-[28px] rounded-md text-[11px] font-mono-num uppercase font-semibold cursor-pointer ${
+                            arrAxis === ax ? 'bg-amber-500 text-zinc-950' : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                          }`}
+                        >
+                          Oś {ax}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <label>
+                        <span className="text-[10px] text-zinc-400">Liczba szt. (łącznie)</span>
+                        <NumericInput
+                          min={2}
+                          max={40}
+                          step={1}
+                          value={arrCount}
+                          onChange={setArrCount}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                      <label>
+                        <span className="text-[10px] text-zinc-400">
+                          {arrMode === 'gap' ? 'Przerwa [mm]' : 'Rozpiętość [mm]'}
+                        </span>
+                        <NumericInput
+                          min={0}
+                          max={6000}
+                          step={10}
+                          value={arrValMm}
+                          onChange={setArrValMm}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onLinearArray({
+                          axis: arrAxis,
+                          count: arrCount,
+                          mode: arrMode,
+                          gapOrSpanMm: arrValMm,
+                          direction: arrDir,
+                          groupResult: arrGroup,
+                        })
+                      }
+                      className="w-full min-h-[34px] rounded-lg bg-amber-500 text-xs font-semibold text-zinc-950 hover:bg-amber-400 cursor-pointer"
+                    >
+                      Utwórz szyk ({arrCount}×)
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1859,6 +2062,290 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Stock Cutting Mode (Auto / 2D Sheet / 1D Linear Bar) */}
+                <div className="space-y-1.5 border-t border-zinc-800/80 pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-zinc-300">Tryb rozkroju</span>
+                    <span className="text-[10px] text-zinc-500">Arkusz 2D vs Sztanga 1D</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-1 border border-zinc-800">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto' },
+                        { id: 'sheet', label: 'Płyta 2D' },
+                        { id: 'linear', label: 'Sztanga 1D' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdatePart(part.id, {
+                            stockMode: m.id === 'auto' ? undefined : m.id,
+                          })
+                        }
+                        className={`min-h-[28px] rounded-md text-[11px] font-medium cursor-pointer ${
+                          (part.stockMode ?? 'auto') === m.id
+                            ? 'bg-amber-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Linear Array Generator (Szyk liniowy: sztachety, krokwie, lamele, szczeble) */}
+                {onLinearArray && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-zinc-200">
+                        Szyk liniowy (lamele, krokwie, słupki)
+                      </span>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setArrMode('gap')}
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                            arrMode === 'gap' ? 'bg-sky-500 text-zinc-950 font-semibold' : 'bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          Przerwa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setArrMode('span')}
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                            arrMode === 'span' ? 'bg-sky-500 text-zinc-950 font-semibold' : 'bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          Rozpiętość
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(['x', 'y', 'z'] as const).map((ax) => (
+                        <button
+                          key={ax}
+                          type="button"
+                          onClick={() => setArrAxis(ax)}
+                          className={`min-h-[28px] rounded-md text-[11px] font-mono-num uppercase font-semibold cursor-pointer ${
+                            arrAxis === ax ? 'bg-amber-500 text-zinc-950' : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                          }`}
+                        >
+                          {ax}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setArrDir(1)}
+                        className={`min-h-[28px] rounded-md text-[11px] font-mono-num cursor-pointer ${
+                          arrDir === 1 ? 'bg-zinc-700 text-white font-semibold' : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                        }`}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setArrDir(-1)}
+                        className={`min-h-[28px] rounded-md text-[11px] font-mono-num cursor-pointer ${
+                          arrDir === -1 ? 'bg-zinc-700 text-white font-semibold' : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                        }`}
+                      >
+                        −
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <label>
+                        <span className="text-[10px] text-zinc-400">Łącznie szt.</span>
+                        <NumericInput
+                          min={2}
+                          max={40}
+                          step={1}
+                          value={arrCount}
+                          onChange={setArrCount}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                      <label>
+                        <span className="text-[10px] text-zinc-400">
+                          {arrMode === 'gap' ? 'Przerwa [mm]' : 'Cały zakres [mm]'}
+                        </span>
+                        <NumericInput
+                          min={0}
+                          max={6000}
+                          step={10}
+                          value={arrValMm}
+                          onChange={setArrValMm}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={arrGroup}
+                          onChange={(e) => setArrGroup(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-amber-500"
+                        />
+                        <span>Połącz w grupę</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onLinearArray({
+                            axis: arrAxis,
+                            count: arrCount,
+                            mode: arrMode,
+                            gapOrSpanMm: arrValMm,
+                            direction: arrDir,
+                            groupResult: arrGroup,
+                          })
+                        }
+                        className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 cursor-pointer"
+                      >
+                        Powiel ({arrCount}×)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Automatic Wall Cladding / Slats Generator */}
+                {onGenerateWallCladding && part.kind !== 'appliance' && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5 space-y-2">
+                    <div className="text-xs font-semibold text-zinc-200">
+                      Obicie deskami / lamelami tej powierzchni
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setCladOrient('horizontal')}
+                        className={`min-h-[28px] rounded-md text-[11px] font-medium cursor-pointer ${
+                          cladOrient === 'horizontal'
+                            ? 'bg-sky-500 text-zinc-950 font-semibold'
+                            : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                        }`}
+                      >
+                        Deski poziomo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCladOrient('vertical')}
+                        className={`min-h-[28px] rounded-md text-[11px] font-medium cursor-pointer ${
+                          cladOrient === 'vertical'
+                            ? 'bg-sky-500 text-zinc-950 font-semibold'
+                            : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                        }`}
+                      >
+                        Lamele pionowo
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <label>
+                        <span className="text-[10px] text-zinc-400">Szer. deski</span>
+                        <NumericInput
+                          min={20}
+                          max={300}
+                          step={10}
+                          value={cladBoardW}
+                          onChange={setCladBoardW}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                      <label>
+                        <span className="text-[10px] text-zinc-400">Grub. [mm]</span>
+                        <NumericInput
+                          min={8}
+                          max={40}
+                          step={2}
+                          value={cladThick}
+                          onChange={setCladThick}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                      <label>
+                        <span className="text-[10px] text-zinc-400">Szpara [mm]</span>
+                        <NumericInput
+                          min={0}
+                          max={80}
+                          step={1}
+                          value={cladGap}
+                          onChange={setCladGap}
+                          className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-xs font-mono-num text-white"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={cladMat}
+                        onChange={(e) => setCladMat(e.target.value as MaterialId)}
+                        className="flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-white"
+                      >
+                        {MATERIAL_CATALOG.filter(
+                          (m) =>
+                            m.category === 'Budowa i ogród' ||
+                            m.category === 'Płyty konstrukcyjne' ||
+                            m.category === 'Płyty meblowe'
+                        ).map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.shortName}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setCladSide((s) => (s === 1 ? -1 : 1))}
+                        className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] font-mono-num text-zinc-300 cursor-pointer"
+                        title="Zmień stronę obicia"
+                      >
+                        Strona {cladSide > 0 ? '+' : '−'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onGenerateWallCladding(part.id, {
+                            orientation: cladOrient,
+                            boardWidthMm: cladBoardW,
+                            thicknessMm: cladThick,
+                            gapMm: cladGap,
+                            materialId: cladMat,
+                            side: cladSide,
+                          })
+                        }
+                        className="rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 cursor-pointer"
+                      >
+                        Obij
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Quick CAD Precision Actions: P2P Move + Trim to Roof Plane */}
+                {(onStartP2PMove || onStartRoofTrimPick) && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onStartP2PMove && (
+                      <button
+                        type="button"
+                        onClick={onStartP2PMove}
+                        className="min-h-[34px] rounded-lg border border-sky-500/40 bg-sky-500/12 px-2 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/22 cursor-pointer"
+                      >
+                        Przesuń pkt→pkt
+                      </button>
+                    )}
+                    {onStartRoofTrimPick && (
+                      <button
+                        type="button"
+                        onClick={onStartRoofTrimPick}
+                        className="min-h-[34px] rounded-lg border border-amber-500/40 bg-amber-500/12 px-2 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/22 cursor-pointer"
+                      >
+                        Przytnij do dachu
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -2613,6 +3100,137 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       )}
                     </div>
                   )}
+                </div>
+              </div>
+
+              {/* Carpentry Timber Joinery Editor (Half-Lap, Tenon, Mortise, Dovetail Notch) */}
+              <div className="space-y-2.5 border-t border-zinc-800/80 pt-3.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-amber-200">
+                    Połączenia ciesielskie 3D (nakładka / czop / gniazdo)
+                  </h3>
+                  {(part.joinery?.length ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePart(part.id, { joinery: undefined })}
+                      className="text-[10px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                    >
+                      Wyczyść ({part.joinery?.length})
+                    </button>
+                  )}
+                </div>
+
+                {(part.joinery?.length ?? 0) > 0 && (
+                  <div className="space-y-1">
+                    {part.joinery!.map((j) => (
+                      <div
+                        key={j.id}
+                        className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-950/20 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <span className="text-zinc-200 font-mono-num">
+                          {j.kind === 'half_lap'
+                            ? 'Nakładka'
+                            : j.kind === 'tenon'
+                              ? 'Czop'
+                              : j.kind === 'mortise'
+                                ? 'Gniazdo'
+                                : 'Jaskółczy ogon'}{' '}
+                          ({j.end === 'start' ? 'pocz.' : 'koniec'} · {j.lengthMm}×{j.depthMm} mm)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdatePart(part.id, {
+                              joinery: (part.joinery ?? []).filter((x) => x.id !== j.id),
+                            })
+                          }
+                          className="text-zinc-400 hover:text-red-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5 space-y-2">
+                  <div className="grid grid-cols-2 gap-1">
+                    {(
+                      [
+                        { id: 'half_lap', label: 'Nakładka' },
+                        { id: 'tenon', label: 'Czop' },
+                        { id: 'mortise', label: 'Gniazdo' },
+                        { id: 'dovetail_notch', label: 'Jaskółczy ogon' },
+                      ] as Array<{ id: CarpentryJoineryKind; label: string }>
+                    ).map((jk) => (
+                      <button
+                        key={jk.id}
+                        type="button"
+                        onClick={() => setNewJoinKind(jk.id)}
+                        className={`min-h-[28px] rounded-md text-[11px] font-medium cursor-pointer ${
+                          newJoinKind === jk.id
+                            ? 'bg-amber-500 text-zinc-950 font-semibold'
+                            : 'bg-zinc-950 text-zinc-400 border border-zinc-800'
+                        }`}
+                      >
+                        {jk.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <label>
+                      <span className="text-[10px] text-zinc-400">Koniec</span>
+                      <select
+                        value={newJoinEnd}
+                        onChange={(e) => setNewJoinEnd(e.target.value as 'start' | 'end')}
+                        className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] text-white"
+                      >
+                        <option value="start">Początek</option>
+                        <option value="end">Koniec</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span className="text-[10px] text-zinc-400">Dł. [mm]</span>
+                      <NumericInput
+                        min={15}
+                        max={250}
+                        step={5}
+                        value={newJoinLen}
+                        onChange={setNewJoinLen}
+                        className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-xs font-mono-num text-white"
+                      />
+                    </label>
+                    <label>
+                      <span className="text-[10px] text-zinc-400">Głęb. [mm]</span>
+                      <NumericInput
+                        min={5}
+                        max={120}
+                        step={2}
+                        value={newJoinDepth}
+                        onChange={setNewJoinDepth}
+                        className="mt-0.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-xs font-mono-num text-white"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const op: CarpentryJoineryOp = {
+                        id: `jn_${Date.now().toString(36)}`,
+                        kind: newJoinKind,
+                        end: newJoinEnd,
+                        face: 'front',
+                        lengthMm: newJoinLen,
+                        depthMm: newJoinDepth,
+                      };
+                      onUpdatePart(part.id, {
+                        joinery: [...(part.joinery ?? []), op],
+                      });
+                    }}
+                    className="w-full min-h-[32px] rounded-lg border border-amber-500/50 bg-amber-500/15 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 cursor-pointer"
+                  >
+                    + Dodaj obróbkę ciesielską 3D
+                  </button>
                 </div>
               </div>
 

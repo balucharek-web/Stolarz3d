@@ -75,6 +75,7 @@ interface AddPartDrawerProps {
   onAddPartsGroup?: (parts: Omit<FurniturePart, 'id'>[], toastLabel: string) => void;
   onOpenCustomSketch: () => void;
   onOpenCabinetBuilder: () => void;
+  onOpenTimberBuilder?: () => void;
   onOpenMaterialsManager: () => void;
 }
 
@@ -248,6 +249,7 @@ export const AddPartDrawer: React.FC<AddPartDrawerProps> = ({
   onAddPartsGroup,
   onOpenCustomSketch,
   onOpenCabinetBuilder,
+  onOpenTimberBuilder,
   onOpenMaterialsManager,
 }) => {
   const [activeTab, setActiveTab] = useState<CatalogTab>('boards');
@@ -506,6 +508,19 @@ export const AddPartDrawer: React.FC<AddPartDrawerProps> = ({
                 <LayoutPanelTop className="h-4 w-4 shrink-0" />
                 <span className="truncate">Kreator szafki</span>
               </button>
+              {onOpenTimberBuilder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenTimberBuilder();
+                  }}
+                  className="flex w-full min-h-[38px] items-center gap-2 rounded-xl border border-amber-500/45 bg-amber-500/12 px-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/22 transition-colors cursor-pointer"
+                >
+                  <Hammer className="h-4 w-4 text-amber-400 shrink-0" />
+                  <span className="truncate">Konstrukcja i dach</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -696,6 +711,26 @@ export const AddPartDrawer: React.FC<AddPartDrawerProps> = ({
                       <div className="text-[10px] text-zinc-400 truncate">Skosy i wycięcia</div>
                     </div>
                   </button>
+                  {onOpenTimberBuilder && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenTimberBuilder();
+                      }}
+                      className="col-span-2 flex min-h-[48px] items-center gap-2.5 rounded-xl border border-amber-500/60 bg-amber-500/15 px-3 py-2 text-left active:bg-amber-500/25"
+                    >
+                      <Hammer className="h-4 w-4 text-amber-300 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-amber-200 truncate">
+                          Kreator konstrukcji ciesielskiej i dachu 3D
+                        </div>
+                        <div className="text-[10px] text-zinc-400 truncate">
+                          Buda, wiata, dach 1/2-spadowy, ocieplenie, obicie i wejście łukowe
+                        </div>
+                      </div>
+                    </button>
+                  )}
                 </div>
 
                 {/* Step 1: Material Category & Swatch Selector */}

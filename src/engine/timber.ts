@@ -1,0 +1,1227 @@
+import * as THREE from 'three';
+import {
+  type ArchCutoutStyle,
+  type Fastener,
+  type FurniturePart,
+  type MaterialId,
+  type PartCutout,
+} from '../types/furniture';
+import { autoDetectJointFasteners } from './geometry';
+import { getPartQuaternion, getPartWorldBox } from './carpentry';
+
+export type TimberRoofType = 'gable' | 'shed' | 'flat' | 'none';
+export type TimberCladdingStyle = 'none' | 'panel' | 'vertical_boards' | 'horizontal_boards';
+export type TimberInsulationType = 'none' | 'styrofoam_eps' | 'mineral_wool';
+
+export interface TimberStructureConfig {
+  name: string;
+  widthMm: number;
+  depthMm: number;
+  wallHeightMm: number;
+  postSizeMm: number;
+  frameMaterial: MaterialId;
+  roofType: TimberRoofType;
+  roofPitchDeg: number;
+  overhangMm: number;
+  rafterSpacingMm: number;
+  roofMaterial: MaterialId;
+  addFloor: boolean;
+  floorMaterial: MaterialId;
+  insulation: TimberInsulationType;
+  claddingStyle: TimberCladdingStyle;
+  claddingMaterial: MaterialId;
+  claddingThicknessMm: number;
+  claddingBoardWidthMm: number;
+  addArchEntrance: boolean;
+  archWidthMm: number;
+  archHeightMm: number;
+  archStyle: ArchCutoutStyle;
+  addCornerBrackets: boolean;
+  autoFasteners: boolean;
+}
+
+export interface TimberPresetMeta {
+  id: string;
+  name: string;
+  subtitle: string;
+  config: TimberStructureConfig;
+}
+
+export const TIMBER_PRESETS: TimberPresetMeta[] = [
+  {
+    id: 'doghouse_gable',
+    name: 'Buda dla psa (dwuspadowa)',
+    subtitle: 'Szkielet C24, ocieplenie styropianem, obicie i wejście łukowe',
+    config: {
+      name: 'Buda dwuspadowa',
+      widthMm: 900,
+      depthMm: 1100,
+      wallHeightMm: 680,
+      postSizeMm: 45,
+      frameMaterial: 'spruce_c24',
+      roofType: 'gable',
+      roofPitchDeg: 28,
+      overhangMm: 120,
+      rafterSpacingMm: 350,
+      roofMaterial: 'roof_shingle',
+      addFloor: true,
+      floorMaterial: 'osb3',
+      insulation: 'styrofoam_eps',
+      claddingStyle: 'panel',
+      claddingMaterial: 'pine_wood',
+      claddingThicknessMm: 18,
+      claddingBoardWidthMm: 120,
+      addArchEntrance: true,
+      archWidthMm: 360,
+      archHeightMm: 480,
+      archStyle: 'semicircle',
+      addCornerBrackets: true,
+      autoFasteners: true,
+    },
+  },
+  {
+    id: 'doghouse_shed',
+    name: 'Buda jednospadowa (nowoczesna)',
+    subtitle: 'Dach ze spadkiem do tyłu, obicie deskami i wejście łukowe',
+    config: {
+      name: 'Buda jednospadowa',
+      widthMm: 950,
+      depthMm: 800,
+      wallHeightMm: 650,
+      postSizeMm: 45,
+      frameMaterial: 'spruce_c24',
+      roofType: 'shed',
+      roofPitchDeg: 14,
+      overhangMm: 100,
+      rafterSpacingMm: 320,
+      roofMaterial: 'roof_shingle',
+      addFloor: true,
+      floorMaterial: 'osb3',
+      insulation: 'styrofoam_eps',
+      claddingStyle: 'horizontal_boards',
+      claddingMaterial: 'larch_wood',
+      claddingThicknessMm: 18,
+      claddingBoardWidthMm: 120,
+      addArchEntrance: true,
+      archWidthMm: 340,
+      archHeightMm: 440,
+      archStyle: 'segmental',
+      addCornerBrackets: true,
+      autoFasteners: true,
+    },
+  },
+  {
+    id: 'garden_pergola',
+    name: 'Wiata / Altana ogrodowa',
+    subtitle: 'Słupy 100×100, murłaty, krokwie i poszycie dachu',
+    config: {
+      name: 'Wiata ogrodowa',
+      widthMm: 2800,
+      depthMm: 2200,
+      wallHeightMm: 2200,
+      postSizeMm: 100,
+      frameMaterial: 'larch_wood',
+      roofType: 'shed',
+      roofPitchDeg: 12,
+      overhangMm: 250,
+      rafterSpacingMm: 600,
+      roofMaterial: 'larch_wood',
+      addFloor: false,
+      floorMaterial: 'larch_wood',
+      insulation: 'none',
+      claddingStyle: 'none',
+      claddingMaterial: 'larch_wood',
+      claddingThicknessMm: 20,
+      claddingBoardWidthMm: 140,
+      addArchEntrance: false,
+      archWidthMm: 800,
+      archHeightMm: 1800,
+      archStyle: 'semicircle',
+      addCornerBrackets: true,
+      autoFasteners: true,
+    },
+  },
+  {
+    id: 'timber_wall_frame',
+    name: 'Ściana szkieletowa z ociepleniem',
+    subtitle: 'Rama ze słupków C24 + wypełnienie izolacją i poszyciem OSB',
+    config: {
+      name: 'Ściana szkieletowa',
+      widthMm: 1600,
+      depthMm: 120,
+      wallHeightMm: 1200,
+      postSizeMm: 50,
+      frameMaterial: 'spruce_c24',
+      roofType: 'none',
+      roofPitchDeg: 0,
+      overhangMm: 0,
+      rafterSpacingMm: 500,
+      roofMaterial: 'osb3',
+      addFloor: false,
+      floorMaterial: 'osb3',
+      insulation: 'mineral_wool',
+      claddingStyle: 'panel',
+      claddingMaterial: 'osb3',
+      claddingThicknessMm: 18,
+      claddingBoardWidthMm: 120,
+      addArchEntrance: false,
+      archWidthMm: 500,
+      archHeightMm: 800,
+      archStyle: 'semicircle',
+      addCornerBrackets: true,
+      autoFasteners: true,
+    },
+  },
+  {
+    id: 'workshop_rack',
+    name: 'Rama stołu / regału C24',
+    subtitle: 'Sztywna konstrukcja z kantówek 60×60 i blatem OSB/sklejka',
+    config: {
+      name: 'Konstrukcja warsztatowa',
+      widthMm: 1400,
+      depthMm: 700,
+      wallHeightMm: 860,
+      postSizeMm: 60,
+      frameMaterial: 'spruce_c24',
+      roofType: 'flat',
+      roofPitchDeg: 0,
+      overhangMm: 30,
+      rafterSpacingMm: 450,
+      roofMaterial: 'birch_plywood',
+      addFloor: true,
+      floorMaterial: 'osb3',
+      insulation: 'none',
+      claddingStyle: 'none',
+      claddingMaterial: 'osb3',
+      claddingThicknessMm: 18,
+      claddingBoardWidthMm: 120,
+      addArchEntrance: false,
+      archWidthMm: 400,
+      archHeightMm: 600,
+      archStyle: 'semicircle',
+      addCornerBrackets: true,
+      autoFasteners: true,
+    },
+  },
+];
+
+let uidSeq = 1;
+function mkId(prefix: string): string {
+  uidSeq += 1;
+  return `${prefix}_${Date.now().toString(36)}_${uidSeq}`;
+}
+
+/**
+ * Generates a full parametric timber structure (frame + floor + insulation + cladding +
+ * gable/shed/flat roof with rafters & trimmed gables + optional arched entrance + connectors).
+ */
+export function buildTimberStructure(
+  cfg: TimberStructureConfig,
+  originX = 0,
+  originZ = 0
+): { parts: FurniturePart[]; fasteners: Fastener[]; groupId: string } {
+  const W = Math.max(300, Math.round(cfg.widthMm));
+  const D = Math.max(100, Math.round(cfg.depthMm));
+  const H = Math.max(250, Math.round(cfg.wallHeightMm));
+  const P = Math.max(24, Math.min(140, Math.round(cfg.postSizeMm)));
+  const pitchRad = (Math.max(0, Math.min(45, cfg.roofPitchDeg)) * Math.PI) / 180;
+  const overhang = Math.max(0, Math.min(400, Math.round(cfg.overhangMm)));
+  const cladT = Math.max(8, Math.min(38, Math.round(cfg.claddingThicknessMm || 18)));
+  const groupId = `timber_${Date.now().toString(36)}`;
+
+  const parts: FurniturePart[] = [];
+  const floorT = cfg.addFloor ? 18 : 0;
+  const baseY = floorT;
+
+  const isSingleWall = D <= P * 2.5;
+
+  const addBeam = (
+    name: string,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    rot: [number, number, number] = [0, 0, 0],
+    extra?: Partial<FurniturePart>
+  ) => {
+    parts.push({
+      id: mkId('tm'),
+      name,
+      kind: 'profile',
+      materialId: cfg.frameMaterial,
+      stockMode: 'linear',
+      width: Math.max(10, Math.round(w)),
+      height: Math.max(10, Math.round(h)),
+      depth: Math.max(10, Math.round(d)),
+      position: [Math.round(originX + x), Math.round(y), Math.round(originZ + z)],
+      rotation: rot,
+      groupId,
+      ...extra,
+    });
+  };
+
+  const addPanel = (
+    name: string,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    materialId: MaterialId,
+    extra?: Partial<FurniturePart>
+  ) => {
+    parts.push({
+      id: mkId('tp'),
+      name,
+      kind: 'panel',
+      materialId,
+      width: Math.max(6, Math.round(w)),
+      height: Math.max(6, Math.round(h)),
+      depth: Math.max(6, Math.round(d)),
+      position: [Math.round(originX + x), Math.round(y), Math.round(originZ + z)],
+      rotation: [0, 0, 0],
+      groupId,
+      ...extra,
+    });
+  };
+
+  // 1. Optional Floor platform
+  if (cfg.addFloor) {
+    addPanel('Podłoga konstrukcji', W, floorT, D, 0, floorT / 2, 0, cfg.floorMaterial);
+  }
+
+  // Shed roof height difference (front is higher, back is lower)
+  const shedRise = cfg.roofType === 'shed' ? Math.round(D * Math.tan(pitchRad)) : 0;
+  const frontTopH = H + shedRise;
+  const backTopH = H;
+
+  if (isSingleWall) {
+    // Single timber stud wall frame (e.g. partition or wall segment)
+    const wallThick = P;
+    addBeam('Podwalina dolna', W, P, wallThick, 0, baseY + P / 2, 0);
+    addBeam('Oczep górny', W, P, wallThick, 0, baseY + H - P / 2, 0);
+    const innerH = Math.max(40, H - 2 * P);
+    const studCount = Math.max(2, Math.ceil((W - P) / 550) + 1);
+    for (let i = 0; i < studCount; i++) {
+      const t = studCount === 1 ? 0.5 : i / (studCount - 1);
+      const sx = -W / 2 + P / 2 + t * (W - P);
+      addBeam(`Słupek #${i + 1}`, P, innerH, wallThick, sx, baseY + P + innerH / 2, 0);
+    }
+    if (cfg.insulation !== 'none') {
+      for (let i = 0; i < studCount - 1; i++) {
+        const x1 = -W / 2 + P / 2 + (i / (studCount - 1)) * (W - P) + P / 2;
+        const x2 = -W / 2 + P / 2 + ((i + 1) / (studCount - 1)) * (W - P) - P / 2;
+        const bayW = x2 - x1;
+        if (bayW > 30) {
+          addPanel(
+            `Izolacja #${i + 1}`,
+            bayW,
+            innerH,
+            wallThick,
+            (x1 + x2) / 2,
+            baseY + P + innerH / 2,
+            0,
+            cfg.insulation
+          );
+        }
+      }
+    }
+    if (cfg.claddingStyle !== 'none') {
+      addPanel(
+        'Poszycie przednie',
+        W,
+        H,
+        cladT,
+        0,
+        baseY + H / 2,
+        wallThick / 2 + cladT / 2,
+        cfg.claddingMaterial
+      );
+    }
+  } else {
+    // Full 4-wall 3D timber box structure
+    const frontInnerH = Math.max(40, frontTopH - 2 * P);
+    const backInnerH = Math.max(40, backTopH - 2 * P);
+
+    // Bottom sill plates (podwaliny)
+    addBeam('Podwalina przód', W, P, P, 0, baseY + P / 2, D / 2 - P / 2);
+    addBeam('Podwalina tył', W, P, P, 0, baseY + P / 2, -D / 2 + P / 2);
+    addBeam('Podwalina lewa', P, P, D - 2 * P, -W / 2 + P / 2, baseY + P / 2, 0);
+    addBeam('Podwalina prawa', P, P, D - 2 * P, W / 2 - P / 2, baseY + P / 2, 0);
+
+    // Corner posts
+    addBeam('Słupek przód-lewy', P, frontInnerH, P, -W / 2 + P / 2, baseY + P + frontInnerH / 2, D / 2 - P / 2);
+    addBeam('Słupek przód-prawy', P, frontInnerH, P, W / 2 - P / 2, baseY + P + frontInnerH / 2, D / 2 - P / 2);
+    addBeam('Słupek tył-lewy', P, backInnerH, P, -W / 2 + P / 2, baseY + P + backInnerH / 2, -D / 2 + P / 2);
+    addBeam('Słupek tył-prawy', P, backInnerH, P, W / 2 - P / 2, baseY + P + backInnerH / 2, -D / 2 + P / 2);
+
+    // Top wall plates (murłaty / oczepy)
+    addBeam('Oczep przód', W, P, P, 0, baseY + frontTopH - P / 2, D / 2 - P / 2);
+    addBeam('Oczep tył', W, P, P, 0, baseY + backTopH - P / 2, -D / 2 + P / 2);
+
+    if (cfg.roofType === 'shed' && shedRise > 10) {
+      // Sloped side top plates connecting front and back wall tops
+      const sideRun = D - 2 * P;
+      const sideSlopeLen = Math.hypot(sideRun, shedRise);
+      const midY = baseY + (frontTopH + backTopH) / 2 - P / 2;
+      const slopeDeg = (Math.atan2(shedRise, sideRun) * 180) / Math.PI;
+      addBeam('Oczep lewy (skos)', P, P, sideSlopeLen, -W / 2 + P / 2, midY, 0, [-slopeDeg, 0, 0]);
+      addBeam('Oczep prawy (skos)', P, P, sideSlopeLen, W / 2 - P / 2, midY, 0, [-slopeDeg, 0, 0]);
+    } else {
+      addBeam('Oczep lewy', P, P, D - 2 * P, -W / 2 + P / 2, baseY + H - P / 2, 0);
+      addBeam('Oczep prawy', P, P, D - 2 * P, W / 2 - P / 2, baseY + H - P / 2, 0);
+    }
+
+    // Optional front doorway framing studs + lintel when arched entrance is enabled
+    const archW = Math.max(160, Math.min(W - 2 * P - 40, Math.round(cfg.archWidthMm)));
+    const archH = Math.max(180, Math.min(frontTopH - P - 20, Math.round(cfg.archHeightMm)));
+    if (cfg.addArchEntrance) {
+      const lintelY = baseY + archH + P / 2;
+      if (lintelY < baseY + frontTopH - P) {
+        addBeam('Nadproże wejścia', archW + 2 * P, P, P, 0, lintelY, D / 2 - P / 2);
+      }
+      const studH = Math.max(40, Math.min(frontInnerH, archH - P));
+      if (archW + 2 * P < W - 2 * P - 30) {
+        addBeam('Słupek wejścia L', P, studH, P, -archW / 2 - P / 2, baseY + P + studH / 2, D / 2 - P / 2);
+        addBeam('Słupek wejścia P', P, studH, P, archW / 2 + P / 2, baseY + P + studH / 2, D / 2 - P / 2);
+      }
+    }
+
+    // 2. Insulation panels fitted inside wall frames
+    if (cfg.insulation !== 'none') {
+      // Back wall insulation
+      addPanel(
+        'Ocieplenie tył',
+        W - 2 * P,
+        backInnerH,
+        P,
+        0,
+        baseY + P + backInnerH / 2,
+        -D / 2 + P / 2,
+        cfg.insulation
+      );
+      // Left & Right side wall insulation
+      const sideInsH = Math.min(frontInnerH, backInnerH);
+      addPanel(
+        'Ocieplenie lewy bok',
+        P,
+        sideInsH,
+        D - 2 * P,
+        -W / 2 + P / 2,
+        baseY + P + sideInsH / 2,
+        0,
+        cfg.insulation
+      );
+      addPanel(
+        'Ocieplenie prawy bok',
+        P,
+        sideInsH,
+        D - 2 * P,
+        W / 2 - P / 2,
+        baseY + P + sideInsH / 2,
+        0,
+        cfg.insulation
+      );
+      // Front insulation (respecting doorway if enabled)
+      if (!cfg.addArchEntrance) {
+        addPanel(
+          'Ocieplenie przód',
+          W - 2 * P,
+          frontInnerH,
+          P,
+          0,
+          baseY + P + frontInnerH / 2,
+          D / 2 - P / 2,
+          cfg.insulation
+        );
+      } else {
+        const sideStripW = (W - 2 * P - archW - 2 * P) / 2;
+        if (sideStripW > 30) {
+          addPanel(
+            'Ocieplenie przód L',
+            sideStripW,
+            frontInnerH,
+            P,
+            -W / 2 + P + sideStripW / 2,
+            baseY + P + frontInnerH / 2,
+            D / 2 - P / 2,
+            cfg.insulation
+          );
+          addPanel(
+            'Ocieplenie przód P',
+            sideStripW,
+            frontInnerH,
+            P,
+            W / 2 - P - sideStripW / 2,
+            baseY + P + frontInnerH / 2,
+            D / 2 - P / 2,
+            cfg.insulation
+          );
+        }
+      }
+    }
+
+    // 3. Outer Wall Cladding (solid panel OR vertical/horizontal boards)
+    if (cfg.claddingStyle !== 'none') {
+      const frontCutouts: PartCutout[] | undefined = cfg.addArchEntrance
+        ? [
+            {
+              id: mkId('arch'),
+              shape: 'arch',
+              archStyle: cfg.archStyle,
+              openEdge: 'bottom',
+              xMm: 0,
+              yMm: -frontTopH / 2 + archH / 2,
+              widthMm: archW,
+              heightMm: archH,
+              label: 'Wejście łukowe',
+            },
+          ]
+        : undefined;
+
+      // Front wall cladding (always solid panel when arched doorway is enabled so the smooth arch cutout shines!)
+      if (cfg.claddingStyle === 'panel' || cfg.addArchEntrance) {
+        addPanel(
+          cfg.addArchEntrance ? 'Ściana przednia z łukiem' : 'Obicie przód',
+          W + 2 * cladT,
+          frontTopH,
+          cladT,
+          0,
+          baseY + frontTopH / 2,
+          D / 2 + cladT / 2,
+          cfg.claddingMaterial,
+          frontCutouts ? { cutouts: frontCutouts } : undefined
+        );
+      } else {
+        const frontStub: FurniturePart = {
+          id: 'tmp_front',
+          name: 'Obicie przód',
+          kind: 'panel',
+          materialId: cfg.claddingMaterial,
+          width: W + 2 * cladT,
+          height: frontTopH,
+          depth: cladT,
+          position: [originX, baseY + frontTopH / 2, originZ + D / 2 + cladT / 2],
+          rotation: [0, 0, 0],
+        };
+        parts.push(
+          ...generateWallCladding(frontStub, {
+            orientation: cfg.claddingStyle === 'vertical_boards' ? 'vertical' : 'horizontal',
+            boardWidthMm: cfg.claddingBoardWidthMm || 120,
+            thicknessMm: cladT,
+            gapMm: 3,
+            materialId: cfg.claddingMaterial,
+            faceSign: 0,
+            groupId,
+          })
+        );
+      }
+
+      // Back wall cladding
+      if (cfg.claddingStyle === 'panel') {
+        addPanel(
+          'Obicie tył',
+          W + 2 * cladT,
+          backTopH,
+          cladT,
+          0,
+          baseY + backTopH / 2,
+          -D / 2 - cladT / 2,
+          cfg.claddingMaterial
+        );
+      } else {
+        const backStub: FurniturePart = {
+          id: 'tmp_back',
+          name: 'Obicie tył',
+          kind: 'panel',
+          materialId: cfg.claddingMaterial,
+          width: W + 2 * cladT,
+          height: backTopH,
+          depth: cladT,
+          position: [originX, baseY + backTopH / 2, originZ - D / 2 - cladT / 2],
+          rotation: [0, 0, 0],
+        };
+        parts.push(
+          ...generateWallCladding(backStub, {
+            orientation: cfg.claddingStyle === 'vertical_boards' ? 'vertical' : 'horizontal',
+            boardWidthMm: cfg.claddingBoardWidthMm || 120,
+            thicknessMm: cladT,
+            gapMm: 3,
+            materialId: cfg.claddingMaterial,
+            faceSign: 0,
+            groupId,
+          })
+        );
+      }
+
+      // Side walls cladding (sloped trapezoid when shed roof!)
+      if (cfg.roofType === 'shed' && shedRise > 10) {
+        // Left side (rotated 90° around Y so sloped X runs along Z)
+        addPanel(
+          'Obicie lewy bok (skos)',
+          D,
+          frontTopH,
+          cladT,
+          -W / 2 - cladT / 2,
+          baseY + frontTopH / 2,
+          0,
+          cfg.claddingMaterial,
+          {
+            kind: 'sloped',
+            rotation: [0, 90, 0],
+            slopeTopLeft: shedRise,
+            slopeTopRight: 0,
+          }
+        );
+        addPanel(
+          'Obicie prawy bok (skos)',
+          D,
+          frontTopH,
+          cladT,
+          W / 2 + cladT / 2,
+          baseY + frontTopH / 2,
+          0,
+          cfg.claddingMaterial,
+          {
+            kind: 'sloped',
+            rotation: [0, 90, 0],
+            slopeTopLeft: shedRise,
+            slopeTopRight: 0,
+          }
+        );
+      } else if (cfg.claddingStyle === 'panel') {
+        addPanel(
+          'Obicie lewy bok',
+          cladT,
+          H,
+          D,
+          -W / 2 - cladT / 2,
+          baseY + H / 2,
+          0,
+          cfg.claddingMaterial
+        );
+        addPanel(
+          'Obicie prawy bok',
+          cladT,
+          H,
+          D,
+          W / 2 + cladT / 2,
+          baseY + H / 2,
+          0,
+          cfg.claddingMaterial
+        );
+      } else {
+        for (const side of [-1, 1] as const) {
+          const stub: FurniturePart = {
+            id: `tmp_side_${side}`,
+            name: side < 0 ? 'Obicie lewy bok' : 'Obicie prawy bok',
+            kind: 'panel',
+            materialId: cfg.claddingMaterial,
+            width: cladT,
+            height: H,
+            depth: D,
+            position: [originX + side * (W / 2 + cladT / 2), baseY + H / 2, originZ],
+            rotation: [0, 0, 0],
+          };
+          parts.push(
+            ...generateWallCladding(stub, {
+              orientation: cfg.claddingStyle === 'vertical_boards' ? 'vertical' : 'horizontal',
+              boardWidthMm: cfg.claddingBoardWidthMm || 120,
+              thicknessMm: cladT,
+              gapMm: 3,
+              materialId: cfg.claddingMaterial,
+              faceSign: 0,
+              groupId,
+            })
+          );
+        }
+      }
+    }
+
+    // 4. Roof System (Gable, Shed, or Flat)
+    const roofDeckT = 22;
+    const rafterH = Math.max(40, Math.round(P * 1.1));
+    const rafterW = Math.max(30, Math.round(P * 0.85));
+
+    if (cfg.roofType === 'gable') {
+      const halfSpan = W / 2 + (cfg.claddingStyle !== 'none' ? cladT : 0);
+      const ridgeRise = Math.max(80, Math.round(halfSpan * Math.tan(pitchRad)));
+      const slopeHalfRun = halfSpan + overhang;
+      const slopeLen = Math.round(slopeHalfRun / Math.cos(pitchRad));
+      const roofLenZ = D + 2 * overhang;
+      const pitchDeg = Math.round((pitchRad * 180) / Math.PI * 10) / 10;
+
+      // Front & Back triangular gable infill panels
+      if (cfg.claddingStyle !== 'none') {
+        const gableW = W + 2 * cladT;
+        const triPoly: [number, number][] = [
+          [-gableW / 2, -ridgeRise / 2],
+          [gableW / 2, -ridgeRise / 2],
+          [0, ridgeRise / 2],
+        ];
+        addPanel(
+          'Szczyt przedni (trójkąt)',
+          gableW,
+          ridgeRise,
+          cladT,
+          0,
+          baseY + H + ridgeRise / 2,
+          D / 2 + cladT / 2,
+          cfg.claddingMaterial,
+          { kind: 'custom', customPolygon: triPoly }
+        );
+        addPanel(
+          'Szczyt tylny (trójkąt)',
+          gableW,
+          ridgeRise,
+          cladT,
+          0,
+          baseY + H + ridgeRise / 2,
+          -D / 2 - cladT / 2,
+          cfg.claddingMaterial,
+          { kind: 'custom', customPolygon: triPoly }
+        );
+      }
+
+      // Ridge beam (kalenica)
+      addBeam(
+        'Belka kalenicowa',
+        P,
+        P,
+        roofLenZ,
+        0,
+        baseY + H + ridgeRise - P / 2,
+        0
+      );
+
+      // Rafter pairs along Z
+      const rafterCount = Math.max(2, Math.floor((D - P) / Math.max(180, cfg.rafterSpacingMm)) + 1);
+      const midHoriz = (slopeHalfRun - overhang) / 2 - overhang / 2 + overhang / 2;
+      void midHoriz;
+      // Compute center of each sloped rafter so its inner top meets the ridge at (0, baseY + H + ridgeRise)
+      const rafterCenterDist = slopeLen / 2;
+      const leftRafterX = -rafterCenterDist * Math.cos(pitchRad);
+      const leftRafterY = baseY + H + ridgeRise - rafterCenterDist * Math.sin(pitchRad) + rafterH / 2;
+      const rightRafterX = rafterCenterDist * Math.cos(pitchRad);
+
+      for (let i = 0; i < rafterCount; i++) {
+        const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
+        const rz = -D / 2 + P / 2 + t * (D - P);
+        addBeam(
+          `Krokiew lewa #${i + 1}`,
+          slopeLen,
+          rafterH,
+          rafterW,
+          leftRafterX,
+          leftRafterY,
+          rz,
+          [0, 0, pitchDeg],
+          { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg }
+        );
+        addBeam(
+          `Krokiew prawa #${i + 1}`,
+          slopeLen,
+          rafterH,
+          rafterW,
+          rightRafterX,
+          leftRafterY,
+          rz,
+          [0, 0, -pitchDeg],
+          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg }
+        );
+      }
+
+      // Roof sheathing panels (left & right slopes)
+      const deckNormalOffset = rafterH / 2 + roofDeckT / 2;
+      const leftDeckX = leftRafterX - deckNormalOffset * Math.sin(pitchRad);
+      const leftDeckY = leftRafterY + deckNormalOffset * Math.cos(pitchRad);
+      const rightDeckX = rightRafterX + deckNormalOffset * Math.sin(pitchRad);
+
+      addPanel(
+        'Połać dachu lewa',
+        slopeLen + 16,
+        roofDeckT,
+        roofLenZ,
+        leftDeckX,
+        leftDeckY,
+        0,
+        cfg.roofMaterial,
+        { rotation: [0, 0, pitchDeg] }
+      );
+      addPanel(
+        'Połać dachu prawa',
+        slopeLen + 16,
+        roofDeckT,
+        roofLenZ,
+        rightDeckX,
+        leftDeckY,
+        0,
+        cfg.roofMaterial,
+        { rotation: [0, 0, -pitchDeg] }
+      );
+    } else if (cfg.roofType === 'shed') {
+      const pitchDeg = Math.round((pitchRad * 180) / Math.PI * 10) / 10;
+      const totalRunZ = D + 2 * overhang;
+      const slopeLenZ = Math.round(totalRunZ / Math.cos(pitchRad));
+      const roofW = W + 2 * overhang + (cfg.claddingStyle !== 'none' ? 2 * cladT : 0);
+      const midY = baseY + (frontTopH + backTopH) / 2 + rafterH / 2;
+
+      const rafterCount = Math.max(2, Math.floor((W - P) / Math.max(180, cfg.rafterSpacingMm)) + 1);
+      for (let i = 0; i < rafterCount; i++) {
+        const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
+        const rx = -W / 2 + P / 2 + t * (W - P);
+        addBeam(
+          `Krokiew dachowa #${i + 1}`,
+          rafterW,
+          rafterH,
+          slopeLenZ,
+          rx,
+          midY,
+          0,
+          [-pitchDeg, 0, 0]
+        );
+      }
+
+      const deckNormalOffset = rafterH / 2 + roofDeckT / 2;
+      addPanel(
+        'Połać dachu (jednospadowy)',
+        roofW,
+        roofDeckT,
+        slopeLenZ,
+        0,
+        midY + deckNormalOffset * Math.cos(pitchRad),
+        -deckNormalOffset * Math.sin(pitchRad),
+        cfg.roofMaterial,
+        { rotation: [-pitchDeg, 0, 0] }
+      );
+    } else if (cfg.roofType === 'flat') {
+      const roofW = W + 2 * overhang;
+      const roofD = D + 2 * overhang;
+      addPanel(
+        'Płyta górna / dach płaski',
+        roofW,
+        roofDeckT,
+        roofD,
+        0,
+        baseY + H + roofDeckT / 2,
+        0,
+        cfg.roofMaterial
+      );
+    }
+
+    // 5. Galvanized Timber Corner Brackets (złącza ciesielskie 90×90)
+    if (cfg.addCornerBrackets) {
+      const bSize = Math.min(70, Math.max(40, P));
+      const corners: Array<{ x: number; z: number; rotY: number; label: string }> = [
+        { x: -W / 2 + P + bSize / 2 - 4, z: D / 2 - P - bSize / 2 + 4, rotY: 0, label: 'Kątownik PL' },
+        { x: W / 2 - P - bSize / 2 + 4, z: D / 2 - P - bSize / 2 + 4, rotY: -90, label: 'Kątownik PP' },
+        { x: -W / 2 + P + bSize / 2 - 4, z: -D / 2 + P + bSize / 2 - 4, rotY: 90, label: 'Kątownik TL' },
+        { x: W / 2 - P - bSize / 2 + 4, z: -D / 2 + P + bSize / 2 - 4, rotY: 180, label: 'Kątownik TP' },
+      ];
+      for (const c of corners) {
+        parts.push({
+          id: mkId('tc'),
+          name: `${c.label} 90°`,
+          kind: 'profile',
+          materialId: 'steel_galv',
+          hardwareTag: 'timber_connector',
+          connectorKind: 'angle_bracket_90',
+          width: bSize,
+          height: bSize,
+          depth: Math.max(30, Math.round(P * 0.7)),
+          position: [Math.round(originX + c.x), Math.round(baseY + P + bSize / 2 - 4), Math.round(originZ + c.z)],
+          rotation: [0, c.rotY, 0],
+          groupId,
+        });
+      }
+    }
+  }
+
+  const fasteners = cfg.autoFasteners
+    ? autoDetectJointFasteners(parts, [], 'wood_4x45')
+    : [];
+
+  return { parts, fasteners, groupId };
+}
+
+/**
+ * Linear Array (Szyk liniowy): duplicates a single part or an entire selection N times
+ * along X, Y, or Z using either fixed gap spacing (mm) or total span distribution (mm).
+ */
+export function createLinearArrayOfParts(
+  sourceParts: FurniturePart[],
+  allFasteners: Fastener[],
+  options: {
+    axis: 'x' | 'y' | 'z';
+    count: number; // total count INCLUDING original (>= 2)
+    mode: 'gap' | 'span';
+    gapMm: number;
+    totalSpanMm: number;
+    direction?: 1 | -1;
+    groupTogether?: boolean;
+  }
+): { newParts: FurniturePart[]; newFasteners: Fastener[]; groupId?: string; message: string } {
+  if (sourceParts.length === 0) {
+    return { newParts: [], newFasteners: [], message: 'Zaznacz element do powielenia w szyku.' };
+  }
+  const totalCount = Math.max(2, Math.min(40, Math.round(options.count)));
+  const dir = options.direction ?? 1;
+
+  // Compute combined world bounding box of source parts
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+  for (const p of sourceParts) {
+    const b = getPartWorldBox(p);
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxY > maxY) maxY = b.maxY;
+    if (b.minZ < minZ) minZ = b.minZ;
+    if (b.maxZ > maxZ) maxZ = b.maxZ;
+  }
+
+  const unitSpan =
+    options.axis === 'x'
+      ? maxX - minX
+      : options.axis === 'y'
+      ? maxY - minY
+      : maxZ - minZ;
+
+  const stepMm =
+    options.mode === 'span'
+      ? Math.max(5, (Math.max(unitSpan, options.totalSpanMm) - unitSpan) / (totalCount - 1))
+      : unitSpan + options.gapMm;
+
+  const sourceIdSet = new Set(sourceParts.map((p) => p.id));
+  const sourceFasteners = allFasteners.filter((f) => sourceIdSet.has(f.partId));
+  const sharedGroupId = options.groupTogether
+    ? sourceParts[0].groupId || `arr_${Date.now().toString(36)}`
+    : undefined;
+
+  const newParts: FurniturePart[] = [];
+  const newFasteners: Fastener[] = [];
+
+  for (let i = 1; i < totalCount; i++) {
+    const offset = Math.round(stepMm * i * dir * 10) / 10;
+    const dx = options.axis === 'x' ? offset : 0;
+    const dy = options.axis === 'y' ? offset : 0;
+    const dz = options.axis === 'z' ? offset : 0;
+
+    const idMap = new Map<string, string>();
+    for (const src of sourceParts) {
+      const nextId = mkId('arr');
+      idMap.set(src.id, nextId);
+      newParts.push({
+        ...src,
+        id: nextId,
+        name: `${src.name.replace(/\s+#\d+$/, '')} #${i + 1}`,
+        position: [
+          Math.round((src.position[0] + dx) * 10) / 10,
+          Math.round((src.position[1] + dy) * 10) / 10,
+          Math.round((src.position[2] + dz) * 10) / 10,
+        ],
+        groupId: sharedGroupId ?? src.groupId,
+      });
+    }
+
+    for (const f of sourceFasteners) {
+      const mappedPartId = idMap.get(f.partId);
+      if (!mappedPartId) continue;
+      newFasteners.push({
+        ...f,
+        id: mkId('fa'),
+        partId: mappedPartId,
+        targetPartId: f.targetPartId ? idMap.get(f.targetPartId) : undefined,
+      });
+    }
+  }
+
+  const axisLabel = options.axis === 'x' ? 'X' : options.axis === 'y' ? 'Y' : 'Z';
+  return {
+    newParts,
+    newFasteners,
+    groupId: sharedGroupId,
+    message: `Utworzono szyk liniowy: +${newParts.length} elem. w osi ${axisLabel} (krok ${Math.round(stepMm)} mm).`,
+  };
+}
+
+/**
+ * Generates vertical or horizontal cladding boards / 3D slats (deski elewacyjne / lamelki)
+ * covering a target wall/board surface cleanly.
+ */
+export function generateWallCladding(
+  targetPart: FurniturePart,
+  options: {
+    orientation: 'vertical' | 'horizontal';
+    boardWidthMm: number;
+    thicknessMm: number;
+    gapMm: number;
+    materialId: MaterialId;
+    /** 1 = front/+normal side, -1 = back/-normal side, 0 = centered in target plane (replacement) */
+    faceSign: 1 | -1 | 0;
+    groupId?: string;
+  }
+): FurniturePart[] {
+  const b = getPartWorldBox(targetPart);
+  const spanX = b.maxX - b.minX;
+  const spanY = b.maxY - b.minY;
+  const spanZ = b.maxZ - b.minZ;
+  const cx = (b.minX + b.maxX) / 2;
+  const cy = (b.minY + b.maxY) / 2;
+  const cz = (b.minZ + b.maxZ) / 2;
+
+  const thinAxis: 'x' | 'y' | 'z' =
+    spanX <= spanY && spanX <= spanZ ? 'x' : spanY <= spanX && spanY <= spanZ ? 'y' : 'z';
+
+  const boardW = Math.max(16, Math.min(400, Math.round(options.boardWidthMm)));
+  const thick = Math.max(6, Math.min(60, Math.round(options.thicknessMm)));
+  const gap = Math.max(0, Math.min(120, Math.round(options.gapMm)));
+  const groupId = options.groupId || `clad_${Date.now().toString(36)}`;
+  const isSlat = boardW <= 60;
+  const out: FurniturePart[] = [];
+
+  if (thinAxis === 'z') {
+    const zPos =
+      options.faceSign === 0
+        ? cz
+        : options.faceSign > 0
+        ? b.maxZ + thick / 2
+        : b.minZ - thick / 2;
+    if (options.orientation === 'vertical') {
+      const step = boardW + gap;
+      const count = Math.max(1, Math.floor((spanX + gap) / step));
+      const actualW = (spanX - gap * (count - 1)) / count;
+      for (let i = 0; i < count; i++) {
+        const px = b.minX + actualW / 2 + i * (actualW + gap);
+        out.push({
+          id: mkId('cl'),
+          name: `${isSlat ? 'Lamela' : 'Deska pionowa'} #${i + 1}`,
+          kind: isSlat ? 'profile' : 'panel',
+          stockMode: 'linear',
+          materialId: options.materialId,
+          width: Math.max(10, Math.round(actualW * 10) / 10),
+          height: Math.round(spanY),
+          depth: thick,
+          position: [Math.round(px * 10) / 10, Math.round(cy), Math.round(zPos)],
+          rotation: [0, 0, 0],
+          grainRotated: true,
+          groupId,
+        });
+      }
+    } else {
+      const step = boardW + gap;
+      const count = Math.max(1, Math.floor((spanY + gap) / step));
+      const actualH = (spanY - gap * (count - 1)) / count;
+      for (let i = 0; i < count; i++) {
+        const py = b.minY + actualH / 2 + i * (actualH + gap);
+        out.push({
+          id: mkId('cl'),
+          name: `${isSlat ? 'Lamela pozioma' : 'Deska pozioma'} #${i + 1}`,
+          kind: isSlat ? 'profile' : 'panel',
+          stockMode: 'linear',
+          materialId: options.materialId,
+          width: Math.round(spanX),
+          height: Math.max(10, Math.round(actualH * 10) / 10),
+          depth: thick,
+          position: [Math.round(cx), Math.round(py * 10) / 10, Math.round(zPos)],
+          rotation: [0, 0, 0],
+          groupId,
+        });
+      }
+    }
+  } else if (thinAxis === 'x') {
+    const xPos =
+      options.faceSign === 0
+        ? cx
+        : options.faceSign > 0
+        ? b.maxX + thick / 2
+        : b.minX - thick / 2;
+    if (options.orientation === 'vertical') {
+      const step = boardW + gap;
+      const count = Math.max(1, Math.floor((spanZ + gap) / step));
+      const actualD = (spanZ - gap * (count - 1)) / count;
+      for (let i = 0; i < count; i++) {
+        const pz = b.minZ + actualD / 2 + i * (actualD + gap);
+        out.push({
+          id: mkId('cl'),
+          name: `${isSlat ? 'Lamela' : 'Deska pionowa'} #${i + 1}`,
+          kind: isSlat ? 'profile' : 'panel',
+          stockMode: 'linear',
+          materialId: options.materialId,
+          width: thick,
+          height: Math.round(spanY),
+          depth: Math.max(10, Math.round(actualD * 10) / 10),
+          position: [Math.round(xPos), Math.round(cy), Math.round(pz * 10) / 10],
+          rotation: [0, 0, 0],
+          grainRotated: true,
+          groupId,
+        });
+      }
+    } else {
+      const step = boardW + gap;
+      const count = Math.max(1, Math.floor((spanY + gap) / step));
+      const actualH = (spanY - gap * (count - 1)) / count;
+      for (let i = 0; i < count; i++) {
+        const py = b.minY + actualH / 2 + i * (actualH + gap);
+        out.push({
+          id: mkId('cl'),
+          name: `${isSlat ? 'Lamela pozioma' : 'Deska pozioma'} #${i + 1}`,
+          kind: isSlat ? 'profile' : 'panel',
+          stockMode: 'linear',
+          materialId: options.materialId,
+          width: thick,
+          height: Math.max(10, Math.round(actualH * 10) / 10),
+          depth: Math.round(spanZ),
+          position: [Math.round(xPos), Math.round(py * 10) / 10, Math.round(cz)],
+          rotation: [0, 0, 0],
+          groupId,
+        });
+      }
+    }
+  } else {
+    // Horizontal deck (thinAxis === 'y'): place planks along X or Z
+    const yPos =
+      options.faceSign === 0
+        ? cy
+        : options.faceSign > 0
+        ? b.maxY + thick / 2
+        : b.minY - thick / 2;
+    const step = boardW + gap;
+    const count = Math.max(1, Math.floor((spanZ + gap) / step));
+    const actualD = (spanZ - gap * (count - 1)) / count;
+    for (let i = 0; i < count; i++) {
+      const pz = b.minZ + actualD / 2 + i * (actualD + gap);
+      out.push({
+        id: mkId('cl'),
+        name: `Deska tarasowa #${i + 1}`,
+        kind: 'panel',
+        stockMode: 'linear',
+        materialId: options.materialId,
+        width: Math.round(spanX),
+        height: thick,
+        depth: Math.max(10, Math.round(actualD * 10) / 10),
+        position: [Math.round(cx), Math.round(yPos), Math.round(pz * 10) / 10],
+        rotation: [0, 0, 0],
+        groupId,
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Trims the top edge of any selected vertical boards/slats/walls to the exact underside plane
+ * of a tilted roof board or rafter (`roofPartId`), converting them cleanly to `sloped` trapezoids!
+ */
+export function trimPartsToRoofPlane(
+  partIds: string[],
+  roofPartId: string,
+  allParts: FurniturePart[]
+): { patches: Map<string, Partial<FurniturePart>>; trimmedCount: number; message: string } {
+  const roof = allParts.find((p) => p.id === roofPartId);
+  if (!roof) {
+    return { patches: new Map(), trimmedCount: 0, message: 'Nie znaleziono połaci dachowej.' };
+  }
+
+  // Determine the roof's local thin axis and downward-facing underside normal in world space
+  const q = getPartQuaternion(roof);
+  const localThinVec =
+    roof.height <= roof.width && roof.height <= roof.depth
+      ? new THREE.Vector3(0, -1, 0)
+      : roof.depth <= roof.width && roof.depth <= roof.height
+      ? new THREE.Vector3(0, 0, -1)
+      : new THREE.Vector3(-1, 0, 0);
+  const halfRoofThick = Math.min(roof.width, roof.height, roof.depth) / 2;
+
+  const worldNormal = localThinVec.clone().applyQuaternion(q).normalize();
+  // Ensure worldNormal points downward (negative Y) so we cut at the underside of the roof
+  if (worldNormal.y > 0) {
+    worldNormal.negate();
+  }
+  if (Math.abs(worldNormal.y) < 0.15) {
+    return {
+      patches: new Map(),
+      trimmedCount: 0,
+      message: 'Wskazany element jest pionowy — wskaż pochyłą połać dachu lub krokiew.',
+    };
+  }
+
+  const roofCenter = new THREE.Vector3(roof.position[0], roof.position[1], roof.position[2]);
+  const undersidePoint = roofCenter.clone().addScaledVector(worldNormal, halfRoofThick);
+
+  // Plane equation: n · (P - undersidePoint) = 0 => y(x, z) = undersidePoint.y - (nx*(x-x0) + nz*(z-z0)) / ny
+  const planeYAt = (x: number, z: number): number =>
+    undersidePoint.y -
+    (worldNormal.x * (x - undersidePoint.x) + worldNormal.z * (z - undersidePoint.z)) /
+      worldNormal.y;
+
+  const patches = new Map<string, Partial<FurniturePart>>();
+
+  for (const id of partIds) {
+    if (id === roofPartId) continue;
+    const p = allParts.find((x) => x.id === id);
+    if (!p || p.kind === 'appliance' || p.hardwareTag === 'timber_connector') continue;
+
+    const box = getPartWorldBox(p);
+    const spanX = box.maxX - box.minX;
+    const spanZ = box.maxZ - box.minZ;
+    const bottomY = box.minY;
+    const cx = (box.minX + box.maxX) / 2;
+    const cz = (box.minZ + box.maxZ) / 2;
+
+    // Determine whether the board's wide face runs along X (thin in Z) or along Z (thin in X)
+    const alongX = spanX >= spanZ;
+    const thickness = Math.max(4, Math.round(alongX ? spanZ : spanX));
+    const faceWidth = Math.max(12, Math.round(alongX ? spanX : spanZ));
+
+    const yLeft = alongX ? planeYAt(box.minX, cz) : planeYAt(cx, box.minZ);
+    const yRight = alongX ? planeYAt(box.maxX, cz) : planeYAt(cx, box.maxZ);
+
+    const hLeft = Math.max(20, Math.round(yLeft - bottomY));
+    const hRight = Math.max(20, Math.round(yRight - bottomY));
+    const maxH = Math.max(hLeft, hRight);
+
+    const slopeTopLeft = Math.max(0, maxH - hLeft);
+    const slopeTopRight = Math.max(0, maxH - hRight);
+    const isSloped = Math.abs(slopeTopLeft - slopeTopRight) >= 2;
+
+    if (isSloped) {
+      // Sloped part always extrudes along local Z; rotate [0, 90, 0] if board runs along Z
+      patches.set(id, {
+        kind: 'sloped',
+        width: faceWidth,
+        height: maxH,
+        depth: thickness,
+        position: [Math.round(cx), Math.round(bottomY + maxH / 2), Math.round(cz)],
+        rotation: alongX ? [0, 0, 0] : [0, 90, 0],
+        slopeTopLeft: alongX ? slopeTopLeft : slopeTopRight,
+        slopeTopRight: alongX ? slopeTopRight : slopeTopLeft,
+        slopeBottomLeft: 0,
+        slopeBottomRight: 0,
+      });
+    } else {
+      // Flat horizontal trim
+      patches.set(id, {
+        height: maxH,
+        position: [p.position[0], Math.round(bottomY + maxH / 2), p.position[2]],
+      });
+    }
+  }
+
+  return {
+    patches,
+    trimmedCount: patches.size,
+    message:
+      patches.size > 0
+        ? `Przycięto ${patches.size} elem. idealnie pod skos połaci „${roof.name}”.`
+        : 'Nie udało się przyciąć zaznaczonych elementów.',
+  };
+}

@@ -739,6 +739,200 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
   const hasCutouts = Boolean(part.cutouts && part.cutouts.length > 0);
   const cornerR = Math.max(0, (part.cornerRadiusMm ?? 0) * MM_TO_M);
 
+  // Galvanized structural timber connectors (kątownik ciesielski, wieszak belki, płytka perforowana)
+  if (part.connectorKind) {
+    const steelT = Math.min(0.0035, Math.min(w, h, d) * 0.14);
+    if (part.connectorKind === 'angle_bracket_90') {
+      const shape = new THREE.Shape();
+      shape.moveTo(-w / 2, -h / 2);
+      shape.lineTo(w / 2, -h / 2);
+      shape.lineTo(w / 2, -h / 2 + steelT);
+      shape.lineTo(-w / 2 + steelT, -h / 2 + steelT);
+      shape.lineTo(-w / 2 + steelT, h / 2);
+      shape.lineTo(-w / 2, h / 2);
+      shape.closePath();
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: Math.max(0.012, d),
+        bevelEnabled: true,
+        bevelThickness: 0.0006,
+        bevelSize: 0.0006,
+        bevelSegments: 1,
+      });
+      geo.translate(0, 0, -Math.max(0.012, d) / 2);
+      geo.computeVertexNormals();
+      applyWorldScaleUVs(geo, false, [w, h, d], 'z', part.id);
+      assignFaceEdgeGroups(geo, [w, h, d], 'z');
+      return geo;
+    }
+    if (part.connectorKind === 'joist_hanger') {
+      // U-shaped stirrup profile with top outward mounting flanges
+      const wing = Math.min(w * 0.28, 0.024);
+      const innerHalfW = Math.max(0.01, w / 2 - wing);
+      const shape = new THREE.Shape();
+      shape.moveTo(-innerHalfW - wing, h / 2);
+      shape.lineTo(-innerHalfW - wing, h / 2 - steelT);
+      shape.lineTo(-innerHalfW - steelT, h / 2 - steelT);
+      shape.lineTo(-innerHalfW - steelT, -h / 2);
+      shape.lineTo(innerHalfW + steelT, -h / 2);
+      shape.lineTo(innerHalfW + steelT, h / 2 - steelT);
+      shape.lineTo(innerHalfW + wing, h / 2 - steelT);
+      shape.lineTo(innerHalfW + wing, h / 2);
+      shape.lineTo(innerHalfW, h / 2);
+      shape.lineTo(innerHalfW, -h / 2 + steelT);
+      shape.lineTo(-innerHalfW, -h / 2 + steelT);
+      shape.lineTo(-innerHalfW, h / 2);
+      shape.closePath();
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: Math.max(0.02, d),
+        bevelEnabled: true,
+        bevelThickness: 0.0005,
+        bevelSize: 0.0005,
+        bevelSegments: 1,
+      });
+      geo.translate(0, 0, -Math.max(0.02, d) / 2);
+      geo.computeVertexNormals();
+      applyWorldScaleUVs(geo, false, [w, h, d], 'z', part.id);
+      assignFaceEdgeGroups(geo, [w, h, d], 'z');
+      return geo;
+    }
+    if (part.connectorKind === 'nail_plate') {
+      const shape = createRoundedRectShape(w, h, Math.min(0.004, w * 0.06, h * 0.06));
+      // Perforated nail hole grid
+      const cols = Math.max(3, Math.min(7, Math.floor(w / 0.022)));
+      const rows = Math.max(2, Math.min(4, Math.floor(h / 0.022)));
+      const holeR = Math.min(0.0026, w / (cols * 5), h / (rows * 5));
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const hx = -w * 0.36 + (cols > 1 ? (c / (cols - 1)) * w * 0.72 : 0);
+          const hy = -h * 0.32 + (rows > 1 ? (r / (rows - 1)) * h * 0.64 : 0);
+          const hole = new THREE.Path();
+          hole.absarc(hx, hy, holeR, 0, Math.PI * 2, true);
+          shape.holes.push(hole);
+        }
+      }
+      const plateT = Math.max(0.0025, Math.min(0.006, d));
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: plateT,
+        bevelEnabled: false,
+        curveSegments: 8,
+      });
+      geo.translate(0, 0, -plateT / 2);
+      geo.computeVertexNormals();
+      applyWorldScaleUVs(geo, false, [w, h, d], 'z', part.id);
+      assignFaceEdgeGroups(geo, [w, h, d], 'z');
+      return geo;
+    }
+  }
+
+  // Structural beam / board with carpentry joinery notches (half-lap, tenon, mortise, dovetail)
+  if (
+    part.joinery &&
+    part.joinery.length > 0 &&
+    part.kind !== 'custom' &&
+    part.kind !== 'sloped' &&
+    !hasCutouts
+  ) {
+    // Identify beam's longest axis (L), notch depth axis (T), and extrusion width axis (E)
+    const dims: Array<{ axis: 'x' | 'y' | 'z'; val: number }> = [
+      { axis: 'x', val: w },
+      { axis: 'y', val: h },
+      { axis: 'z', val: d },
+    ];
+    dims.sort((a, b) => b.val - a.val);
+    const longAxis = dims[0].axis;
+    const L = dims[0].val;
+    const T = dims[1].val;
+    const E = dims[2].val;
+
+    // Build 2D silhouette in (u along L in [-L/2..L/2], v along T in [-T/2..T/2])
+    // Carve top (+v) and bottom (-v) notches cleanly from the beam profile
+    type NotchInterval = { u0: number; u1: number; cutDepth: number; side: 'top' | 'bottom' };
+    const notches: NotchInterval[] = [];
+    for (const j of part.joinery) {
+      const jLen = Math.min(L * 0.45, Math.max(0.008, j.lengthMm * MM_TO_M));
+      const jDep = Math.min(T * 0.72, Math.max(0.004, j.depthMm * MM_TO_M));
+      let u0 = -L / 2;
+      let u1 = -L / 2 + jLen;
+      if (j.end === 'end') {
+        u0 = L / 2 - jLen;
+        u1 = L / 2;
+      } else if (j.end === 'middle') {
+        const off = Math.max(-L / 2 + jLen / 2, Math.min(L / 2 - jLen / 2, (j.offsetMm ?? 0) * MM_TO_M));
+        u0 = off - jLen / 2;
+        u1 = off + jLen / 2;
+      }
+      if (j.kind === 'tenon') {
+        // Double-sided shoulder creating a centered tenon tongue!
+        const shoulder = Math.min(T * 0.34, jDep);
+        notches.push({ u0, u1, cutDepth: shoulder, side: 'top' });
+        notches.push({ u0, u1, cutDepth: shoulder, side: 'bottom' });
+      } else {
+        const side: 'top' | 'bottom' =
+          j.face === 'back' || j.face === 'bottom' ? 'bottom' : 'top';
+        notches.push({ u0, u1, cutDepth: jDep, side });
+      }
+    }
+
+    const topNotches = notches.filter((n) => n.side === 'top').sort((a, b) => a.u0 - b.u0);
+    const botNotches = notches.filter((n) => n.side === 'bottom').sort((a, b) => a.u0 - b.u0);
+
+    const shape = new THREE.Shape();
+    // Bottom edge left -> right (-L/2 to +L/2)
+    shape.moveTo(-L / 2, -T / 2);
+    for (const bn of botNotches) {
+      const a0 = Math.max(-L / 2, bn.u0);
+      const a1 = Math.min(L / 2, bn.u1);
+      if (a1 - a0 < 0.002) continue;
+      shape.lineTo(a0, -T / 2);
+      shape.lineTo(a0, -T / 2 + bn.cutDepth);
+      shape.lineTo(a1, -T / 2 + bn.cutDepth);
+      shape.lineTo(a1, -T / 2);
+    }
+    shape.lineTo(L / 2, -T / 2);
+    shape.lineTo(L / 2, T / 2);
+
+    // Top edge right -> left (+L/2 to -L/2)
+    for (let i = topNotches.length - 1; i >= 0; i--) {
+      const tn = topNotches[i];
+      const a0 = Math.max(-L / 2, tn.u0);
+      const a1 = Math.min(L / 2, tn.u1);
+      if (a1 - a0 < 0.002) continue;
+      shape.lineTo(a1, T / 2);
+      shape.lineTo(a1, T / 2 - tn.cutDepth);
+      shape.lineTo(a0, T / 2 - tn.cutDepth);
+      shape.lineTo(a0, T / 2);
+    }
+    shape.lineTo(-L / 2, T / 2);
+    shape.closePath();
+
+    const bevel = Math.min(0.001, T * 0.04, E * 0.04);
+    const innerE = Math.max(0.004, E - bevel * 2);
+    const geo = new THREE.ExtrudeGeometry(shape, {
+      depth: innerE,
+      bevelEnabled: bevel > 0.0002,
+      bevelThickness: bevel,
+      bevelSize: bevel,
+      bevelSegments: 1,
+    });
+    geo.translate(0, 0, -innerE / 2);
+
+    // Orient extruded beam (u=X, v=Y, ext=Z) to match (w, h, d)
+    if (longAxis === 'y') {
+      geo.rotateZ(Math.PI / 2);
+      if (dims[1].axis === 'z') geo.rotateY(Math.PI / 2);
+    } else if (longAxis === 'z') {
+      geo.rotateY(Math.PI / 2);
+      if (dims[1].axis === 'x') geo.rotateZ(Math.PI / 2);
+    } else if (dims[1].axis === 'z') {
+      geo.rotateX(Math.PI / 2);
+    }
+
+    geo.computeVertexNormals();
+    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id);
+    assignFaceEdgeGroups(geo, [w, h, d]);
+    return geo;
+  }
+
   if (part.kind === 'countertop' && !hasCutouts && cornerR <= 0.0005) {
     // Bullnose kitchen worktop cross-section in YZ, extruded along X (width)
     const r = Math.min(h * 0.34, 0.008);

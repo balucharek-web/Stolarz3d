@@ -18,9 +18,11 @@ import {
   DoorOpen,
   Eye,
   EyeOff,
+  FlipHorizontal2,
   FolderOpen,
   Gamepad2,
   Group,
+  Hammer,
   HelpCircle,
   Layers,
   LayoutPanelTop,
@@ -61,7 +63,7 @@ import {
   ScrewType,
   StudioLighting,
 } from '../types/furniture';
-import type { CarpentryJoinMode } from '../engine/carpentry';
+import type { CarpentryJoinMode, CarpentryJoineryActionMode } from '../engine/carpentry';
 
 export type UiMode = 'simple' | 'expert';
 export type SelectionScope = 'group' | 'part';
@@ -165,6 +167,14 @@ interface BottomDockProps {
   onCycleSceneTheme?: () => void;
   onEnterPresentation?: () => void;
   onAddCornerBracket?: () => void;
+  sectionPlaneEnabled?: boolean;
+  onToggleSectionPlane?: () => void;
+  p2pMoveActive?: boolean;
+  onStartP2PMove?: () => void;
+  onStartRoofTrimPick?: () => void;
+  onOpenTimberBuilder?: () => void;
+  onMirrorSelectedGroup?: (axis: 'x' | 'z', asDuplicate: boolean) => void;
+  onApplyCarpentryJoinery?: (mode: CarpentryJoineryActionMode) => void;
 }
 
 const QUICK_INFILL_MATERIALS: Array<{ id: MaterialId; label: string }> = [
@@ -288,6 +298,14 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onAddCornerBracket,
   onFitToAdjacentSurface,
   onStartFitTargetPick,
+  sectionPlaneEnabled = false,
+  onToggleSectionPlane,
+  p2pMoveActive = false,
+  onStartP2PMove,
+  onStartRoofTrimPick,
+  onOpenTimberBuilder,
+  onMirrorSelectedGroup,
+  onApplyCarpentryJoinery,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
@@ -729,6 +747,24 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         + Kątownik
                       </button>
                     )}
+                    {selectedCount === 2 && onApplyCarpentryJoinery && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onApplyCarpentryJoinery('half_lap')}
+                          className="flex min-h-[36px] items-center justify-center rounded-xl border border-amber-400/40 bg-amber-500/12 px-2.5 text-[11px] font-semibold text-amber-200 active:bg-amber-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                        >
+                          Nakładka
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onApplyCarpentryJoinery('mortise_tenon')}
+                          className="flex min-h-[36px] items-center justify-center rounded-xl border border-amber-400/40 bg-amber-500/12 px-2.5 text-[11px] font-semibold text-amber-200 active:bg-amber-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                        >
+                          Czop+gniazdo
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => onAlignSelected('front')}
@@ -1096,6 +1132,19 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           <span>Szkic 2D</span>
                         </button>
                       )}
+                      {onOpenTimberBuilder && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileMenuOpen(false);
+                            onOpenTimberBuilder();
+                          }}
+                          className="col-span-2 flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-200 active:bg-amber-500/25"
+                        >
+                          <Hammer className="h-4 w-4 text-amber-400" />
+                          <span>Kreator konstrukcji i dachu 3D</span>
+                        </button>
+                      )}
                     </div>
 
                     {/* Expert Extra CAD Tools */}
@@ -1344,6 +1393,23 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         >
                           <Map className="h-4 w-4 text-amber-400" />
                           <span>{viewMode === 'plan2d' ? 'Widok 3D' : 'Rzut Plan 2D'}</span>
+                        </button>
+                      )}
+                      {onToggleSectionPlane && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleSectionPlane();
+                            setMobileMenuOpen(false);
+                          }}
+                          className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold ${
+                            sectionPlaneEnabled
+                              ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                              : 'border-white/[0.08] bg-white/[0.04] text-zinc-100'
+                          }`}
+                        >
+                          <Scissors className="h-4 w-4 text-amber-400" />
+                          <span>Przekrój 3D</span>
                         </button>
                       )}
                       {onCycleSceneTheme && (
@@ -1802,6 +1868,34 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           + Kątownik
                         </button>
                       )}
+                      {selectedCount === 2 && onApplyCarpentryJoinery && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onApplyCarpentryJoinery('half_lap')}
+                            title="Wytnij połączenie na nakładkę (Half-Lap) na styku 2 zaznaczonych kantówek"
+                            className="h-7 rounded-lg border border-amber-400/40 bg-amber-500/14 px-2 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/28 cursor-pointer whitespace-nowrap transition-colors"
+                          >
+                            Nakładka
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onApplyCarpentryJoinery('mortise_tenon')}
+                            title="Utwórz czop + gniazdo w 2 stykających się belkach"
+                            className="h-7 rounded-lg border border-amber-400/40 bg-amber-500/14 px-2 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/28 cursor-pointer whitespace-nowrap transition-colors"
+                          >
+                            Czop+gniazdo
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onApplyCarpentryJoinery('joist_hanger')}
+                            title="Wstaw ocynkowany wieszak belki w punkt styku"
+                            className="h-7 rounded-lg border border-emerald-400/40 bg-emerald-500/14 px-2 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/28 cursor-pointer whitespace-nowrap transition-colors"
+                          >
+                            + Wieszak
+                          </button>
+                        </>
+                      )}
                       <div className="mx-0.5 h-4 w-px bg-white/[0.1] shrink-0" aria-hidden="true" />
                     </>
                   ) : null}
@@ -2058,6 +2152,41 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         <span>90°</span>
                       </button>
                     )}
+                    {onStartP2PMove && (
+                      <button
+                        type="button"
+                        onClick={onStartP2PMove}
+                        title="Przesuń precyzyjnie punkt-do-punktu (kliknij narożnik A na elemencie → narożnik B docelowy)"
+                        className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          p2pMoveActive
+                            ? 'border-sky-400 bg-sky-500 text-zinc-950 font-semibold'
+                            : 'border-sky-400/35 bg-sky-500/12 text-sky-200 hover:bg-sky-500/25'
+                        }`}
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                        <span className="hidden lg:inline">Pkt→Pkt</span>
+                      </button>
+                    )}
+                    {onMirrorSelectedGroup && (
+                      <button
+                        type="button"
+                        onClick={() => onMirrorSelectedGroup('x', true)}
+                        title="Odbij lustrzanie (kopia całej zaznaczonej grupy lub elementu w osi X)"
+                        className={alignBtn}
+                      >
+                        <FlipHorizontal2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {onStartRoofTrimPick && (
+                      <button
+                        type="button"
+                        onClick={onStartRoofTrimPick}
+                        title="Przytnij zaznaczone słupki lub ściany idealnie do płaszczyzny dachu (kliknij dach)"
+                        className={alignBtn}
+                      >
+                        <Scissors className="h-3.5 w-3.5 text-amber-300" />
+                      </button>
+                    )}
                     {onDuplicateSelected && (
                       <button
                         type="button"
@@ -2221,6 +2350,34 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 >
                   <Map className="h-3.5 w-3.5" />
                   <span>Plan 2D</span>
+                </button>
+              )}
+
+              {onToggleSectionPlane && (
+                <button
+                  type="button"
+                  onClick={onToggleSectionPlane}
+                  className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    sectionPlaneEnabled
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-200 hover:bg-white/[0.07] hover:text-white'
+                  }`}
+                  title="Przekrój 3D na żywo (płaszczyzna tnąca X / Y / Z)"
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  <span>Przekrój</span>
+                </button>
+              )}
+
+              {onOpenTimberBuilder && (
+                <button
+                  type="button"
+                  onClick={onOpenTimberBuilder}
+                  className="flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-amber-200 hover:bg-amber-500/15 whitespace-nowrap cursor-pointer transition-colors"
+                  title="Kreator konstrukcji ciesielskiej i dachu 3D (buda, wiata, szkielet C24)"
+                >
+                  <Hammer className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="hidden xl:inline">Dach / Rama</span>
                 </button>
               )}
 

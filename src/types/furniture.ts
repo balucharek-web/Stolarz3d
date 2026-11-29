@@ -229,6 +229,40 @@ export interface MiterEdgesConfig {
   bottom?: boolean;
 }
 
+export type CarpentryJoineryKind = 'half_lap' | 'mortise' | 'tenon' | 'dovetail_notch';
+
+export interface CarpentryJoineryOp {
+  id: string;
+  kind: CarpentryJoineryKind;
+  /** Position along the longest beam axis: start (-), end (+), or middle (offsetMm from center) */
+  end: 'start' | 'end' | 'middle';
+  /** Face from which the notch/mortise is milled */
+  face: 'front' | 'back' | 'top' | 'bottom';
+  /** Length of notch/tenon along the beam's long axis (mm) */
+  lengthMm: number;
+  /** Depth of notch/mortise/shoulder (mm) */
+  depthMm: number;
+  /** Width of mortise/tenon pocket across beam width (mm) */
+  widthMm?: number;
+  /** Offset from beam center along long axis when end === 'middle' (mm) */
+  offsetMm?: number;
+  label?: string;
+}
+
+export type TimberConnectorKind =
+  | 'angle_bracket_90'
+  | 'joist_hanger'
+  | 'nail_plate'
+  | 'carriage_bolt_m10';
+
+export interface SectionPlaneState {
+  enabled: boolean;
+  axis: 'x' | 'y' | 'z';
+  /** Slice coordinate in world mm along active axis */
+  offsetMm: number;
+  invert: boolean;
+}
+
 export interface FurniturePart {
   id: string;
   name: string;
@@ -294,7 +328,14 @@ export interface FurniturePart {
     | 'door_inset'
     | 'sliding_door'
     | 'flap_door'
-    | 'wall_filler';
+    | 'wall_filler'
+    | 'timber_connector';
+  /** Structural carpentry joinery notches (half-lap, mortise, tenon, dovetail) */
+  joinery?: CarpentryJoineryOp[];
+  /** Galvanized structural timber connector type (when hardwareTag === 'timber_connector') */
+  connectorKind?: TimberConnectorKind;
+  /** Nesting stock classification override: auto-detect, 2D sheet, or 1D linear bar */
+  stockMode?: 'auto' | 'sheet' | 'linear';
   /** Enable dual System 32 (Ø5 mm every 32 mm, 37 mm inset) adjustable shelf-pin drilling rows */
   system32ShelfHoles?: boolean;
   /** Horizontal slide direction and travel (mm) for sliding wardrobe doors */
@@ -334,7 +375,14 @@ export interface MeasureSegment {
 
 export interface QuoteSettings {
   companyName: string;
+  companyNip?: string;
+  companyPhone?: string;
+  companyEmail?: string;
+  companyLogoDataUrl?: string;
   clientName: string;
+  deliveryLeadDays?: number;
+  offerValidDays?: number;
+  hideMarginOnClientOffer?: boolean;
   cuttingPricePerMbPln: number;
   edgeBandingPricePerMbPln: number;
   hingePricePln: number;
@@ -343,6 +391,7 @@ export interface QuoteSettings {
   legPricePln: number;
   fastenerPricePln: number;
   flapLiftPricePln?: number;
+  connectorPricePln?: number;
   laborHours: number;
   laborRatePln: number;
   marginPercent: number;
@@ -352,7 +401,14 @@ export interface QuoteSettings {
 
 export const DEFAULT_QUOTE_SETTINGS: QuoteSettings = {
   companyName: 'Moja Pracownia Stolarska',
+  companyNip: '',
+  companyPhone: '',
+  companyEmail: '',
+  companyLogoDataUrl: '',
   clientName: 'Klient indywidualny',
+  deliveryLeadDays: 14,
+  offerValidDays: 14,
+  hideMarginOnClientOffer: true,
   cuttingPricePerMbPln: 3.5,
   edgeBandingPricePerMbPln: 7.5,
   hingePricePln: 18,
@@ -361,6 +417,7 @@ export const DEFAULT_QUOTE_SETTINGS: QuoteSettings = {
   legPricePln: 8,
   fastenerPricePln: 0.45,
   flapLiftPricePln: 145,
+  connectorPricePln: 9.5,
   laborHours: 8,
   laborRatePln: 110,
   marginPercent: 20,

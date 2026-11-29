@@ -4,6 +4,8 @@ import {
   MATERIAL_MAP,
   SCREW_MAP,
   type ApplianceModel,
+  type CarpentryJoineryKind,
+  type CarpentryJoineryOp,
   type DadoGrooveConfig,
   type DrawerSlideType,
   type EdgeBandingConfig,
@@ -38,6 +40,7 @@ import {
   type RoomWallObstacleType,
   type ScrewType,
   type SurfaceFinish,
+  type TimberConnectorKind,
 } from '../types/furniture';
 
 const LEGACY_STORAGE_KEY = 'stolarz3d_project_v1';
@@ -138,6 +141,19 @@ const VALID_HW_TAGS = new Set([
   'sliding_door',
   'flap_door',
   'wall_filler',
+  'timber_connector',
+]);
+const VALID_JOINERY_KINDS = new Set<CarpentryJoineryKind>([
+  'half_lap',
+  'mortise',
+  'tenon',
+  'dovetail_notch',
+]);
+const VALID_CONNECTOR_KINDS = new Set<TimberConnectorKind>([
+  'angle_bracket_90',
+  'joist_hanger',
+  'nail_plate',
+  'carriage_bolt_m10',
 ]);
 
 function sanitizeLedGroove(raw: unknown): LedGrooveConfig | undefined {
@@ -449,6 +465,39 @@ function sanitizeMiter45(raw: unknown): MiterEdgesConfig | undefined {
   return res.left || res.right || res.top || res.bottom ? res : undefined;
 }
 
+function sanitizeJoinery(raw: unknown): CarpentryJoineryOp[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: CarpentryJoineryOp[] = [];
+  for (let i = 0; i < Math.min(raw.length, 16); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const j = item as Record<string, unknown>;
+    const kind =
+      typeof j.kind === 'string' && VALID_JOINERY_KINDS.has(j.kind as CarpentryJoineryKind)
+        ? (j.kind as CarpentryJoineryKind)
+        : 'half_lap';
+    const end = j.end === 'start' || j.end === 'end' || j.end === 'middle' ? j.end : 'start';
+    const face =
+      j.face === 'front' || j.face === 'back' || j.face === 'top' || j.face === 'bottom'
+        ? j.face
+        : 'front';
+    out.push({
+      id: typeof j.id === 'string' && j.id.trim() ? j.id.trim() : `j_${i}`,
+      kind,
+      end,
+      face,
+      lengthMm: toFiniteNumber(j.lengthMm, 50, 8, 600),
+      depthMm: toFiniteNumber(j.depthMm, 25, 4, 250),
+      widthMm:
+        j.widthMm !== undefined ? toFiniteNumber(j.widthMm, 20, 6, 300) : undefined,
+      offsetMm:
+        j.offsetMm !== undefined ? toFiniteNumber(j.offsetMm, 0, -5000, 5000) : undefined,
+      label: typeof j.label === 'string' ? j.label.slice(0, 40) : undefined,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function sanitizeImportedProject(
   raw: unknown
 ): { project: FurnitureProject | null; error?: string } {
@@ -565,6 +614,16 @@ export function sanitizeImportedProject(
       hardwareTag:
         typeof p.hardwareTag === 'string' && VALID_HW_TAGS.has(p.hardwareTag)
           ? (p.hardwareTag as FurniturePart['hardwareTag'])
+          : undefined,
+      joinery: sanitizeJoinery(p.joinery),
+      connectorKind:
+        typeof p.connectorKind === 'string' &&
+        VALID_CONNECTOR_KINDS.has(p.connectorKind as TimberConnectorKind)
+          ? (p.connectorKind as TimberConnectorKind)
+          : undefined,
+      stockMode:
+        p.stockMode === 'sheet' || p.stockMode === 'linear' || p.stockMode === 'auto'
+          ? p.stockMode
           : undefined,
       applianceModel:
         typeof p.applianceModel === 'string' &&
@@ -1006,5 +1065,117 @@ export function saveOffcuts(offcuts: OffcutRemnant[]): void {
     // Ignore quota errors
   }
 }
+
+export interface SharedClientPayload {
+  project: FurnitureProject;
+  companyName?: string;
+  companyPhone?: string;
+  companyEmail?: string;
+  clientName?: string;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(b64: string): Uint8Array {
+  const padded = b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4);
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Encodes a read-only 3D client showcase snapshot into a compact URL hash (#share=...).
+ * Uses native CompressionStream('deflate-raw') when available for ~4-6x smaller URLs.
+ */
+export async function encodeShareProjectUrl(
+  project: FurnitureProject,
+  meta?: { companyName?: string; companyPhone?: string; companyEmail?: string; clientName?: string }
+): Promise<{ url: string; tooLarge: boolean; length: number }> {
+  // Trim redundant heavy fields for ultra-compact client preview payload
+  const compactProject: FurnitureProject = {
+    id: project.id,
+    name: project.name,
+    parts: project.parts.filter((p) => !p.hidden),
+    fasteners: project.fasteners.slice(0, 600),
+    room: project.room?.enabled ? project.room : undefined,
+  };
+  const payload: SharedClientPayload = {
+    project: compactProject,
+    companyName: meta?.companyName?.slice(0, 80),
+    companyPhone: meta?.companyPhone?.slice(0, 40),
+    companyEmail: meta?.companyEmail?.slice(0, 80),
+    clientName: meta?.clientName?.slice(0, 80),
+  };
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+
+  let encodedToken: string;
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const cs = new CompressionStream('deflate-raw');
+      const writer = cs.writable.getWriter();
+      writer.write(jsonBytes);
+      writer.close();
+      const buf = await new Response(cs.readable).arrayBuffer();
+      encodedToken = `z.${bytesToBase64Url(new Uint8Array(buf))}`;
+    } catch {
+      encodedToken = `r.${bytesToBase64Url(jsonBytes)}`;
+    }
+  } else {
+    encodedToken = `r.${bytesToBase64Url(jsonBytes)}`;
+  }
+
+  const base = `${window.location.origin}${window.location.pathname}`;
+  const url = `${base}#share=${encodedToken}`;
+  return { url, tooLarge: url.length > 24000, length: url.length };
+}
+
+/**
+ * Decodes a read-only client 3D preview payload from window.location.hash (#share=...).
+ */
+export async function decodeShareProjectFromHash(
+  hash: string
+): Promise<SharedClientPayload | null> {
+  const match = hash.match(/#share=([zr])\.([A-Za-z0-9\-_]+)/);
+  if (!match) return null;
+  const [, mode, token] = match;
+  try {
+    const rawBytes = base64UrlToBytes(token);
+    let jsonStr: string;
+    if (mode === 'z' && typeof DecompressionStream !== 'undefined') {
+      const ds = new DecompressionStream('deflate-raw');
+      const writer = ds.writable.getWriter();
+      writer.write(rawBytes as unknown as BufferSource);
+      writer.close();
+      const buf = await new Response(ds.readable).arrayBuffer();
+      jsonStr = new TextDecoder().decode(buf);
+    } else {
+      jsonStr = new TextDecoder().decode(rawBytes);
+    }
+    const parsed = JSON.parse(jsonStr) as Partial<SharedClientPayload>;
+    if (!parsed || !parsed.project) return null;
+    const { project } = sanitizeImportedProject(parsed.project);
+    if (!project) return null;
+    return {
+      project,
+      companyName: typeof parsed.companyName === 'string' ? parsed.companyName : undefined,
+      companyPhone: typeof parsed.companyPhone === 'string' ? parsed.companyPhone : undefined,
+      companyEmail: typeof parsed.companyEmail === 'string' ? parsed.companyEmail : undefined,
+      clientName: typeof parsed.clientName === 'string' ? parsed.clientName : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 
 

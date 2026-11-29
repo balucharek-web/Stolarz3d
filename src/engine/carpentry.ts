@@ -4737,3 +4737,378 @@ export function fitPartToAdjacentSurface(
   });
 }
 
+/**
+ * Mirrors an entire selection or grouped wall/cabinet across the X or Z axis,
+ * flipping positions, rotations, sloped corners, custom polygons, cutouts, hinge/handle sides,
+ * and cloning/mirroring all attached fasteners!
+ */
+export function mirrorPartsGroup(
+  partIds: string[],
+  allParts: FurniturePart[],
+  allFasteners: Fastener[],
+  axis: 'x' | 'z',
+  asDuplicate: boolean
+): {
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  selectedIds: string[];
+  message: string;
+} {
+  const idSet = new Set(partIds);
+  const targets = allParts.filter((p) => idSet.has(p.id) && !p.locked);
+  if (targets.length === 0) {
+    return {
+      parts: allParts,
+      fasteners: allFasteners,
+      selectedIds: partIds,
+      message: 'Brak odblokowanych elementów do odbicia lustrzanego.',
+    };
+  }
+
+  const groupBox = getCombinedWorldBox(targets);
+  // Mirror across group center when flipping in place, or across outer edge + 60 mm gap when duplicating
+  const pivot =
+    axis === 'x'
+      ? asDuplicate
+        ? groupBox.maxX + 30
+        : (groupBox.minX + groupBox.maxX) / 2
+      : asDuplicate
+      ? groupBox.maxZ + 30
+      : (groupBox.minZ + groupBox.maxZ) / 2;
+
+  const newGroupId =
+    asDuplicate && targets.length > 1
+      ? `mir_${Date.now().toString(36)}`
+      : undefined;
+
+  const idMap = new Map<string, string>();
+  const mirroredList: FurniturePart[] = [];
+
+  for (let i = 0; i < targets.length; i++) {
+    const p = targets[i];
+    const nextId = asDuplicate
+      ? `part_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 5)}`
+      : p.id;
+    idMap.set(p.id, nextId);
+
+    const pos: [number, number, number] = [...p.position];
+    if (axis === 'x') {
+      pos[0] = Math.round((2 * pivot - pos[0]) * 10) / 10;
+    } else {
+      pos[2] = Math.round((2 * pivot - pos[2]) * 10) / 10;
+    }
+
+    const rot: [number, number, number] = [...p.rotation];
+    if (axis === 'x') {
+      rot[1] = -rot[1];
+      rot[2] = -rot[2];
+    } else {
+      rot[0] = -rot[0];
+      rot[1] = -rot[1];
+    }
+
+    const flipSide = (s?: FurniturePart['handleSide']): FurniturePart['handleSide'] => {
+      if (s === 'left') return 'right';
+      if (s === 'right') return 'left';
+      return s;
+    };
+
+    const nextPoly =
+      p.kind === 'custom' && p.customPolygon && axis === 'x'
+        ? p.customPolygon.map(([x, y]) => [-x, y] as [number, number]).reverse()
+        : p.customPolygon;
+
+    const nextCutouts =
+      p.cutouts && axis === 'x'
+        ? p.cutouts.map((c) => ({
+            ...c,
+            xMm: -c.xMm,
+            openEdge:
+              c.openEdge === 'left'
+                ? ('right' as const)
+                : c.openEdge === 'right'
+                ? ('left' as const)
+                : c.openEdge,
+          }))
+        : p.cutouts;
+
+    const mirrored: FurniturePart = {
+      ...p,
+      id: nextId,
+      name: asDuplicate ? `${p.name} (lustro)` : p.name,
+      position: pos,
+      rotation: rot,
+      groupId: asDuplicate ? newGroupId ?? p.groupId : p.groupId,
+      handleSide: axis === 'x' ? flipSide(p.handleSide) : p.handleSide,
+      hingeSide: axis === 'x' ? flipSide(p.hingeSide) : p.hingeSide,
+      slidingDirection:
+        axis === 'x' && p.slidingDirection
+          ? p.slidingDirection === 'left'
+            ? 'right'
+            : 'left'
+          : p.slidingDirection,
+      slopeTopLeft: axis === 'x' ? p.slopeTopRight : p.slopeTopLeft,
+      slopeTopRight: axis === 'x' ? p.slopeTopLeft : p.slopeTopRight,
+      slopeBottomLeft: axis === 'x' ? p.slopeBottomRight : p.slopeBottomLeft,
+      slopeBottomRight: axis === 'x' ? p.slopeBottomLeft : p.slopeBottomRight,
+      beamCutStartDeg: axis === 'x' ? p.beamCutEndDeg : p.beamCutStartDeg,
+      beamCutEndDeg: axis === 'x' ? p.beamCutStartDeg : p.beamCutEndDeg,
+      customPolygon: nextPoly,
+      cutouts: nextCutouts,
+    };
+    mirroredList.push(mirrored);
+  }
+
+  const nextParts = asDuplicate
+    ? [...allParts, ...mirroredList]
+    : allParts.map((p) => {
+        const rep = mirroredList.find((m) => m.id === p.id);
+        return rep ?? p;
+      });
+
+  const targetFasteners = allFasteners.filter((f) => idSet.has(f.partId));
+  const mirroredFasteners: Fastener[] = targetFasteners.map((f, idx) => {
+    const lp: [number, number, number] = [...f.localPosition];
+    const ln: [number, number, number] = [...f.localNormal];
+    if (axis === 'x') {
+      lp[0] = -lp[0];
+      ln[0] = -ln[0];
+    } else {
+      lp[2] = -lp[2];
+      ln[2] = -ln[2];
+    }
+    return {
+      ...f,
+      id: asDuplicate ? `fm_${Date.now().toString(36)}_${idx}` : f.id,
+      partId: idMap.get(f.partId) ?? f.partId,
+      targetPartId: f.targetPartId ? idMap.get(f.targetPartId) : undefined,
+      localPosition: lp,
+      localNormal: ln,
+    };
+  });
+
+  const nextFasteners = asDuplicate
+    ? [...allFasteners, ...mirroredFasteners]
+    : allFasteners.map((f) => {
+        const rep = mirroredFasteners.find((m) => m.id === f.id);
+        return rep ?? f;
+      });
+
+  const axisLabel = axis === 'x' ? 'X (lewo/prawo)' : 'Z (przód/tył)';
+  return {
+    parts: nextParts,
+    fasteners: nextFasteners,
+    selectedIds: mirroredList.map((m) => m.id),
+    message: asDuplicate
+      ? `Utworzono lustrzaną kopię ${mirroredList.length} elem. w osi ${axisLabel}.`
+      : `Odbito lustrzanie ${mirroredList.length} elem. w osi ${axisLabel}.`,
+  };
+}
+
+export type CarpentryJoineryActionMode =
+  | 'half_lap'
+  | 'mortise_tenon'
+  | 'angle_bracket_90'
+  | 'joist_hanger'
+  | 'nail_plate';
+
+/**
+ * Applies real carpentry timber joinery between 2 selected beams/posts:
+ * - half_lap: opposing half-thickness interlocking notches on both beams
+ * - mortise_tenon: tenon shoulder on abutting beam + matching mortise pocket on receiving post
+ * - angle_bracket_90 / joist_hanger / nail_plate: places realistic 3D galvanized steel connector at joint
+ */
+export function applyCarpentryJoinery(
+  partIds: string[],
+  allParts: FurniturePart[],
+  mode: CarpentryJoineryActionMode
+): {
+  patches: Map<string, Partial<FurniturePart>>;
+  addedParts: FurniturePart[];
+  message: string;
+} {
+  const patches = new Map<string, Partial<FurniturePart>>();
+  const addedParts: FurniturePart[] = [];
+
+  const sel = partIds
+    .map((id) => allParts.find((p) => p.id === id))
+    .filter((p): p is FurniturePart => Boolean(p && p.kind !== 'appliance'));
+
+  if (sel.length < 2) {
+    return {
+      patches,
+      addedParts,
+      message: 'Zaznacz dokładnie 2 stykające się lub krzyżujące kantówki / belki.',
+    };
+  }
+
+  const [a, b] = sel;
+  const boxA = getPartWorldBox(a);
+  const boxB = getPartWorldBox(b);
+
+  // Compute joint centroid between boxes
+  const ixMin = Math.max(boxA.minX, boxB.minX);
+  const ixMax = Math.min(boxA.maxX, boxB.maxX);
+  const iyMin = Math.max(boxA.minY, boxB.minY);
+  const iyMax = Math.min(boxA.maxY, boxB.maxY);
+  const izMin = Math.max(boxA.minZ, boxB.minZ);
+  const izMax = Math.min(boxA.maxZ, boxB.maxZ);
+
+  const jointX = ixMin <= ixMax ? (ixMin + ixMax) / 2 : (boxA.minX + boxA.maxX + boxB.minX + boxB.maxX) / 4;
+  const jointY = iyMin <= iyMax ? (iyMin + iyMax) / 2 : (boxA.minY + boxA.maxY + boxB.minY + boxB.maxY) / 4;
+  const jointZ = izMin <= izMax ? (izMin + izMax) / 2 : (boxA.minZ + boxA.maxZ + boxB.minZ + boxB.maxZ) / 4;
+
+  // Determine long axis of a beam and where the joint sits along it ('start' | 'end' | 'middle')
+  const classifyJointOnBeam = (p: FurniturePart, box: WorldBox) => {
+    const sx = box.maxX - box.minX;
+    const sy = box.maxY - box.minY;
+    const sz = box.maxZ - box.minZ;
+    const longAxis: AxisKey = sx >= sy && sx >= sz ? 'x' : sy >= sx && sy >= sz ? 'y' : 'z';
+    const minVal = longAxis === 'x' ? box.minX : longAxis === 'y' ? box.minY : box.minZ;
+    const maxVal = longAxis === 'x' ? box.maxX : longAxis === 'y' ? box.maxY : box.maxZ;
+    const jointVal = longAxis === 'x' ? jointX : longAxis === 'y' ? jointY : jointZ;
+    const span = Math.max(10, maxVal - minVal);
+    const rel = (jointVal - minVal) / span;
+    const end: 'start' | 'end' | 'middle' = rel < 0.22 ? 'start' : rel > 0.78 ? 'end' : 'middle';
+    const offsetMm = Math.round(jointVal - (minVal + maxVal) / 2);
+    const thickness = Math.round(Math.min(p.width, p.height, p.depth));
+    return { longAxis, end, offsetMm, thickness };
+  };
+
+  if (mode === 'half_lap') {
+    const infoA = classifyJointOnBeam(a, boxA);
+    const infoB = classifyJointOnBeam(b, boxB);
+    const lapLenA = Math.max(25, Math.min(200, Math.round(Math.min(b.width, b.height, b.depth) + 4)));
+    const lapLenB = Math.max(25, Math.min(200, Math.round(Math.min(a.width, a.height, a.depth) + 4)));
+    const depthA = Math.max(8, Math.round(infoA.thickness / 2));
+    const depthB = Math.max(8, Math.round(infoB.thickness / 2));
+
+    patches.set(a.id, {
+      joinery: [
+        ...(a.joinery ?? []),
+        {
+          id: `hl_${Date.now().toString(36)}_a`,
+          kind: 'half_lap',
+          end: infoA.end,
+          face: 'front',
+          lengthMm: lapLenA,
+          depthMm: depthA,
+          offsetMm: infoA.end === 'middle' ? infoA.offsetMm : undefined,
+          label: `Nakładka z ${b.name}`,
+        },
+      ],
+    });
+    patches.set(b.id, {
+      joinery: [
+        ...(b.joinery ?? []),
+        {
+          id: `hl_${Date.now().toString(36)}_b`,
+          kind: 'half_lap',
+          end: infoB.end,
+          face: 'back',
+          lengthMm: lapLenB,
+          depthMm: depthB,
+          offsetMm: infoB.end === 'middle' ? infoB.offsetMm : undefined,
+          label: `Nakładka z ${a.name}`,
+        },
+      ],
+    });
+    return {
+      patches,
+      addedParts,
+      message: `Wykonano złącze na nakładkę (half-lap ${depthA}/${depthB} mm) między „${a.name}” i „${b.name}”.`,
+    };
+  }
+
+  if (mode === 'mortise_tenon') {
+    const infoA = classifyJointOnBeam(a, boxA);
+    const infoB = classifyJointOnBeam(b, boxB);
+    // Whichever beam meets at its end gets the tenon; the other receives the mortise
+    const tenonPart = infoA.end !== 'middle' ? a : b;
+    const mortisePart = tenonPart.id === a.id ? b : a;
+    const tInfo = tenonPart.id === a.id ? infoA : infoB;
+    const mInfo = mortisePart.id === a.id ? infoA : infoB;
+
+    const tenonLen = Math.max(20, Math.min(80, Math.round(mInfo.thickness * 0.65)));
+    const tenonWidth = Math.max(12, Math.round(tInfo.thickness * 0.45));
+    const shoulderDepth = Math.max(6, Math.round((tInfo.thickness - tenonWidth) / 2));
+
+    patches.set(tenonPart.id, {
+      joinery: [
+        ...(tenonPart.joinery ?? []),
+        {
+          id: `tn_${Date.now().toString(36)}`,
+          kind: 'tenon',
+          end: tInfo.end === 'middle' ? 'start' : tInfo.end,
+          face: 'front',
+          lengthMm: tenonLen,
+          depthMm: shoulderDepth,
+          widthMm: tenonWidth,
+          label: `Czop ${tenonLen}×${tenonWidth} mm`,
+        },
+      ],
+    });
+    patches.set(mortisePart.id, {
+      joinery: [
+        ...(mortisePart.joinery ?? []),
+        {
+          id: `mt_${Date.now().toString(36)}`,
+          kind: 'mortise',
+          end: mInfo.end,
+          face: 'front',
+          lengthMm: Math.max(24, Math.round(tInfo.thickness * 0.8)),
+          depthMm: tenonLen,
+          widthMm: tenonWidth + 1,
+          offsetMm: mInfo.end === 'middle' ? mInfo.offsetMm : undefined,
+          label: `Gniazdo pod ${tenonPart.name}`,
+        },
+      ],
+    });
+    return {
+      patches,
+      addedParts,
+      message: `Wykonano połączenie czop + gniazdo (${tenonLen} mm) między „${tenonPart.name}” a „${mortisePart.name}”.`,
+    };
+  }
+
+  // Galvanized steel structural timber connectors (angle_bracket_90 | joist_hanger | nail_plate)
+  const secSize = Math.max(
+    40,
+    Math.min(110, Math.round(Math.min(a.width, a.height, a.depth, b.width, b.height, b.depth) * 1.1))
+  );
+  const connectorLabels: Record<'angle_bracket_90' | 'joist_hanger' | 'nail_plate', string> = {
+    angle_bracket_90: `Kątownik ciesielski ${secSize}×${secSize}`,
+    joist_hanger: `Wieszak belki ${secSize} mm`,
+    nail_plate: `Płytka perforowana ${secSize * 2}×${secSize}`,
+  };
+
+  const dims: [number, number, number] =
+    mode === 'angle_bracket_90'
+      ? [secSize, secSize, Math.max(35, Math.round(secSize * 0.75))]
+      : mode === 'joist_hanger'
+      ? [secSize + 10, Math.round(secSize * 1.4), Math.max(55, secSize)]
+      : [secSize * 2, secSize, 4];
+
+  addedParts.push({
+    id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    name: connectorLabels[mode],
+    kind: 'profile',
+    materialId: 'steel_galv',
+    hardwareTag: 'timber_connector',
+    connectorKind: mode,
+    width: dims[0],
+    height: dims[1],
+    depth: dims[2],
+    position: [Math.round(jointX), Math.round(jointY), Math.round(jointZ)],
+    rotation: [0, 0, 0],
+    groupId: a.groupId && a.groupId === b.groupId ? a.groupId : undefined,
+  });
+
+  return {
+    patches,
+    addedParts,
+    message: `Dodano złącze ciesielskie: ${connectorLabels[mode]} (uwzględnione w kosztorysie).`,
+  };
+}
+
+

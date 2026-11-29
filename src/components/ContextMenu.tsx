@@ -10,6 +10,7 @@ import {
   PenTool,
   Plus,
   RotateCw,
+  Scissors,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -37,6 +38,9 @@ interface ContextMenuProps {
   onStartFitTargetPick?: (partId: string) => void;
   onDuplicate: (partId: string) => void;
   onMirrorDuplicate: (partId: string) => void;
+  onMirrorGroupAxis?: (axis: 'x' | 'z', asDuplicate: boolean) => void;
+  onStartP2PMove?: () => void;
+  onStartRoofTrimPick?: () => void;
   onRotate90Y: (partId: string) => void;
   onDropToFloor: (partId: string) => void;
   onAutoFastenPart: (partId: string) => void;
@@ -67,6 +71,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onStartFitTargetPick,
   onDuplicate,
   onMirrorDuplicate,
+  onMirrorGroupAxis,
+  onStartP2PMove,
+  onStartRoofTrimPick,
   onRotate90Y,
   onDropToFloor,
   onAutoFastenPart,
@@ -196,15 +203,49 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             type="button"
             className={itemCls}
             onClick={() => {
-              onMirrorDuplicate(menu.partId);
+              if (onMirrorGroupAxis && selectedCount > 1) {
+                onMirrorGroupAxis('x', true);
+              } else {
+                onMirrorDuplicate(menu.partId);
+              }
               onClose();
             }}
           >
             <span className="flex items-center gap-2">
               <FlipHorizontal2 className="h-3.5 w-3.5 text-zinc-400" />
-              Odbij lustrzanie (kopia)
+              {selectedCount > 1 ? `Odbij grupę X (kopia)` : 'Odbij lustrzanie (kopia)'}
             </span>
           </button>
+          {onStartP2PMove && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onStartP2PMove();
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2 text-sky-300">
+                <Crosshair className="h-3.5 w-3.5 text-sky-400" />
+                Przesuń punkt→punkt (CAD)
+              </span>
+            </button>
+          )}
+          {onStartRoofTrimPick && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onStartRoofTrimPick();
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2 text-amber-300">
+                <Scissors className="h-3.5 w-3.5 text-amber-400" />
+                Przytnij do płaszczyzny dachu...
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className={itemCls}

@@ -8,9 +8,13 @@ import {
   Cpu,
   Crosshair,
   Download,
+  Eye,
   FileCode2,
   FileJson,
+  FileText,
+  ImagePlus,
   LayoutGrid,
+  Link2,
   ListChecks,
   PackageCheck,
   Plus,
@@ -47,6 +51,7 @@ import {
 } from '../engine/carpentry';
 import {
   getCarpentryCutSpec,
+  isLinearStockPart,
   nestLinearProfiles,
   nestMaterialSheets,
   type CarpentryCutSpec,
@@ -60,6 +65,7 @@ import {
   getDadoGrooveLine2D,
   getLedGrooveLine2D,
   printBoardLabels,
+  printClientOfferPdf,
   printTechnicalDocumentation,
 } from '../engine/documentation';
 import {
@@ -69,7 +75,13 @@ import {
   type CncMachineFormat,
   type SawOptimizerFormat,
 } from '../engine/cncCamExport';
-import { loadOffcuts, sanitizeImportedProject, saveOffcuts } from '../engine/storage';
+import {
+  compressTextureDataUrl,
+  encodeShareProjectUrl,
+  loadOffcuts,
+  sanitizeImportedProject,
+  saveOffcuts,
+} from '../engine/storage';
 import { exportProjectTo3D, type Export3DFormat } from '../engine/export3D';
 
 interface CutListModalProps {
@@ -85,12 +97,21 @@ interface CutListModalProps {
   quoteSettings: QuoteSettings;
   onChangeQuoteSettings: (next: QuoteSettings) => void;
   onCaptureSnapshot: () => string | null;
+  onOpenClientPreview?: () => void;
   onClose: () => void;
   onImportProject: (proj: FurnitureProject) => void;
   onImportError: (msg: string) => void;
 }
 
 const KERF_OPTIONS = [3, 4, 5];
+const LINEAR_STOCK_OPTIONS: Array<{ value: number | undefined; label: string }> = [
+  { value: undefined, label: 'Auto' },
+  { value: 2000, label: '2.0 m' },
+  { value: 2400, label: '2.4 m' },
+  { value: 3000, label: '3.0 m' },
+  { value: 4000, label: '4.0 m' },
+  { value: 6000, label: '6.0 m' },
+];
 
 const SHEET_PIECE_COLORS = [
   '#D97706',
@@ -146,13 +167,17 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   quoteSettings,
   onChangeQuoteSettings,
   onCaptureSnapshot,
+  onOpenClientPreview,
   onClose,
   onImportProject,
   onImportError,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<ModalTab>('list');
   const [kerfMm, setKerfMm] = useState<number>(4);
+  const [linearStockOverrideMm, setLinearStockOverrideMm] = useState<number | undefined>(undefined);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [selectedNestKey, setSelectedNestKey] = useState<string | null>(null);
   const [selectedDrillPartId, setSelectedDrillPartId] = useState<string | null>(null);
 
@@ -210,8 +235,8 @@ export const CutListModal: React.FC<CutListModalProps> = ({
 
   const linearResults = useMemo(() => {
     void materialsVersion;
-    return nestLinearProfiles(project.parts, kerfMm);
-  }, [project.parts, kerfMm, materialsVersion]);
+    return nestLinearProfiles(project.parts, kerfMm, 20, linearStockOverrideMm);
+  }, [project.parts, kerfMm, linearStockOverrideMm, materialsVersion]);
 
   const quote = useMemo(() => {
     void materialsVersion;
@@ -228,8 +253,11 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     if (!open || activeTab !== 'drilling') return null;
     return {
       front: buildOrthographicSvg(project.parts, 'front'),
+      back: buildOrthographicSvg(project.parts, 'back'),
       side: buildOrthographicSvg(project.parts, 'side'),
       top: buildOrthographicSvg(project.parts, 'top'),
+      section_x: buildOrthographicSvg(project.parts, 'section_x'),
+      section_z: buildOrthographicSvg(project.parts, 'section_z'),
     };
   }, [open, activeTab, project.parts]);
 
@@ -250,7 +278,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     let totalSheetCostPln = 0;
 
     for (const part of project.parts) {
-      if (part.kind === 'profile' || part.kind === 'appliance') continue;
+      if (isLinearStockPart(part) || part.kind === 'appliance' || part.hardwareTag === 'timber_connector') continue;
       const spec = cutSpecs.get(part.id);
       if (!spec) continue;
       totalAreaM2 += spec.areaM2;
@@ -433,6 +461,9 @@ export const CutListModal: React.FC<CutListModalProps> = ({
       ...(quote.hardware.legsCount > 0
         ? [`"Nóżki regulowane";"szt.";${quote.hardware.legsCount}`]
         : []),
+      ...(quote.hardware.timberConnectorsCount > 0
+        ? [`"Złącza ciesielskie ocynkowane (kątowniki / wieszaki / płytki)";"szt.";${quote.hardware.timberConnectorsCount}`]
+        : []),
       ...(quote.hardware.appliancesCount > 0
         ? [`"Wnętrze / AGD 3D";"szt.";${quote.hardware.appliancesCount}`]
         : []),
@@ -488,6 +519,54 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     });
   };
 
+  const handlePrintClientOffer = () => {
+    const snapshotDataUrl = onCaptureSnapshot();
+    printClientOfferPdf({
+      project,
+      quote,
+      quoteSettings,
+      snapshotDataUrl,
+    });
+  };
+
+  const handleCopyClientShareLink = async () => {
+    try {
+      const res = await encodeShareProjectUrl(project, {
+        companyName: quoteSettings.companyName,
+        companyPhone: quoteSettings.companyPhone,
+        companyEmail: quoteSettings.companyEmail,
+        clientName: quoteSettings.clientName,
+      });
+      await navigator.clipboard.writeText(res.url);
+      setShareStatus(
+        res.tooLarge
+          ? 'Skopiowano link (bardzo duży projekt — sprawdź w nowej karcie)'
+          : 'Skopiowano link 3D dla klienta do schowka!'
+      );
+      window.setTimeout(() => setShareStatus(null), 4500);
+    } catch {
+      setShareStatus('Nie udało się skopiować linku.');
+      window.setTimeout(() => setShareStatus(null), 3500);
+    }
+  };
+
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const raw = String(reader.result);
+        const compressed = await compressTextureDataUrl(raw, 360, 0.88);
+        updateQuoteField('companyLogoDataUrl', compressed);
+      } catch {
+        onImportError('Nie udało się wczytać pliku logo.');
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
   const exportJson = () => {
     const blob = new Blob([JSON.stringify(project, null, 2)], {
       type: 'application/json',
@@ -541,6 +620,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     hw.golaLinearM > 0 ||
     hw.slidingDoorsCount > 0 ||
     hw.legsCount > 0 ||
+    hw.timberConnectorsCount > 0 ||
     hw.appliancesCount > 0;
 
   return (
@@ -969,6 +1049,14 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         <div className="text-[11px] text-zinc-400">Nóżki regulowane</div>
                         <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
                           {hw.legsCount} szt.
+                        </div>
+                      </div>
+                    )}
+                    {hw.timberConnectorsCount > 0 && (
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5">
+                        <div className="text-[11px] text-amber-300">Złącza ciesielskie ocynk</div>
+                        <div className="mt-0.5 text-sm font-semibold text-amber-200 font-mono-num">
+                          {hw.timberConnectorsCount} szt.
                         </div>
                       </div>
                     )}
@@ -1407,16 +1495,34 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                 </div>
               )}
 
-              {/* 1D Linear Bar Cutting Optimization for Steel Profiles & Timber Battens */}
+              {/* 1D Linear Bar Cutting Optimization for Timber Beams, Planks, Rafters & Steel Profiles */}
               {linearResults.length > 0 && (
                 <div className="space-y-3 border-t border-zinc-800 pt-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold text-sky-300">
-                      Rozkrój liniowy 1D — profile stalowe i listwy (sztangi handlowe)
-                    </h3>
-                    <span className="text-[11px] text-zinc-400 font-mono-num">
-                      Rzaz: {kerfMm} mm · Obrzyn końcówek: 20 mm
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold text-sky-300">
+                        Rozkrój liniowy 1D — kantówki, deski, krokwie i profile (sztangi handlowe)
+                      </h3>
+                      <p className="text-[11px] text-zinc-400 font-mono-num">
+                        Rzaz: {kerfMm} mm · Obrzyn końcówek: 20 mm · Wybierz długość handlową ze składu:
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {LINEAR_STOCK_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => setLinearStockOverrideMm(opt.value)}
+                          className={`rounded-md border px-2 py-1 text-[11px] font-mono-num cursor-pointer ${
+                            linearStockOverrideMm === opt.value
+                              ? 'border-sky-500 bg-sky-500/20 text-sky-200 font-semibold'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   {linearResults.map((lr) => (
                     <div
@@ -1470,11 +1576,15 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                                         y={118}
                                         textAnchor="middle"
                                         fill="#FAFAFA"
-                                        fontSize={86}
+                                        fontSize={82}
                                         fontFamily="JetBrains Mono, monospace"
                                         fontWeight={700}
                                       >
-                                        #{c.labelIndex} ({c.lengthMm})
+                                        #{c.labelIndex} ({c.lengthMm}
+                                        {c.beamCutStartDeg || c.beamCutEndDeg
+                                          ? ` ∠${c.beamCutStartDeg || 0}/${c.beamCutEndDeg || 0}°`
+                                          : ''}
+                                        )
                                       </text>
                                     )}
                                   </g>
@@ -1494,18 +1604,21 @@ export const CutListModal: React.FC<CutListModalProps> = ({
           {activeTab === 'drilling' && (
             /* ==================== 2D ORTHOGRAPHIC VIEWS & DRILLING MAPS ==================== */
             <div className="space-y-5">
-              {/* 3 Orthographic Projections */}
+              {/* 6 Orthographic Projections & Architectural Cross-Sections with Multi-Level Dimension Chains */}
               {orthoSvgs && (
-                <div>
-                  <h3 className="text-xs font-semibold text-zinc-300 mb-2">
-                    Rzuty techniczne 2D z wymiarami gabarytowymi
+                <div className="space-y-3">
+                  <h3 className="text-xs font-semibold text-zinc-300">
+                    Rzuty techniczne 2D i przekroje konstrukcyjne z łańcuchami wymiarowymi
                   </h3>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     {(
                       [
                         { key: 'front', title: 'Widok z przodu (X × Y)', svg: orthoSvgs.front },
+                        { key: 'back', title: 'Widok z tyłu (X × Y)', svg: orthoSvgs.back },
                         { key: 'side', title: 'Widok z boku (Z × Y)', svg: orthoSvgs.side },
                         { key: 'top', title: 'Rzut z góry (X × Z)', svg: orthoSvgs.top },
+                        { key: 'section_x', title: 'Przekrój pionowy A-A (X)', svg: orthoSvgs.section_x },
+                        { key: 'section_z', title: 'Przekrój poprzeczny B-B (Z)', svg: orthoSvgs.section_z },
                       ] as const
                     ).map((v) => (
                       <div
@@ -1884,9 +1997,49 @@ export const CutListModal: React.FC<CutListModalProps> = ({
               {/* Left: Editable Commercial Rates & Client Header */}
               <div className="space-y-4">
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2.5">
-                  <h3 className="text-xs font-semibold text-zinc-200">
-                    Dane do oferty PDF (nagłówek klienta)
-                  </h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-zinc-200">
+                      Dane firmy i oferty handlowej PDF
+                    </h3>
+                    <div className="flex items-center gap-1.5">
+                      {quoteSettings.companyLogoDataUrl && (
+                        <button
+                          type="button"
+                          onClick={() => updateQuoteField('companyLogoDataUrl', undefined)}
+                          className="rounded-md border border-zinc-700 px-2 py-1 text-[10px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                        >
+                          Usuń logo
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => logoInputRef.current?.click()}
+                        className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/12 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                      >
+                        <ImagePlus className="h-3.5 w-3.5" />
+                        <span>{quoteSettings.companyLogoDataUrl ? 'Zmień logo' : 'Dodaj logo'}</span>
+                      </button>
+                      <input
+                        ref={logoInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handleLogoUpload}
+                        className="hidden"
+                      />
+                    </div>
+                  </div>
+                  {quoteSettings.companyLogoDataUrl && (
+                    <div className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2">
+                      <img
+                        src={quoteSettings.companyLogoDataUrl}
+                        alt="Logo firmy"
+                        className="h-10 max-w-[140px] object-contain rounded"
+                      />
+                      <span className="text-[11px] text-zinc-400">
+                        Logo pojawi się w nagłówku Oferty Handlowej PDF
+                      </span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
                       <label className="block text-[10px] text-zinc-400 mb-1">Nazwa pracowni / stolarza</label>
@@ -1906,7 +2059,70 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
                       />
                     </div>
+                    <div>
+                      <label className="block text-[10px] text-zinc-400 mb-1">NIP / Adres firmy</label>
+                      <input
+                        type="text"
+                        placeholder="np. NIP 525-000-11-22"
+                        value={quoteSettings.companyNip ?? ''}
+                        onChange={(e) => updateQuoteField('companyNip', e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-zinc-400 mb-1">Telefon kontaktowy</label>
+                      <input
+                        type="text"
+                        placeholder="np. +48 600 123 456"
+                        value={quoteSettings.companyPhone ?? ''}
+                        onChange={(e) => updateQuoteField('companyPhone', e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-zinc-400 mb-1">E-mail pracowni</label>
+                      <input
+                        type="email"
+                        placeholder="biuro@pracownia.pl"
+                        value={quoteSettings.companyEmail ?? ''}
+                        onChange={(e) => updateQuoteField('companyEmail', e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-1">Realizacja [dni]</label>
+                        <NumericInput
+                          min={1}
+                          max={180}
+                          step={1}
+                          value={quoteSettings.deliveryLeadDays ?? 14}
+                          onChange={(v) => updateQuoteField('deliveryLeadDays', v)}
+                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-mono-num text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-1">Ważność [dni]</label>
+                        <NumericInput
+                          min={1}
+                          max={90}
+                          step={1}
+                          value={quoteSettings.offerValidDays ?? 14}
+                          onChange={(v) => updateQuoteField('offerValidDays', v)}
+                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-mono-num text-white"
+                        />
+                      </div>
+                    </div>
                   </div>
+                  <label className="flex items-center gap-2 pt-1 text-xs text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={quoteSettings.hideMarginOnClientOffer ?? true}
+                      onChange={(e) => updateQuoteField('hideMarginOnClientOffer', e.target.checked)}
+                      className="h-3.5 w-3.5 accent-amber-500"
+                    />
+                    <span>Ukryj własną marżę na ofercie dla klienta (wlicz ją w ceny pozycji)</span>
+                  </label>
                 </div>
 
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2.5">
@@ -1923,6 +2139,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         { key: 'slidePairPricePln', label: 'Prow. szuflad [zł/kpl]' },
                         { key: 'handlePricePln', label: 'Uchwyt [zł/szt]' },
                         { key: 'legPricePln', label: 'Nóżka reg. [zł/szt]' },
+                        { key: 'connectorPricePln', label: 'Złącze cieśl. [zł/szt]' },
                         { key: 'fastenerPricePln', label: 'Łącznik [zł/szt]' },
                         { key: 'laborHours', label: 'Robocizna [godz.]' },
                         { key: 'laborRatePln', label: 'Stawka [zł/godz.]' },
@@ -2056,18 +2273,58 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 flex items-center justify-between">
-                  <div>
-                    <div className="text-[11px] text-amber-200/80 uppercase tracking-wide font-semibold">
-                      Cena końcowa BRUTTO
+                <div className="space-y-2.5">
+                  <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 flex items-center justify-between">
+                    <div>
+                      <div className="text-[11px] text-amber-200/80 uppercase tracking-wide font-semibold">
+                        Cena końcowa BRUTTO
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        Gotowa do wysłania klientowi w ofercie PDF
+                      </div>
                     </div>
-                    <div className="text-[11px] text-zinc-400">
-                      Gotowa do wydruku w ofercie PDF
+                    <div className="text-2xl font-bold text-amber-400 font-mono-num">
+                      {quote.grossTotalPln.toLocaleString('pl-PL')} zł
                     </div>
                   </div>
-                  <div className="text-2xl font-bold text-amber-400 font-mono-num">
-                    {quote.grossTotalPln.toLocaleString('pl-PL')} zł
+
+                  {/* Commercial Client Deliverables: Client Offer PDF + Read-Only 3D Client Link */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePrintClientOffer}
+                      className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors cursor-pointer"
+                    >
+                      <FileText className="h-4 w-4" />
+                      <span>Oferta Handlowa PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyClientShareLink()}
+                      className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-sky-500/45 bg-sky-500/15 px-3 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 transition-colors cursor-pointer"
+                    >
+                      <Link2 className="h-4 w-4" />
+                      <span>Kopiuj link 3D dla klienta</span>
+                    </button>
                   </div>
+                  {onOpenClientPreview && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenClientPreview();
+                      }}
+                      className="flex w-full min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:border-amber-500/50 hover:text-amber-300 transition-colors cursor-pointer"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-amber-400" />
+                      <span>Podgląd trybu klienta teraz (tylko do odczytu)</span>
+                    </button>
+                  )}
+                  {shareStatus && (
+                    <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/35 px-3 py-1.5 text-[11px] font-medium text-emerald-200 text-center">
+                      {shareStatus}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2140,12 +2397,12 @@ export const CutListModal: React.FC<CutListModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => printBoardLabels(project, cutSpecs, nestingResults)}
+              onClick={() => printBoardLabels(project, cutSpecs, nestingResults, linearResults)}
               className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-emerald-500/45 bg-emerald-500/12 px-3 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap cursor-pointer"
-              title="Drukuj naklejki warsztatowe A4 (3×7) z kodem kreskowym Code-128, numerem arkusza i mapą okleinowania ABS"
+              title="Drukuj naklejki warsztatowe A4 (3×7) dla płyt 2D oraz sztang 1D z kodem kreskowym Code-128"
             >
               <Tag className="h-4 w-4" />
-              <span>Etykiety + Kody</span>
+              <span>Etykiety 2D+1D</span>
             </button>
             <button
               type="button"

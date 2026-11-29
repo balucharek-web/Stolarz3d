@@ -21,6 +21,7 @@ import {
   getProjectDimensionsMm,
 } from './geometry';
 import {
+  isLinearStockPart,
   isMaterialGrainDirectional,
   nestLinearProfiles,
   type CarpentryCutSpec,
@@ -70,6 +71,7 @@ export interface HardwareBomSummary {
   golaLinearM: number;
   slidingDoorsCount: number;
   legsCount: number;
+  timberConnectorsCount: number;
   fastenersTotal: number;
   appliancesCount: number;
   appliancesCostPln: number;
@@ -612,6 +614,7 @@ export function computeCommercialQuote(
   let golaLinearMm = 0;
   let slidingDoorsCount = 0;
   let legsCount = 0;
+  let timberConnectorsCount = 0;
   let appliancesCount = 0;
   let appliancesCostPln = 0;
 
@@ -621,9 +624,13 @@ export function computeCommercialQuote(
       appliancesCostPln += Math.round(p.appliancePricePln ?? 0);
       continue;
     }
+    if (p.hardwareTag === 'timber_connector') {
+      timberConnectorsCount += 1;
+      continue;
+    }
 
     const spec = cutSpecs.get(p.id);
-    if (spec && p.kind !== 'profile') {
+    if (spec && !isLinearStockPart(p)) {
       cuttingLinearM += (spec.sawLenMm + spec.sawWidMm) / 1000;
       edgeBandingLinearM += spec.edgeBandingLinearM;
     }
@@ -662,6 +669,7 @@ export function computeCommercialQuote(
   const fastenersTotal = project.fasteners.length;
   const golaLinearM = Math.round((golaLinearMm / 1000) * 100) / 100;
   const flapLiftPrice = settings.flapLiftPricePln ?? 145;
+  const connectorPrice = settings.connectorPricePln ?? 9.5;
 
   const cuttingCostPln = Math.round(cuttingLinearM * settings.cuttingPricePerMbPln);
   const edgeBandingCostPln = Math.round(edgeBandingLinearM * settings.edgeBandingPricePerMbPln);
@@ -674,6 +682,7 @@ export function computeCommercialQuote(
       golaLinearM * 68 +
       slidingDoorsCount * 145 +
       legsCount * settings.legPricePln +
+      timberConnectorsCount * connectorPrice +
       fastenersTotal * settings.fastenerPricePln +
       appliancesCostPln
   );
@@ -702,6 +711,7 @@ export function computeCommercialQuote(
       golaLinearM,
       slidingDoorsCount,
       legsCount,
+      timberConnectorsCount,
       fastenersTotal,
       appliancesCount,
       appliancesCostPln,
@@ -957,72 +967,214 @@ function convexHull2D(points: [number, number][]): [number, number][] {
  */
 export function buildOrthographicSvg(
   parts: FurniturePart[],
-  view: 'front' | 'side' | 'top'
+  view: 'front' | 'back' | 'side' | 'top' | 'section_x' | 'section_z'
 ): string {
-  if (parts.length === 0) {
+  const visibleParts = parts.filter((p) => !p.hidden);
+  if (visibleParts.length === 0) {
     return '<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg"></svg>';
   }
+
+  // Compute global project center for cross-section slicing planes
+  let gMinX = Infinity,
+    gMaxX = -Infinity,
+    gMinZ = Infinity,
+    gMaxZ = -Infinity;
+  const partBoxes = new Map<string, ReturnType<typeof getPartWorldBox>>();
+  for (const p of visibleParts) {
+    const b = getPartWorldBox(p);
+    partBoxes.set(p.id, b);
+    if (b.minX < gMinX) gMinX = b.minX;
+    if (b.maxX > gMaxX) gMaxX = b.maxX;
+    if (b.minZ < gMinZ) gMinZ = b.minZ;
+    if (b.maxZ > gMaxZ) gMaxZ = b.maxZ;
+  }
+  const midX = (gMinX + gMaxX) / 2;
+  const midZ = (gMinZ + gMaxZ) / 2;
+  const isSection = view === 'section_x' || view === 'section_z';
+
+  const activeParts = isSection
+    ? visibleParts.filter((p) => {
+        const b = partBoxes.get(p.id)!;
+        if (view === 'section_x') return b.minX <= midX + 2 && b.maxX >= midX - 2;
+        return b.minZ <= midZ + 2 && b.maxZ >= midZ - 2;
+      })
+    : visibleParts;
+
+  const drawParts = activeParts.length > 0 ? activeParts : visibleParts;
 
   let minU = Infinity,
     maxU = -Infinity,
     minV = Infinity,
     maxV = -Infinity;
 
-  const shapes = parts.map((part) => {
+  const rawBreaksU: number[] = [];
+  const rawBreaksV: number[] = [];
+
+  const shapes = drawParts.map((part) => {
     const quat = getPartQuaternion(part);
     const pos = new THREE.Vector3(...part.position);
+    let pMinU = Infinity,
+      pMaxU = -Infinity,
+      pMinV = Infinity,
+      pMaxV = -Infinity;
     const projected: [number, number][] = getPartLocalVertices3D(part).map((v) => {
       const w = v.applyQuaternion(quat).add(pos);
-      const u = view === 'side' ? w.z : w.x;
+      const u =
+        view === 'side' || view === 'section_x'
+          ? w.z
+          : view === 'back'
+          ? -w.x
+          : w.x;
       const vv = view === 'top' ? w.z : w.y;
       if (u < minU) minU = u;
       if (u > maxU) maxU = u;
       if (vv < minV) minV = vv;
       if (vv > maxV) maxV = vv;
+      if (u < pMinU) pMinU = u;
+      if (u > pMaxU) pMaxU = u;
+      if (vv < pMinV) pMinV = vv;
+      if (vv > pMaxV) pMaxV = vv;
       return [u, vv];
     });
+    if (pMaxU - pMinU >= 25) {
+      rawBreaksU.push(pMinU, pMaxU);
+    }
+    if (pMaxV - pMinV >= 25) {
+      rawBreaksV.push(pMinV, pMaxV);
+    }
     const hull = convexHull2D(projected);
     return { part, hull };
   });
 
   const spanU = Math.max(100, maxU - minU);
   const spanV = Math.max(100, maxV - minV);
-  const pad = Math.max(140, Math.max(spanU, spanV) * 0.14);
+  const pad = Math.max(210, Math.max(spanU, spanV) * 0.22);
   const vbW = spanU + pad * 2;
   const vbH = spanV + pad * 2;
-  const sw = Math.max(2, Math.max(spanU, spanV) * 0.004);
-  const fs = Math.max(24, Math.max(spanU, spanV) * 0.042);
+  const sw = Math.max(2, Math.max(spanU, spanV) * 0.0036);
+  const fs = Math.max(22, Math.max(spanU, spanV) * 0.036);
+  const tick = Math.max(10, sw * 3.5);
 
   const mapU = (u: number) => pad + (u - minU);
   const mapV = (v: number) => (view === 'top' ? pad + (v - minV) : pad + (maxV - v));
 
+  // Build deduplicated structural dimension chain breaks (max 5 clean segments per axis)
+  const buildChain = (raw: number[], lo: number, hi: number): number[] => {
+    const sorted = [...raw, lo, hi].sort((a, b) => a - b);
+    const merged: number[] = [];
+    const tol = Math.max(18, (hi - lo) * 0.045);
+    for (const v of sorted) {
+      if (merged.length === 0 || v - merged[merged.length - 1] > tol) {
+        merged.push(v);
+      }
+    }
+    if (merged.length > 0) {
+      merged[0] = lo;
+      merged[merged.length - 1] = hi;
+    }
+    if (merged.length > 6) {
+      return [lo, hi];
+    }
+    return merged;
+  };
+
+  const chainU = buildChain(rawBreaksU, minU, maxU);
+  const chainV = buildChain(rawBreaksV, minV, maxV);
+
+  const hatchStep = Math.max(14, Math.round(Math.max(spanU, spanV) * 0.02));
+  const defs = `<defs>
+    <pattern id="hatch-wood-${view}" width="${hatchStep}" height="${hatchStep}" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="${hatchStep}" height="${hatchStep}" fill="#FEF3C7" />
+      <line x1="0" y1="0" x2="0" y2="${hatchStep}" stroke="#B45309" stroke-width="${(sw * 0.85).toFixed(1)}" stroke-opacity="0.55" />
+    </pattern>
+    <pattern id="hatch-insul-${view}" width="${hatchStep * 1.4}" height="${hatchStep * 1.4}" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <rect width="${hatchStep * 1.4}" height="${hatchStep * 1.4}" fill="#F0F9FF" />
+      <line x1="0" y1="0" x2="0" y2="${hatchStep * 1.4}" stroke="#0284C7" stroke-width="${(sw * 0.8).toFixed(1)}" stroke-opacity="0.5" />
+      <line x1="0" y1="0" x2="${hatchStep * 1.4}" y2="0" stroke="#0284C7" stroke-width="${(sw * 0.8).toFixed(1)}" stroke-opacity="0.5" />
+    </pattern>
+  </defs>`;
+
   const bodyPolys = shapes
     .map(({ part, hull }) => {
-      const fill =
-        part.kind === 'door'
-          ? '#FDE68A'
-          : part.kind === 'countertop'
-            ? '#E5E7EB'
-            : part.kind === 'profile'
-              ? '#CBD5E1'
-              : '#F8FAFC';
+      let fill = '#F8FAFC';
+      if (isSection) {
+        if (part.materialId === 'styrofoam_eps' || part.materialId === 'mineral_wool') {
+          fill = `url(#hatch-insul-${view})`;
+        } else if (part.hardwareTag === 'timber_connector' || part.materialId === 'steel_black' || part.materialId === 'steel_galv') {
+          fill = '#94A3B8';
+        } else {
+          fill = `url(#hatch-wood-${view})`;
+        }
+      } else {
+        fill =
+          part.materialId === 'styrofoam_eps' || part.materialId === 'mineral_wool'
+            ? '#E0F2FE'
+            : part.kind === 'door'
+              ? '#FDE68A'
+              : part.kind === 'countertop'
+                ? '#E5E7EB'
+                : part.kind === 'profile'
+                  ? '#CBD5E1'
+                  : '#F8FAFC';
+      }
       const ptsStr = hull
         .map(([u, v]) => `${mapU(u).toFixed(1)},${mapV(v).toFixed(1)}`)
         .join(' ');
-      return `<polygon points="${ptsStr}" fill="${fill}" fill-opacity="0.76" stroke="#18181B" stroke-width="${sw.toFixed(1)}" stroke-linejoin="round" />`;
+      return `<polygon points="${ptsStr}" fill="${fill}" fill-opacity="${isSection ? '0.92' : '0.78'}" stroke="#18181B" stroke-width="${(isSection ? sw * 1.25 : sw).toFixed(1)}" stroke-linejoin="round" />`;
     })
     .join('');
 
-  // Overall width & height dimension lines
-  const dimBottomY = pad + spanV + pad * 0.52;
-  const dimRightX = pad + spanU + pad * 0.52;
+  // Horizontal dimension chains (inner bay chain + outer total dimension)
+  const innerDimY = pad + spanV + pad * 0.28;
+  const outerDimY = pad + spanV + pad * 0.64;
+  let chainUHtml = '';
+  if (chainU.length > 2) {
+    for (let i = 0; i < chainU.length - 1; i++) {
+      const x1 = mapU(chainU[i]);
+      const x2 = mapU(chainU[i + 1]);
+      const segMm = Math.round(chainU[i + 1] - chainU[i]);
+      if (segMm < 10) continue;
+      chainUHtml += `<line x1="${x1.toFixed(1)}" y1="${(pad + spanV + sw * 2).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(innerDimY + tick).toFixed(1)}" stroke="#94A3B8" stroke-width="${(sw * 0.6).toFixed(1)}" />`;
+      chainUHtml += `<line x1="${x1.toFixed(1)}" y1="${innerDimY.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${innerDimY.toFixed(1)}" stroke="#0284C7" stroke-width="${(sw * 0.85).toFixed(1)}" />`;
+      chainUHtml += `<line x1="${(x1 - tick * 0.5).toFixed(1)}" y1="${(innerDimY + tick * 0.5).toFixed(1)}" x2="${(x1 + tick * 0.5).toFixed(1)}" y2="${(innerDimY - tick * 0.5).toFixed(1)}" stroke="#0284C7" stroke-width="${sw.toFixed(1)}" />`;
+      if (x2 - x1 > fs * 1.8) {
+        chainUHtml += `<text x="${((x1 + x2) / 2).toFixed(1)}" y="${(innerDimY - fs * 0.25).toFixed(1)}" text-anchor="middle" fill="#0369A1" font-size="${(fs * 0.78).toFixed(0)}" font-family="monospace" font-weight="600">${segMm}</text>`;
+      }
+    }
+    const lastX = mapU(chainU[chainU.length - 1]);
+    chainUHtml += `<line x1="${lastX.toFixed(1)}" y1="${(pad + spanV + sw * 2).toFixed(1)}" x2="${lastX.toFixed(1)}" y2="${(innerDimY + tick).toFixed(1)}" stroke="#94A3B8" stroke-width="${(sw * 0.6).toFixed(1)}" />`;
+    chainUHtml += `<line x1="${(lastX - tick * 0.5).toFixed(1)}" y1="${(innerDimY + tick * 0.5).toFixed(1)}" x2="${(lastX + tick * 0.5).toFixed(1)}" y2="${(innerDimY - tick * 0.5).toFixed(1)}" stroke="#0284C7" stroke-width="${sw.toFixed(1)}" />`;
+  }
 
-  return `<svg viewBox="0 0 ${vbW.toFixed(0)} ${vbH.toFixed(0)}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-height:220px;background:#FFFFFF;border:1px solid #E4E4E7;border-radius:8px;">
+  // Vertical dimension chain (inner + outer)
+  const innerDimX = pad + spanU + pad * 0.28;
+  const outerDimX = pad + spanU + pad * 0.62;
+  let chainVHtml = '';
+  if (chainV.length > 2) {
+    for (let i = 0; i < chainV.length - 1; i++) {
+      const y1 = mapV(chainV[i]);
+      const y2 = mapV(chainV[i + 1]);
+      const segMm = Math.round(chainV[i + 1] - chainV[i]);
+      if (segMm < 10) continue;
+      chainVHtml += `<line x1="${(pad + spanU + sw * 2).toFixed(1)}" y1="${y1.toFixed(1)}" x2="${(innerDimX + tick).toFixed(1)}" y2="${y1.toFixed(1)}" stroke="#94A3B8" stroke-width="${(sw * 0.6).toFixed(1)}" />`;
+      chainVHtml += `<line x1="${innerDimX.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${innerDimX.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#0284C7" stroke-width="${(sw * 0.85).toFixed(1)}" />`;
+      if (Math.abs(y2 - y1) > fs * 1.1) {
+        chainVHtml += `<text x="${(innerDimX + fs * 0.2).toFixed(1)}" y="${((y1 + y2) / 2 + fs * 0.25).toFixed(1)}" text-anchor="start" fill="#0369A1" font-size="${(fs * 0.74).toFixed(0)}" font-family="monospace" font-weight="600">${segMm}</text>`;
+      }
+    }
+  }
+
+  return `<svg viewBox="0 0 ${vbW.toFixed(0)} ${vbH.toFixed(0)}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-height:240px;background:#FFFFFF;border:1px solid #E4E4E7;border-radius:8px;">
+    ${defs}
     ${bodyPolys}
-    <line x1="${pad}" y1="${dimBottomY}" x2="${pad + spanU}" y2="${dimBottomY}" stroke="#D97706" stroke-width="${sw}" />
-    <text x="${pad + spanU / 2}" y="${dimBottomY + fs * 1.05}" text-anchor="middle" fill="#18181B" font-size="${fs.toFixed(0)}" font-family="monospace" font-weight="700">${Math.round(spanU)} mm</text>
-    <line x1="${dimRightX}" y1="${pad}" x2="${dimRightX}" y2="${pad + spanV}" stroke="#D97706" stroke-width="${sw}" />
-    <text x="${dimRightX + fs * 0.35}" y="${pad + spanV / 2}" text-anchor="start" fill="#18181B" font-size="${fs.toFixed(0)}" font-family="monospace" font-weight="700">${Math.round(spanV)} mm</text>
+    ${chainUHtml}
+    ${chainVHtml}
+    <line x1="${pad}" y1="${outerDimY.toFixed(1)}" x2="${(pad + spanU).toFixed(1)}" y2="${outerDimY.toFixed(1)}" stroke="#D97706" stroke-width="${sw.toFixed(1)}" />
+    <line x1="${(pad - tick * 0.6).toFixed(1)}" y1="${(outerDimY + tick * 0.6).toFixed(1)}" x2="${(pad + tick * 0.6).toFixed(1)}" y2="${(outerDimY - tick * 0.6).toFixed(1)}" stroke="#D97706" stroke-width="${(sw * 1.2).toFixed(1)}" />
+    <line x1="${(pad + spanU - tick * 0.6).toFixed(1)}" y1="${(outerDimY + tick * 0.6).toFixed(1)}" x2="${(pad + spanU + tick * 0.6).toFixed(1)}" y2="${(outerDimY - tick * 0.6).toFixed(1)}" stroke="#D97706" stroke-width="${(sw * 1.2).toFixed(1)}" />
+    <text x="${(pad + spanU / 2).toFixed(1)}" y="${(outerDimY + fs * 1.02).toFixed(1)}" text-anchor="middle" fill="#18181B" font-size="${fs.toFixed(0)}" font-family="monospace" font-weight="700">${Math.round(spanU)} mm</text>
+    <line x1="${outerDimX.toFixed(1)}" y1="${pad}" x2="${outerDimX.toFixed(1)}" y2="${(pad + spanV).toFixed(1)}" stroke="#D97706" stroke-width="${sw.toFixed(1)}" />
+    <text x="${(outerDimX + fs * 0.26).toFixed(1)}" y="${(pad + spanV / 2 + fs * 0.3).toFixed(1)}" text-anchor="start" fill="#18181B" font-size="${fs.toFixed(0)}" font-family="monospace" font-weight="700">${Math.round(spanV)} mm</text>
   </svg>`;
 }
 
@@ -1542,9 +1694,10 @@ function buildCode128Svg(rawText: string): string {
 export function printBoardLabels(
   project: FurnitureProject,
   cutSpecs: Map<string, CarpentryCutSpec>,
-  nestingResults?: MaterialNestingResult[]
+  nestingResults?: MaterialNestingResult[],
+  linearResults?: MaterialLinearResult[]
 ) {
-  // Build lookup: partId -> sheet label (e.g. "Ark. 1" or "Odpad 1")
+  // Build lookup: partId -> sheet/bar label (e.g. "Ark. 1", "Odpad 1", or "Szt. 2")
   const sheetByPartId = new Map<string, string>();
   if (nestingResults) {
     for (const res of nestingResults) {
@@ -1557,8 +1710,20 @@ export function printBoardLabels(
       }
     }
   }
+  if (linearResults) {
+    for (const lr of linearResults) {
+      for (const bar of lr.bars) {
+        const tag = `Szt. ${bar.barIndex}`;
+        for (const cut of bar.cuts) {
+          sheetByPartId.set(cut.partId, tag);
+        }
+      }
+    }
+  }
 
-  const boardParts = project.parts.filter((p) => p.kind !== 'appliance');
+  const boardParts = project.parts.filter(
+    (p) => p.kind !== 'appliance' && p.hardwareTag !== 'timber_connector'
+  );
   const cardsHtml = boardParts
     .map((p, idx) => {
       const spec = cutSpecs.get(p.id);
@@ -1567,30 +1732,38 @@ export function printBoardLabels(
       const cabinetCfg = p.groupId ? project.cabinetConfigs?.[p.groupId] : undefined;
       const groupLabel = cabinetCfg?.name || p.groupId || '';
 
-      // Dedicated linear profile sticker (cross-section + cut length, no fake ABS edge banding)
-      if (p.kind === 'profile') {
+      // Dedicated 1D linear bar/beam sticker (kantówka, krokiew, deska, profil stalowy)
+      if (isLinearStockPart(p)) {
         const dims = [Math.round(p.width), Math.round(p.height), Math.round(p.depth)].sort(
           (a, b) => a - b
         );
         const secLabel = `${dims[0]}×${dims[1]} mm`;
         const lenMm = dims[2];
-        const barcodeVal = `PR${String(idx + 1).padStart(2, '0')}-${lenMm}`;
+        const barcodeVal = `1D-${String(idx + 1).padStart(2, '0')}-${lenMm}`;
+        const linearNotes: string[] = [];
+        if (p.beamCutStartDeg || p.beamCutEndDeg) {
+          linearNotes.push(`Kąt ${p.beamCutStartDeg ?? 0}° / ${p.beamCutEndDeg ?? 0}°`);
+        }
+        if (p.joinery?.length) {
+          linearNotes.push(`Złącza: ${p.joinery.length}×`);
+        }
         return `<div class="label">
           <div class="l-head">
             <span class="badge">#${idx + 1}</span>
+            ${sheetTag ? `<span class="sheet">${escapeHtml(sheetTag)}</span>` : ''}
             <span class="proj">${escapeHtml(groupLabel || project.name)}</span>
-            <span class="thick">PROFIL 1D</span>
+            <span class="thick">SZTANGA 1D</span>
           </div>
           <div class="l-name">${escapeHtml(p.name)}</div>
           <div class="l-mat">${escapeHtml(meta.name)}</div>
           <div class="l-body">
             <div class="l-dims">
               <div><span class="lbl">Przekrój:</span> <strong>${secLabel}</strong></div>
-              <div><span class="lbl">Cięcie 1D:</span> <strong>${lenMm} mm</strong></div>
-              <div class="cnc">Sztanga / cięcie na długość</div>
+              <div><span class="lbl">Długość:</span> <strong>${lenMm} mm</strong></div>
+              <div class="cnc">${escapeHtml(linearNotes.length > 0 ? linearNotes.join(' · ') : 'Cięcie liniowe 1D')}</div>
             </div>
             <svg viewBox="0 0 76 44" class="eb-svg">
-              <rect x="6" y="15" width="64" height="14" rx="2" fill="#E2E8F0" stroke="#334155" stroke-width="2" />
+              <rect x="6" y="15" width="64" height="14" rx="2" fill="#FEF3C7" stroke="#B45309" stroke-width="2" />
               <text x="38" y="25" text-anchor="middle" font-size="8.5" font-family="monospace" font-weight="700" fill="#0F172A">${lenMm}</text>
             </svg>
           </div>
@@ -1702,6 +1875,178 @@ export function printBoardLabels(
 </head>
 <body>
   <div class="grid">${cardsHtml}</div>
+</body>
+</html>`;
+
+  printHtmlViaHiddenIframe(html);
+}
+
+/**
+ * Generates an executive, client-facing Commercial Offer PDF (Oferta Handlowa PDF)
+ * with company logo, contact/NIP header, 3D snapshot render, itemized commercial summary
+ * (optionally folding internal margin into unit lines), lead time, validity date, and signature blocks.
+ */
+export function printClientOfferPdf(params: {
+  project: FurnitureProject;
+  quote: CommercialQuoteBreakdown;
+  quoteSettings: QuoteSettings;
+  snapshotDataUrl: string | null;
+}) {
+  const { project, quote, quoteSettings, snapshotDataUrl } = params;
+  const dims = getProjectDimensionsMm(project.parts);
+  const now = new Date();
+  const validDays = Math.max(1, Math.round(quoteSettings.offerValidDays ?? 14));
+  const leadDays = Math.max(1, Math.round(quoteSettings.deliveryLeadDays ?? 14));
+  const validUntil = new Date(now.getTime() + validDays * 86400000);
+  const offerNo = `OF/${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, '0')}/${String(now.getDate()).padStart(2, '0')}-${project.id.slice(-3).toUpperCase()}`;
+
+  const hideMargin = quoteSettings.hideMarginOnClientOffer !== false;
+  const marginMult = hideMargin ? 1 + quoteSettings.marginPercent / 100 : 1;
+
+  const materialsNet = Math.round((quote.sheetsCostPln + quote.linearProfilesCostPln) * marginMult);
+  const processingNet = Math.round((quote.cuttingCostPln + quote.edgeBandingCostPln) * marginMult);
+  const hardwareNet = Math.round(quote.hardwareCostPln * marginMult);
+  const laborNet = hideMargin
+    ? Math.max(0, quote.netTotalPln - materialsNet - processingNet - hardwareNet)
+    : quote.laborCostPln;
+
+  const frontSvg = buildOrthographicSvg(project.parts, 'front');
+  const safeLogo =
+    quoteSettings.companyLogoDataUrl &&
+    quoteSettings.companyLogoDataUrl.startsWith('data:image/')
+      ? `<img src="${quoteSettings.companyLogoDataUrl}" alt="Logo" style="max-height:54px;max-width:150px;object-fit:contain;" />`
+      : '';
+
+  const html = `<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <title>Oferta handlowa — ${escapeHtml(project.name)}</title>
+  <style>
+    @page { size: A4 portrait; margin: 14mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: 'Plus Jakarta Sans', Inter, -apple-system, sans-serif; color: #18181B; font-size: 11px; line-height: 1.45; }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #18181B; padding-bottom: 12px; margin-bottom: 16px; gap: 16px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+    .meta { font-size: 10px; color: #52525B; margin-top: 2px; }
+    .offer-box { text-align: right; }
+    .offer-no { font-family: monospace; font-size: 13px; font-weight: 700; color: #B45309; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+    .card { border: 1px solid #E4E4E7; border-radius: 8px; padding: 10px 12px; background: #FAFAFA; }
+    .card h3 { margin: 0 0 6px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: #71717A; }
+    .visuals { display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px; margin-bottom: 16px; align-items: center; }
+    .snap { width: 100%; max-height: 220px; object-fit: contain; border-radius: 8px; border: 1px solid #E4E4E7; background: #F4F4F5; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
+    th { text-align: left; font-size: 10px; color: #52525B; border-bottom: 1.5px solid #18181B; padding: 7px 6px; }
+    td { padding: 8px 6px; border-bottom: 1px solid #E4E4E7; }
+    .num { text-align: right; font-family: monospace; font-variant-numeric: tabular-nums; }
+    .totals { margin-left: auto; width: 260px; border: 1.5px solid #18181B; border-radius: 8px; padding: 10px 12px; background: #FFFBEB; }
+    .tot-row { display: flex; justify-content: space-between; padding: 3px 0; }
+    .tot-gross { border-top: 1px solid #D4D4D8; margin-top: 5px; padding-top: 6px; font-size: 14px; font-weight: 800; color: #0F172A; }
+    .notes { margin-top: 14px; padding: 10px 12px; border: 1px solid #E4E4E7; border-radius: 8px; font-size: 10px; color: #3F3F46; }
+    .sigs { display: grid; grid-template-columns: 1fr 1fr; gap: 36px; margin-top: 34px; }
+    .sig { border-top: 1px solid #71717A; padding-top: 6px; text-align: center; font-size: 10px; color: #52525B; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      ${safeLogo}
+      <div>
+        <h1>${escapeHtml(quoteSettings.companyName || 'Pracownia Stolarska')}</h1>
+        <div class="meta">
+          ${quoteSettings.companyNip ? `NIP: ${escapeHtml(quoteSettings.companyNip)} · ` : ''}
+          ${quoteSettings.companyPhone ? `Tel: ${escapeHtml(quoteSettings.companyPhone)} · ` : ''}
+          ${quoteSettings.companyEmail ? escapeHtml(quoteSettings.companyEmail) : ''}
+        </div>
+      </div>
+    </div>
+    <div class="offer-box">
+      <div class="offer-no">OFERTA ${escapeHtml(offerNo)}</div>
+      <div class="meta">Data wystawienia: ${now.toLocaleDateString('pl-PL')}</div>
+      <div class="meta">Ważna do: ${validUntil.toLocaleDateString('pl-PL')}</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h3>Zamawiający</h3>
+      <div><strong>${escapeHtml(quoteSettings.clientName || 'Klient indywidualny')}</strong></div>
+      <div class="meta">Przedmiot realizacji: ${escapeHtml(project.name)}</div>
+    </div>
+    <div class="card">
+      <h3>Parametry realizacji</h3>
+      <div>Wymiary gabarytowe: <strong>${dims.width} × ${dims.height} × ${dims.depth} mm</strong></div>
+      <div class="meta">Przewidywany czas realizacji: <strong>${leadDays} dni roboczych</strong> od akceptacji</div>
+    </div>
+  </div>
+
+  <div class="visuals">
+    ${snapshotDataUrl ? `<img src="${snapshotDataUrl}" alt="Wizualizacja 3D" class="snap" />` : '<div class="card" style="height:180px;display:flex;align-items:center;justify-content:center;color:#71717A;">Wizualizacja 3D projektu</div>'}
+    <div>
+      <div style="font-size:10px;font-weight:700;color:#52525B;margin-bottom:4px;">Rzut przedni z wymiarami (mm)</div>
+      ${frontSvg}
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:36px;">Lp.</th>
+        <th>Zakres prac i materiałów</th>
+        <th class="num" style="width:120px;">Wartość netto</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="num">1</td>
+        <td><strong>Materiały drzewne, płyty i elementy konstrukcyjne</strong><div class="meta">Płyty meblowe/konstrukcyjne oraz elementy liniowe 1D zgodnie z projektem</div></td>
+        <td class="num">${materialsNet.toLocaleString('pl-PL')} zł</td>
+      </tr>
+      <tr>
+        <td class="num">2</td>
+        <td><strong>Rozkrój formatowy, CNC i okleinowanie krawędzi</strong><div class="meta">Cięcie ${quote.cuttingLinearM.toFixed(1)} mb · Okleina ABS ${quote.edgeBandingLinearM.toFixed(1)} mb</div></td>
+        <td class="num">${processingNet.toLocaleString('pl-PL')} zł</td>
+      </tr>
+      <tr>
+        <td class="num">3</td>
+        <td><strong>Okucia, złącza ciesielskie, wkręty i wyposażenie</strong><div class="meta">Zawiasy: ${quote.hardware.hingeCupsCount} · Prowadnice: ${quote.hardware.drawerSlidePairs} par · Złącza: ${quote.hardware.timberConnectorsCount} · Wkręty: ${quote.hardware.fastenersTotal}</div></td>
+        <td class="num">${hardwareNet.toLocaleString('pl-PL')} zł</td>
+      </tr>
+      <tr>
+        <td class="num">4</td>
+        <td><strong>Wykonanie warsztatowe, pasowanie i montaż</strong><div class="meta">Prace stolarskie, wykończenie i przygotowanie do odbioru</div></td>
+        <td class="num">${laborNet.toLocaleString('pl-PL')} zł</td>
+      </tr>
+      ${
+        !hideMargin && quote.marginPln > 0
+          ? `<tr>
+              <td class="num">5</td>
+              <td><strong>Marża i obsługa projektu (${quoteSettings.marginPercent}%)</strong></td>
+              <td class="num">${quote.marginPln.toLocaleString('pl-PL')} zł</td>
+            </tr>`
+          : ''
+      }
+    </tbody>
+  </table>
+
+  <div class="totals">
+    <div class="tot-row"><span>Razem netto:</span><strong class="num">${quote.netTotalPln.toLocaleString('pl-PL')} zł</strong></div>
+    <div class="tot-row"><span>Podatek VAT (${quoteSettings.vatPercent}%):</span><strong class="num">${quote.vatPln.toLocaleString('pl-PL')} zł</strong></div>
+    <div class="tot-row tot-gross"><span>DO ZAPŁATY BRUTTO:</span><span class="num">${quote.grossTotalPln.toLocaleString('pl-PL')} zł</span></div>
+  </div>
+
+  ${
+    quoteSettings.notes?.trim()
+      ? `<div class="notes"><strong>Warunki oferty i uwagi:</strong><br/>${escapeHtml(quoteSettings.notes)}</div>`
+      : ''
+  }
+
+  <div class="sigs">
+    <div class="sig">Podpis Wykonawcy (${escapeHtml(quoteSettings.companyName || 'Pracownia')})</div>
+    <div class="sig">Akceptacja i podpis Zamawiającego (data i podpis)</div>
+  </div>
 </body>
 </html>`;
 

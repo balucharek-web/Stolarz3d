@@ -17,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Scissors,
   Search,
   SlidersHorizontal,
   Sun,
@@ -63,6 +64,7 @@ import {
   SceneBackdropTheme,
   SCREW_MAP,
   ScrewType,
+  SectionPlaneState,
   StudioLighting,
   syncCatalogMaterials,
 } from './types/furniture';
@@ -84,6 +86,7 @@ import {
   analyzeDoorSwingCollisions,
   analyzeFasteners,
   analyzeShelfDeflection,
+  applyCarpentryJoinery,
   auditRoomClearances,
   bindFastenerToJoint,
   buildCornerBracketForPair,
@@ -102,13 +105,20 @@ import {
   joinSelectedParts,
   mergeCountertopsForRow,
   mirrorPartX,
+  mirrorPartsGroup,
   syncApplianceCutoutsOnCountertops,
   syncFastenersWithParts,
   ungroupSelectedParts,
   type CarpentryJoinMode,
+  type CarpentryJoineryActionMode,
   type ClearanceGuide,
   type FitSpaceAxisMode,
 } from './engine/carpentry';
+import {
+  createLinearArrayOfParts,
+  generateWallCladding,
+  trimPartsToRoofPlane,
+} from './engine/timber';
 import { exportProjectTo3D, type Export3DFormat } from './engine/export3D';
 import {
   buildParametricCabinet,
@@ -119,6 +129,7 @@ import {
 } from './engine/parametric';
 import {
   compressTextureDataUrl,
+  decodeShareProjectFromHash,
   loadMaterialsConfig,
   loadProjectStore,
   loadQuoteSettings,
@@ -128,6 +139,7 @@ import {
   saveProjectStore,
   saveQuoteSettings,
   type ProjectStoreState,
+  type SharedClientPayload,
 } from './engine/storage';
 import { Viewport3D, Viewport3DHandle } from './components/Viewport3D';
 import {
@@ -163,6 +175,8 @@ import {
   type CloudSyncStatus,
 } from './components/CloudAccountModal';
 import { Plan2DOverlay } from './components/Plan2DOverlay';
+import { TimberStructureModal } from './components/TimberStructureModal';
+import { ClientShareViewer } from './components/ClientShareViewer';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 
 const SNAP_STEPS = [10, 5, 25, 0];
@@ -310,6 +324,43 @@ export default function App() {
     faceNormal: [number, number, number];
     clearanceMm: number;
   } | null>(null);
+  const [sectionPlane, setSectionPlane] = useState<SectionPlaneState>({
+    enabled: false,
+    axis: 'z',
+    offsetMm: 0,
+    invert: false,
+  });
+  const [p2pMoveState, setP2PMoveState] = useState<{
+    partIds: string[];
+    anchorMm: [number, number, number] | null;
+  } | null>(null);
+  const [roofTrimPickIds, setRoofTrimPickIds] = useState<string[] | null>(null);
+  const [timberModalOpen, setTimberModalOpen] = useState<boolean>(false);
+  const [clientSharePayload, setClientSharePayload] = useState<SharedClientPayload | null>(null);
+  const [isClientPreviewFromEditor, setIsClientPreviewFromEditor] = useState<boolean>(false);
+
+  // Decode read-only Client 3D Share URL (#share=...) on mount and hashchange
+  useEffect(() => {
+    let cancelled = false;
+    const checkHash = async () => {
+      if (!window.location.hash.includes('#share=')) return;
+      const decoded = await decodeShareProjectFromHash(window.location.hash);
+      if (!cancelled && decoded) {
+        setClientSharePayload(decoded);
+        setIsClientPreviewFromEditor(false);
+        setStartModalOpen(false);
+      }
+    };
+    void checkHash();
+    const onHashChange = () => {
+      void checkHash();
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, []);
 
   // Firebase Cloud Auth & Real-Time Sync State
   const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(false);
@@ -2731,6 +2782,328 @@ export default function App() {
     showToast(res.summary);
   }, [handleAddPart, project.parts, selectedPartIds, showToast]);
 
+  const handleInsertTimberStructure = useCallback(
+    (newParts: FurniturePart[], newFasteners: Fastener[], label: string) => {
+      if (newParts.length === 0) return;
+      commitProject((prev) => ({
+        ...prev,
+        parts: [...prev.parts, ...newParts],
+        fasteners: [...prev.fasteners, ...newFasteners],
+      }));
+      const ids = newParts.map((p) => p.id);
+      setSelectedPartIds(ids);
+      setSelectedPartId(ids[0] ?? null);
+      setSelectedFastenerId(null);
+      setActiveGroupEditId(null);
+      setTimberModalOpen(false);
+      setTimeout(() => viewportRef.current?.focusAll(), 45);
+      showToast(`Wstawiono konstrukcję: ${label} (${newParts.length} elem.)`);
+    },
+    [commitProject, showToast]
+  );
+
+  const handleLinearArray = useCallback(
+    (options: {
+      axis: 'x' | 'y' | 'z';
+      count: number;
+      mode: 'gap' | 'span';
+      gapOrSpanMm: number;
+      direction: 1 | -1;
+      groupResult: boolean;
+    }) => {
+      const ids =
+        selectedPartIds.length > 0 ? selectedPartIds : selectedPartId ? [selectedPartId] : [];
+      const srcParts = project.parts.filter((p) => ids.includes(p.id));
+      if (srcParts.length === 0) return;
+      const res = createLinearArrayOfParts(srcParts, project.fasteners, {
+        axis: options.axis,
+        count: options.count,
+        mode: options.mode,
+        gapMm: options.gapOrSpanMm,
+        totalSpanMm: options.gapOrSpanMm,
+        direction: options.direction,
+        groupTogether: options.groupResult,
+      });
+      if (res.newParts.length === 0) {
+        showToast(res.message);
+        return;
+      }
+      const srcIdSet = new Set(ids);
+      commitProject((prev) => ({
+        ...prev,
+        parts: [
+          ...prev.parts.map((p) =>
+            options.groupResult && res.groupId && srcIdSet.has(p.id)
+              ? { ...p, groupId: res.groupId }
+              : p
+          ),
+          ...res.newParts,
+        ],
+        fasteners: [...prev.fasteners, ...res.newFasteners],
+      }));
+      const nextIds = [...ids, ...res.newParts.map((p) => p.id)];
+      setSelectedPartIds(nextIds);
+      setSelectedPartId(nextIds[0] ?? null);
+      showToast(res.message);
+    },
+    [commitProject, project.fasteners, project.parts, selectedPartId, selectedPartIds, showToast]
+  );
+
+  const handleGenerateWallCladding = useCallback(
+    (
+      partId: string,
+      options: {
+        orientation: 'horizontal' | 'vertical';
+        boardWidthMm: number;
+        thicknessMm: number;
+        gapMm: number;
+        materialId: MaterialId;
+        side: 1 | -1;
+      }
+    ) => {
+      const targetPart = project.parts.find((p) => p.id === partId);
+      if (!targetPart) return;
+      const boards = generateWallCladding(targetPart, {
+        orientation: options.orientation,
+        boardWidthMm: options.boardWidthMm,
+        thicknessMm: options.thicknessMm,
+        gapMm: options.gapMm,
+        materialId: options.materialId,
+        faceSign: options.side,
+      });
+      if (boards.length === 0) {
+        showToast('Nie udało się wygenerować poszycia na tym elemencie');
+        return;
+      }
+      commitProject((prev) => ({
+        ...prev,
+        parts: [...prev.parts, ...boards],
+      }));
+      const ids = boards.map((b) => b.id);
+      setSelectedPartIds(ids);
+      setSelectedPartId(ids[0] ?? null);
+      showToast(`Dodano obicie: ${boards.length} desek / lameli`);
+    },
+    [commitProject, project.parts, showToast]
+  );
+
+  const handleMirrorSelectedGroup = useCallback(
+    (axis: 'x' | 'z', asDuplicate: boolean) => {
+      const ids =
+        selectedPartIds.length > 0 ? selectedPartIds : selectedPartId ? [selectedPartId] : [];
+      if (ids.length === 0) {
+        showToast('Zaznacz element lub grupę do odbicia lustrzanego');
+        return;
+      }
+      const res = mirrorPartsGroup(ids, project.parts, project.fasteners, axis, asDuplicate);
+      commitProject((prev) => {
+        const next = mirrorPartsGroup(ids, prev.parts, prev.fasteners, axis, asDuplicate);
+        return { ...prev, parts: next.parts, fasteners: next.fasteners };
+      });
+      if (res.selectedIds.length > 0) {
+        setSelectedPartIds(res.selectedIds);
+        setSelectedPartId(res.selectedIds[0]);
+      }
+      showToast(res.message);
+    },
+    [commitProject, project.fasteners, project.parts, selectedPartId, selectedPartIds, showToast]
+  );
+
+  const handleApplyCarpentryJoinery = useCallback(
+    (mode: CarpentryJoineryActionMode) => {
+      const ids =
+        selectedPartIds.length > 0 ? selectedPartIds : selectedPartId ? [selectedPartId] : [];
+      if (ids.length < 2) {
+        showToast('Zaznacz 2 stykające się kantówki / belki, aby wykonać złącze');
+        return;
+      }
+      const res = applyCarpentryJoinery(ids, project.parts, mode);
+      if (res.patches.size === 0 && res.addedParts.length === 0) {
+        showToast(res.message);
+        return;
+      }
+      commitProject((prev) => {
+        const applied = applyCarpentryJoinery(ids, prev.parts, mode);
+        const nextParts = prev.parts.map((p) => {
+          const patch = applied.patches.get(p.id);
+          return patch ? { ...p, ...patch } : p;
+        });
+        return {
+          ...prev,
+          parts: [...nextParts, ...applied.addedParts],
+        };
+      });
+      if (res.addedParts.length > 0) {
+        setSelectedPartId(res.addedParts[0].id);
+        setSelectedPartIds([res.addedParts[0].id]);
+      }
+      showToast(res.message);
+    },
+    [commitProject, project.parts, selectedPartId, selectedPartIds, showToast]
+  );
+
+  const handleStartP2PMove = useCallback(() => {
+    const ids =
+      selectedPartIds.length > 0 ? selectedPartIds : selectedPartId ? [selectedPartId] : [];
+    if (ids.length === 0) {
+      showToast('Najpierw zaznacz element lub grupę do przesunięcia pkt→pkt');
+      return;
+    }
+    setFitPickState(null);
+    setRoofTrimPickIds(null);
+    setInspectorOpen(false);
+    setP2PMoveState({ partIds: ids, anchorMm: null });
+    showToast('Tryb Pkt→Pkt: kliknij punkt bazowy A (OSNAP narożnika / krawędzi)');
+  }, [selectedPartId, selectedPartIds, showToast]);
+
+  const handlePickP2PPoint = useCallback(
+    (worldMm: [number, number, number]) => {
+      if (!p2pMoveState) return;
+      if (!p2pMoveState.anchorMm) {
+        setP2PMoveState({ ...p2pMoveState, anchorMm: worldMm });
+        showToast('Punkt bazowy A zapisany — teraz kliknij punkt docelowy B w 3D');
+        return;
+      }
+      const [ax, ay, az] = p2pMoveState.anchorMm;
+      const dx = Math.round((worldMm[0] - ax) * 10) / 10;
+      const dy = Math.round((worldMm[1] - ay) * 10) / 10;
+      const dz = Math.round((worldMm[2] - az) * 10) / 10;
+      const movedSet = new Set(p2pMoveState.partIds);
+      commitProject((prev) => {
+        const nextParts = prev.parts.map((p) => {
+          if (!movedSet.has(p.id) || p.locked) return p;
+          return {
+            ...p,
+            position: [
+              Math.round((p.position[0] + dx) * 10) / 10,
+              Math.round((p.position[1] + dy) * 10) / 10,
+              Math.round((p.position[2] + dz) * 10) / 10,
+            ] as [number, number, number],
+          };
+        });
+        const synced = syncFastenersWithParts(prev.parts, nextParts, prev.fasteners, movedSet);
+        return { ...prev, parts: nextParts, fasteners: synced.fasteners };
+      });
+      setP2PMoveState(null);
+      showToast(`Przesunięto pkt→pkt (ΔX ${dx}, ΔY ${dy}, ΔZ ${dz} mm)`);
+    },
+    [commitProject, p2pMoveState, showToast]
+  );
+
+  const handleStartRoofTrimPick = useCallback(() => {
+    const ids =
+      selectedPartIds.length > 0 ? selectedPartIds : selectedPartId ? [selectedPartId] : [];
+    if (ids.length === 0) {
+      showToast('Zaznacz pionowe słupki, ściany lub deski do przycięcia pod dach');
+      return;
+    }
+    setFitPickState(null);
+    setP2PMoveState(null);
+    setInspectorOpen(false);
+    setRoofTrimPickIds(ids);
+    showToast('Kliknij pochyłą połać dachu lub krokiew, do której przyciąć elementy');
+  }, [selectedPartId, selectedPartIds, showToast]);
+
+  const handlePickRoofTrimPart = useCallback(
+    (roofPartId: string) => {
+      if (!roofTrimPickIds || roofTrimPickIds.length === 0) return;
+      const res = trimPartsToRoofPlane(roofTrimPickIds, roofPartId, project.parts);
+      if (res.trimmedCount === 0) {
+        showToast(res.message);
+        return;
+      }
+      commitProject((prev) => {
+        const applied = trimPartsToRoofPlane(roofTrimPickIds, roofPartId, prev.parts);
+        return {
+          ...prev,
+          parts: prev.parts.map((p) => {
+            const patch = applied.patches.get(p.id);
+            return patch ? { ...p, ...patch } : p;
+          }),
+        };
+      });
+      setRoofTrimPickIds(null);
+      showToast(res.message);
+    },
+    [commitProject, project.parts, roofTrimPickIds, showToast]
+  );
+
+  const handleToggleSectionPlane = useCallback(() => {
+    setSectionPlane((prev) => {
+      if (prev.enabled) {
+        showToast('Wyłączono przekrój 3D na żywo');
+        return { ...prev, enabled: false };
+      }
+      // Center initial cut plane on the middle of visible parts along active axis
+      const visible = project.parts.filter((p) => !p.hidden);
+      let mid = 0;
+      if (visible.length > 0) {
+        let minV = Infinity;
+        let maxV = -Infinity;
+        for (const p of visible) {
+          const b = getPartWorldBox(p);
+          const lo = prev.axis === 'x' ? b.minX : prev.axis === 'y' ? b.minY : b.minZ;
+          const hi = prev.axis === 'x' ? b.maxX : prev.axis === 'y' ? b.maxY : b.maxZ;
+          if (lo < minV) minV = lo;
+          if (hi > maxV) maxV = hi;
+        }
+        if (Number.isFinite(minV) && Number.isFinite(maxV)) {
+          mid = Math.round((minV + maxV) / 2);
+        }
+      }
+      showToast('Włączono przekrój 3D na żywo — przesuń suwak, aby zajrzeć do środka');
+      return { ...prev, enabled: true, offsetMm: mid };
+    });
+  }, [project.parts, showToast]);
+
+  const handleOpenClientPreview = useCallback(() => {
+    setCutListOpen(false);
+    setClientSharePayload({
+      project: {
+        id: project.id,
+        name: project.name,
+        parts: project.parts.filter((p) => !p.hidden),
+        fasteners: project.fasteners,
+        room: project.room?.enabled ? project.room : undefined,
+      },
+      companyName: quoteSettings.companyName,
+      companyPhone: quoteSettings.companyPhone,
+      companyEmail: quoteSettings.companyEmail,
+      clientName: quoteSettings.clientName,
+    });
+    setIsClientPreviewFromEditor(true);
+  }, [project, quoteSettings]);
+
+  const handleOpenSharedCopyInEditor = useCallback(
+    (sharedProj: FurnitureProject) => {
+      const copyProj: FurnitureProject = {
+        ...structuredClone(sharedProj),
+        id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: `${sharedProj.name} (kopia)`,
+        updatedAt: Date.now(),
+      };
+      setProjectStore((store) => ({
+        activeProjectId: copyProj.id,
+        projects: [copyProj, ...store.projects],
+      }));
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setSelectedPartId(null);
+      setSelectedPartIds([]);
+      setSelectedFastenerId(null);
+      setClientSharePayload(null);
+      setIsClientPreviewFromEditor(false);
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {
+        // ignore sandbox history restriction
+      }
+      setTimeout(() => viewportRef.current?.focusAll(), 50);
+      showToast(`Otwarto edytowalną kopię: ${copyProj.name}`);
+    },
+    [showToast]
+  );
+
   const handleCycleSceneTheme = useCallback(() => {
     setSceneTheme((curr) => {
       const next = THEME_ORDER[(THEME_ORDER.indexOf(curr) + 1) % THEME_ORDER.length];
@@ -2836,11 +3209,13 @@ export default function App() {
     cutListOpen ||
     addPartOpen ||
     cabinetBuilderOpen ||
+    timberModalOpen ||
     materialsModalOpen ||
     roomModalOpen ||
     shortcutsOpen ||
     commandPaletteOpen ||
-    cloudModalOpen;
+    cloudModalOpen ||
+    Boolean(clientSharePayload);
 
   // Isolated Keyboard shortcuts for fast desktop CAD workflow
   useEffect(() => {
@@ -2862,9 +3237,28 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
+        if (p2pMoveState) {
+          setP2PMoveState(null);
+          showToast('Anulowano przesuwanie punkt → punkt');
+          return;
+        }
+        if (roofTrimPickIds) {
+          setRoofTrimPickIds(null);
+          showToast('Anulowano przycinanie pod dach');
+          return;
+        }
         if (fitPickState) {
           setFitPickState(null);
           showToast('Anulowano wybór celu dopasowania');
+          return;
+        }
+        if (clientSharePayload && isClientPreviewFromEditor) {
+          setClientSharePayload(null);
+          setIsClientPreviewFromEditor(false);
+          return;
+        }
+        if (timberModalOpen) {
+          setTimberModalOpen(false);
           return;
         }
         if (commandPaletteOpen) {
@@ -3082,6 +3476,11 @@ export default function App() {
     handleDeletePart,
     handleDeleteFastener,
     fitPickState,
+    p2pMoveState,
+    roofTrimPickIds,
+    timberModalOpen,
+    clientSharePayload,
+    isClientPreviewFromEditor,
     showToast,
   ]);
 
@@ -3869,11 +4268,175 @@ export default function App() {
       )}
 
       {/* Subtle Frosted Toast Notification */}
-      {toastMsg && !fitPickState && (
+      {toastMsg && !fitPickState && !p2pMoveState && !roofTrimPickIds && (
         <div className="studio-glass animate-studio-pop pointer-events-none fixed top-[62px] left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-zinc-100 whitespace-nowrap max-w-[calc(100vw-24px)] truncate">
           {toastMsg}
         </div>
       )}
+
+      {/* Point-to-Point Precision Move Banner (OSNAP A -> B) */}
+      {!presentationMode && viewMode === '3d' && p2pMoveState && (
+        <div className="fixed top-[58px] left-1/2 z-40 -translate-x-1/2 w-[calc(100vw-24px)] max-w-[520px] rounded-2xl border border-amber-400/55 bg-[#121419]/96 px-3.5 py-2.5 text-zinc-100 shadow-2xl">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Crosshair className="h-4 w-4 text-amber-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-amber-300 truncate">
+                  {!p2pMoveState.anchorMm
+                    ? `Krok 1/2: Kliknij punkt bazowy A (${p2pMoveState.partIds.length} elem.)`
+                    : 'Krok 2/2: Kliknij punkt docelowy B w 3D (OSNAP)'}
+                </div>
+                <div className="text-[11px] text-zinc-400 truncate">
+                  {!p2pMoveState.anchorMm
+                    ? 'Przyciąga do narożników, środków krawędzi i płaszczyzn'
+                    : `Punkt A: X ${Math.round(p2pMoveState.anchorMm[0])}, Y ${Math.round(p2pMoveState.anchorMm[1])}, Z ${Math.round(p2pMoveState.anchorMm[2])} mm`}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {p2pMoveState.anchorMm && (
+                <button
+                  type="button"
+                  onClick={() => setP2PMoveState((s) => (s ? { ...s, anchorMm: null } : null))}
+                  className="min-h-[36px] rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+                >
+                  Zmień A
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setP2PMoveState(null)}
+                className="flex min-h-[36px] items-center gap-1 rounded-lg border border-white/15 bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Anuluj</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Roof-Plane Trim Target Pick Banner */}
+      {!presentationMode && viewMode === '3d' && roofTrimPickIds && (
+        <div className="fixed top-[58px] left-1/2 z-40 -translate-x-1/2 w-[calc(100vw-24px)] max-w-[520px] rounded-2xl border border-amber-400/55 bg-[#121419]/96 px-3.5 py-2.5 text-zinc-100 shadow-2xl">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Scissors className="h-4 w-4 text-amber-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-amber-300 truncate">
+                  Przytnij pod dach ({roofTrimPickIds.length} elem.)
+                </div>
+                <div className="text-[11px] text-zinc-400 truncate">
+                  Kliknij pochyłą połać dachową lub krokiew, do której dociąć górne krawędzie
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRoofTrimPickIds(null)}
+              className="flex min-h-[36px] items-center gap-1 rounded-lg border border-white/15 bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Anuluj</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Live 3D Section Plane Cutting Slider HUD (solid dark, zero backdrop-filter over WebGL) */}
+      {!presentationMode && viewMode === '3d' && sectionPlane.enabled && !anyModalOpen && (() => {
+        const visible = project.parts.filter((p) => !p.hidden);
+        let minBound = -1200;
+        let maxBound = 1800;
+        if (visible.length > 0) {
+          let lo = Infinity;
+          let hi = -Infinity;
+          for (const p of visible) {
+            const b = getPartWorldBox(p);
+            const a = sectionPlane.axis === 'x' ? b.minX : sectionPlane.axis === 'y' ? b.minY : b.minZ;
+            const c = sectionPlane.axis === 'x' ? b.maxX : sectionPlane.axis === 'y' ? b.maxY : b.maxZ;
+            if (a < lo) lo = a;
+            if (c > hi) hi = c;
+          }
+          if (Number.isFinite(lo) && Number.isFinite(hi)) {
+            minBound = Math.round(lo - 150);
+            maxBound = Math.round(hi + 150);
+          }
+        }
+        return (
+          <div className="fixed top-[60px] right-3 sm:right-16 z-30 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-500/50 bg-[#121419]/96 px-3 py-2 text-zinc-100 shadow-2xl max-w-[calc(100vw-24px)]">
+            <div className="flex items-center gap-1.5">
+              <Scissors className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+              <span className="text-[11px] font-semibold text-amber-300">Przekrój 3D</span>
+            </div>
+            <div className="flex items-center gap-1">
+              {(['x', 'y', 'z'] as const).map((ax) => (
+                <button
+                  key={ax}
+                  type="button"
+                  onClick={() => {
+                    let mid = 0;
+                    if (visible.length > 0) {
+                      let lo = Infinity;
+                      let hi = -Infinity;
+                      for (const p of visible) {
+                        const b = getPartWorldBox(p);
+                        const a = ax === 'x' ? b.minX : ax === 'y' ? b.minY : b.minZ;
+                        const c = ax === 'x' ? b.maxX : ax === 'y' ? b.maxY : b.maxZ;
+                        if (a < lo) lo = a;
+                        if (c > hi) hi = c;
+                      }
+                      if (Number.isFinite(lo) && Number.isFinite(hi)) mid = Math.round((lo + hi) / 2);
+                    }
+                    setSectionPlane((s) => ({ ...s, axis: ax, offsetMm: mid }));
+                  }}
+                  className={`min-h-[32px] min-w-[30px] rounded-lg px-2 text-[11px] font-mono-num font-bold uppercase cursor-pointer ${
+                    sectionPlane.axis === ax
+                      ? 'bg-amber-500 text-zinc-950'
+                      : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                  }`}
+                >
+                  {ax}
+                </button>
+              ))}
+            </div>
+            <input
+              type="range"
+              min={minBound}
+              max={maxBound}
+              step={5}
+              value={Math.max(minBound, Math.min(maxBound, sectionPlane.offsetMm))}
+              onChange={(e) =>
+                setSectionPlane((s) => ({ ...s, offsetMm: Number(e.target.value) }))
+              }
+              className="w-28 sm:w-40 accent-amber-500"
+            />
+            <span className="text-[11px] font-mono-num text-zinc-200 min-w-[54px] text-right">
+              {sectionPlane.offsetMm} mm
+            </span>
+            <button
+              type="button"
+              onClick={() => setSectionPlane((s) => ({ ...s, invert: !s.invert }))}
+              className={`min-h-[32px] rounded-lg px-2 text-[11px] font-medium cursor-pointer border ${
+                sectionPlane.invert
+                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                  : 'border-zinc-700 bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+              }`}
+              title="Odwróć stronę przekroju"
+            >
+              Odwróć
+            </button>
+            <button
+              type="button"
+              onClick={() => setSectionPlane((s) => ({ ...s, enabled: false }))}
+              className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 hover:text-white cursor-pointer"
+              title="Zamknij przekrój 3D"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Interactive 3D Target-Picking Banner (Fit to ANY Wall / Frame / Element on Screen) */}
       {!presentationMode && viewMode === '3d' && fitPickState && (() => {
@@ -4212,6 +4775,12 @@ export default function App() {
           fitPickActive={Boolean(fitPickState)}
           fitPickSourcePartId={fitPickState?.sourcePartId ?? null}
           onPickFitTarget={handlePickFitTarget}
+          sectionPlane={sectionPlane}
+          p2pMoveActive={Boolean(p2pMoveState)}
+          p2pAnchorMm={p2pMoveState?.anchorMm ?? null}
+          onPickP2PPoint={handlePickP2PPoint}
+          roofTrimPickActive={Boolean(roofTrimPickIds)}
+          onPickRoofTrimPart={handlePickRoofTrimPart}
         />
 
         {/* Direct 3D Wall & Roof Slope Live Inspector Panel */}
@@ -4438,6 +5007,9 @@ export default function App() {
         onStartFitTargetPick={(id) => handleStartFitTargetPick(id, 'surface_cover', 'group', 0)}
         onDuplicate={handleDuplicatePart}
         onMirrorDuplicate={(id) => handleMirrorPart(id, true)}
+        onMirrorGroupAxis={handleMirrorSelectedGroup}
+        onStartP2PMove={handleStartP2PMove}
+        onStartRoofTrimPick={handleStartRoofTrimPick}
         onRotate90Y={handleRotate90Y}
         onDropToFloor={handleDropToFloor}
         onAutoFastenPart={(id) => handleAutoFasteners(id)}
@@ -4644,6 +5216,14 @@ export default function App() {
           showToast('Tryb Prezentacji Klienta — naciśnij Esc, aby wrócić');
         }}
         onAddCornerBracket={handleAddCornerBracket}
+        sectionPlaneEnabled={sectionPlane.enabled}
+        onToggleSectionPlane={handleToggleSectionPlane}
+        p2pMoveActive={Boolean(p2pMoveState)}
+        onStartP2PMove={handleStartP2PMove}
+        onStartRoofTrimPick={handleStartRoofTrimPick}
+        onOpenTimberBuilder={() => setTimberModalOpen(true)}
+        onMirrorSelectedGroup={handleMirrorSelectedGroup}
+        onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
       />
       )}
 
@@ -4769,6 +5349,12 @@ export default function App() {
         )}
         onMergeCountertops={handleMergeCountertops}
         onSyncApplianceCutouts={handleSyncApplianceCutouts}
+        onLinearArray={handleLinearArray}
+        onGenerateWallCladding={handleGenerateWallCladding}
+        onMirrorGroup={handleMirrorSelectedGroup}
+        onStartP2PMove={handleStartP2PMove}
+        onStartRoofTrimPick={handleStartRoofTrimPick}
+        onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
       />
 
       <AddPartDrawer
@@ -4787,6 +5373,7 @@ export default function App() {
           setEditingTemplate(null);
           setCabinetBuilderOpen(true);
         }}
+        onOpenTimberBuilder={() => setTimberModalOpen(true)}
         onOpenMaterialsManager={() => setMaterialsModalOpen(true)}
       />
 
@@ -4875,6 +5462,7 @@ export default function App() {
         quoteSettings={quoteSettings}
         onChangeQuoteSettings={setQuoteSettings}
         onCaptureSnapshot={() => viewportRef.current?.captureSnapshot() ?? null}
+        onOpenClientPreview={handleOpenClientPreview}
         onClose={() => setCutListOpen(false)}
         onImportProject={(imported) => {
           const importedCopy: FurnitureProject = {
@@ -5051,6 +5639,24 @@ export default function App() {
         onAutoFasteners={() => handleAutoFasteners()}
         onSnapshot={handleSnapshot}
       />
+
+      <TimberStructureModal
+        open={timberModalOpen}
+        onClose={() => setTimberModalOpen(false)}
+        onInsertStructure={handleInsertTimberStructure}
+      />
+
+      {clientSharePayload && (
+        <ClientShareViewer
+          payload={clientSharePayload}
+          isPreviewFromEditor={isClientPreviewFromEditor}
+          onExitPreview={() => {
+            setClientSharePayload(null);
+            setIsClientPreviewFromEditor(false);
+          }}
+          onOpenCopyInEditor={handleOpenSharedCopyInEditor}
+        />
+      )}
 
       <PWAStatusOverlays
         needRefresh={pwa.needRefresh}

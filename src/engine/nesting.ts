@@ -93,6 +93,8 @@ export interface LinearCutPlacement {
   startMm: number;
   lengthMm: number;
   oversized?: boolean;
+  beamCutStartDeg?: number;
+  beamCutEndDeg?: number;
 }
 
 export interface LinearStockBar {
@@ -125,9 +127,43 @@ export interface MaterialLinearResult {
 
 const DIRECTIONAL_GRAIN_MATERIALS = new Set<MaterialId>(['oak_craft', 'walnut']);
 
+const LINEAR_TIMBER_MATERIALS = new Set<MaterialId>([
+  'pine_wood',
+  'spruce_c24',
+  'larch_wood',
+  'steel_black',
+  'steel_galv',
+]);
+
 export function isMaterialGrainDirectional(materialId: MaterialId): boolean {
   if (DIRECTIONAL_GRAIN_MATERIALS.has(materialId)) return true;
   return Boolean(getMaterialMeta(materialId).grainDirectional);
+}
+
+/**
+ * Classifies whether a part should be optimized on 1D linear stock bars (kantówki, łaty,
+ * deski elewacyjne, profile stalowe) rather than 2D sheet panels.
+ */
+export function isLinearStockPart(part: FurniturePart): boolean {
+  if (part.kind === 'appliance' || part.hardwareTag === 'timber_connector') return false;
+  if (part.stockMode === 'linear') return true;
+  if (part.stockMode === 'sheet') return false;
+  if (part.kind === 'profile') return true;
+  if (part.kind === 'custom' || part.kind === 'sloped' || part.kind === 'door' || part.kind === 'countertop') {
+    return false;
+  }
+  const dims = [Math.round(part.width), Math.round(part.height), Math.round(part.depth)].sort(
+    (a, b) => a - b
+  );
+  // Elongated timber beams, battens, slats, or narrow planks (section <= 150 mm, length >= 2.2x width)
+  if (LINEAR_TIMBER_MATERIALS.has(part.materialId) && dims[1] <= 150 && dims[2] >= dims[1] * 2.2) {
+    return true;
+  }
+  // Square/near-square structural timber posts of any material (e.g. 40x40, 60x60, 100x100)
+  if (dims[0] >= 28 && dims[1] <= 140 && dims[1] / Math.max(1, dims[0]) <= 1.8 && dims[2] >= dims[1] * 2) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -394,8 +430,14 @@ export function nestMaterialSheets(
   >();
 
   for (const part of parts) {
-    // Steel linear profiles and 3D appliances/accessories are excluded from flat sheet nesting
-    if (part.kind === 'profile' || part.kind === 'appliance') continue;
+    // Steel/timber linear bars, connectors, and 3D appliances are excluded from flat 2D sheet nesting
+    if (
+      part.kind === 'appliance' ||
+      part.hardwareTag === 'timber_connector' ||
+      isLinearStockPart(part)
+    ) {
+      continue;
+    }
     const spec = getCarpentryCutSpec(part);
     const groupKey = `${part.materialId}__${spec.thicknessMm}`;
     const bucket = byGroup.get(groupKey) ?? {
@@ -624,12 +666,13 @@ export function nestMaterialSheets(
 export function nestLinearProfiles(
   parts: FurniturePart[],
   kerfMm = 3,
-  endTrimMm = 20
+  endTrimMm = 20,
+  stockLengthOverrideMm?: number
 ): MaterialLinearResult[] {
   const globalIndexByPartId = new Map<string, number>();
   let runningIdx = 0;
   for (const p of parts) {
-    if (p.kind === 'appliance') continue;
+    if (p.kind === 'appliance' || p.hardwareTag === 'timber_connector') continue;
     runningIdx += 1;
     globalIndexByPartId.set(p.id, runningIdx);
   }
@@ -640,12 +683,19 @@ export function nestLinearProfiles(
       materialId: MaterialId;
       secW: number;
       secD: number;
-      items: Array<{ partId: string; partName: string; lengthMm: number; labelIndex: number }>;
+      items: Array<{
+        partId: string;
+        partName: string;
+        lengthMm: number;
+        labelIndex: number;
+        beamCutStartDeg?: number;
+        beamCutEndDeg?: number;
+      }>;
     }
   >();
 
   for (const p of parts) {
-    if (p.kind !== 'profile') continue;
+    if (!isLinearStockPart(p)) continue;
     const dims = [Math.round(p.width), Math.round(p.height), Math.round(p.depth)].sort(
       (a, b) => a - b
     );
@@ -664,6 +714,8 @@ export function nestLinearProfiles(
       partName: p.name,
       lengthMm,
       labelIndex: globalIndexByPartId.get(p.id) ?? bucket.items.length + 1,
+      beamCutStartDeg: p.beamCutStartDeg,
+      beamCutEndDeg: p.beamCutEndDeg,
     });
     groups.set(key, bucket);
   }
@@ -676,7 +728,10 @@ export function nestLinearProfiles(
       g.materialId === 'steel_black' ||
       g.materialId === 'steel_galv' ||
       meta.category === 'Stal i szkło';
-    const stockLengthMm = meta.barLengthMm ?? (isSteel ? 6000 : 3000);
+    const stockLengthMm =
+      stockLengthOverrideMm && stockLengthOverrideMm >= 1000
+        ? stockLengthOverrideMm
+        : meta.barLengthMm ?? (isSteel ? 6000 : 3000);
     const pricePerLinearMPln =
       meta.pricePerLinearMPln ?? (isSteel ? 30 : Math.max(12, Math.round(meta.pricePerM2Pln * 0.25)));
 
@@ -718,6 +773,8 @@ export function nestLinearProfiles(
           labelIndex: piece.labelIndex,
           startMm,
           lengthMm: needMm,
+          beamCutStartDeg: piece.beamCutStartDeg,
+          beamCutEndDeg: piece.beamCutEndDeg,
         });
         bar.cursorMm = startMm + needMm;
         bar.remainingMm = Math.max(0, stockLengthMm - endTrimMm - bar.cursorMm);
@@ -734,6 +791,8 @@ export function nestLinearProfiles(
               startMm: endTrimMm,
               lengthMm: needMm,
               oversized,
+              beamCutStartDeg: piece.beamCutStartDeg,
+              beamCutEndDeg: piece.beamCutEndDeg,
             },
           ],
         });
