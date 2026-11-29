@@ -16,8 +16,9 @@ const TOOL_SHORTCUTS: Array<{ keys: string; desc: string }> = [
   { keys: 'L / H', desc: 'Podświetlenie LED / Ukryj dolny panel' },
   { keys: 'Strzałki', desc: 'Przesuń zaznaczenie o 1 mm (Shift: 10 mm, Alt+↑/↓: oś Z)' },
   { keys: 'Ctrl+Z / Ctrl+Y', desc: 'Cofnij / Ponów ostatnią zmianę' },
+  { keys: 'Ctrl+A / ⌘A', desc: 'Zaznacz wszystkie widoczne elementy na scenie' },
   { keys: 'Ctrl+D / Del', desc: 'Duplikuj / Usuń zaznaczony element' },
-  { keys: 'Shift + Klik', desc: 'Zaznacz wiele płyt (wyrównywanie i grupowanie)' },
+  { keys: 'Shift + Klik', desc: 'Zaznacz wiele płyt / dodaj elementy do istniejącej grupy' },
 ];
 
 export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({

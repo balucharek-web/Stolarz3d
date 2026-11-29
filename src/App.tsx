@@ -50,6 +50,7 @@ import {
   Fastener,
   FurniturePart,
   FurnitureProject,
+  getMaterialMeta,
   MaterialId,
   MaterialsCatalogConfig,
   MeasureSegment,
@@ -83,10 +84,13 @@ import {
   bindFastenerToJoint,
   buildCornerBracketForPair,
   computeJointZones,
+  computePairGapSummary,
   computePartClearances,
   createEvenShelfArray,
+  detectInnerCavityOfParts,
   detectPartCollisions,
   distributeSelectedParts,
+  fitPartToSurroundingSpace,
   getPartWorldBox,
   groupSelectedParts,
   joinSelectedParts,
@@ -97,6 +101,7 @@ import {
   ungroupSelectedParts,
   type CarpentryJoinMode,
   type ClearanceGuide,
+  type FitSpaceAxisMode,
 } from './engine/carpentry';
 import { exportProjectTo3D, type Export3DFormat } from './engine/export3D';
 import {
@@ -1141,9 +1146,21 @@ export default function App() {
       }
       const clicked = project.parts.find((p) => p.id === id);
       if (additive || multiSelectMode) {
+        const toggleIds =
+          clicked?.groupId &&
+          clicked.groupId !== activeGroupEditId &&
+          selectionScope === 'group'
+            ? project.parts
+                .filter((p) => p.groupId === clicked.groupId && !p.hidden)
+                .map((p) => p.id)
+            : [id];
+        const finalToggle = toggleIds.length > 0 ? toggleIds : [id];
         setSelectedPartIds((prev) => {
-          const exists = prev.includes(id);
-          const next = exists ? prev.filter((x) => x !== id) : [...prev, id];
+          const allPresent = finalToggle.every((tid) => prev.includes(tid));
+          const toggleSet = new Set(finalToggle);
+          const next = allPresent
+            ? prev.filter((x) => !toggleSet.has(x))
+            : [...prev, ...finalToggle.filter((tid) => !prev.includes(tid))];
           setSelectedPartId(next.length > 0 ? next[next.length - 1] : null);
           return next;
         });
@@ -1674,6 +1691,120 @@ export default function App() {
       showToast(`Dodano: ${newPart.name}`);
     },
     [commitProject, showToast]
+  );
+
+  const handleAddPartsGroup = useCallback(
+    (blueprints: Omit<FurniturePart, 'id'>[], toastLabel: string) => {
+      if (blueprints.length === 0) return;
+      const baseTs = Date.now();
+      const newParts: FurniturePart[] = blueprints.map((bp, idx) => ({
+        ...bp,
+        id: `part_${baseTs}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+      }));
+      const newIds = newParts.map((p) => p.id);
+      commitProject((prev) => ({
+        ...prev,
+        parts: [...prev.parts, ...newParts],
+      }));
+      setSelectedPartId(newIds[0]);
+      setSelectedPartIds(newIds);
+      setSelectedFastenerId(null);
+      setActiveGroupEditId(null);
+      setMultiSelectMode(false);
+      setTool('move');
+      setExplodedAmount(0);
+      showToast(toastLabel);
+    },
+    [commitProject, showToast]
+  );
+
+  const handleFitPartToSpace = useCallback(
+    (partId: string, axes: FitSpaceAxisMode = 'auto', clearanceMm = 0) => {
+      const res = fitPartToSurroundingSpace(partId, project.parts, {
+        axes,
+        clearanceMm,
+        room: project.room,
+        alignThinAxis: true,
+      });
+      if (!res.fitted || !res.patch) {
+        showToast(res.message);
+        return;
+      }
+      commitProject((prev) => {
+        const nextParts = prev.parts.map((p) =>
+          p.id === partId ? { ...p, ...res.patch } : p
+        );
+        const synced = syncFastenersWithParts(
+          prev.parts,
+          nextParts,
+          prev.fasteners,
+          new Set([partId])
+        );
+        return {
+          ...prev,
+          parts: nextParts,
+          fasteners: synced.fasteners,
+        };
+      });
+      showToast(res.message);
+    },
+    [commitProject, project.parts, project.room, showToast]
+  );
+
+  const handleFillSelectedCavity = useCallback(
+    (materialId: MaterialId) => {
+      const selParts = project.parts.filter((p) => selectedPartIds.includes(p.id));
+      const cavity = detectInnerCavityOfParts(selParts);
+      if (!cavity) {
+        showToast('Nie wykryto zamkniętej luki w zaznaczonych elementach');
+        return;
+      }
+      const meta = getMaterialMeta(materialId);
+      // Match frame thickness for insulation/infill or clamp to sensible board thickness for thin panels
+      const useFrameThickness =
+        materialId === 'styrofoam_eps' ||
+        materialId === 'mineral_wool' ||
+        cavity.frameThicknessMm <= 60;
+      const thick = useFrameThickness
+        ? cavity.frameThicknessMm
+        : Math.min(cavity.frameThicknessMm, meta.defaultThicknessMm);
+
+      const width = cavity.plane === 'zy' ? thick : cavity.width;
+      const height = cavity.plane === 'xz' ? thick : cavity.height;
+      const depth = cavity.plane === 'xy' ? thick : cavity.depth;
+
+      const sharedGroupIds = new Set(selParts.map((p) => p.groupId).filter(Boolean));
+      const inheritedGroupId =
+        sharedGroupIds.size === 1 && !project.cabinetConfigs?.[Array.from(sharedGroupIds)[0]!]
+          ? Array.from(sharedGroupIds)[0]
+          : undefined;
+
+      const newId = `part_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const newPart: FurniturePart = {
+        id: newId,
+        name: `Wypełnienie (${meta.shortName})`,
+        kind: 'panel',
+        materialId,
+        width: Math.max(10, Math.round(width)),
+        height: Math.max(10, Math.round(height)),
+        depth: Math.max(10, Math.round(depth)),
+        position: cavity.position,
+        rotation: [0, 0, 0],
+        groupId: inheritedGroupId,
+      };
+      commitProject((prev) => ({
+        ...prev,
+        parts: [...prev.parts, newPart],
+      }));
+      setSelectedPartId(newId);
+      setSelectedPartIds([newId]);
+      setActiveGroupEditId(inheritedGroupId ?? null);
+      setMultiSelectMode(false);
+      showToast(
+        `Wypełniono lukę: ${meta.shortName} (${newPart.width}×${newPart.height}×${newPart.depth} mm)`
+      );
+    },
+    [commitProject, project.cabinetConfigs, project.parts, selectedPartIds, showToast]
   );
 
   const handleDuplicatePart = useCallback(
@@ -2446,22 +2577,56 @@ export default function App() {
       const next = !prev;
       showToast(
         next
-          ? 'Zaznaczanie wielu włączone — kliknij kolejne elementy, aby je połączyć'
+          ? 'Zaznaczanie wielu włączone — kliknij kolejne elementy, aby je połączyć lub dodać do grupy'
           : 'Wyłączono zaznaczanie wielu elementów'
       );
       return next;
     });
   }, [showToast]);
 
+  const handleSelectAllParts = useCallback(() => {
+    const visible = project.parts.filter((p) => !p.hidden);
+    if (visible.length === 0) {
+      showToast('Brak widocznych elementów do zaznaczenia');
+      return;
+    }
+    const unlocked = visible.filter((p) => !p.locked);
+    const target = unlocked.length > 0 ? unlocked : visible;
+    const ids = target.map((p) => p.id);
+    setSelectedFastenerId(null);
+    setActiveGroupEditId(null);
+    setSelectedPartIds(ids);
+    setSelectedPartId(ids[0] ?? null);
+    showToast(`Zaznaczono wszystko (${ids.length} elem.)`);
+  }, [project.parts, showToast]);
+
   const handleGroupSelected = useCallback(() => {
     if (selectedPartIds.length < 2) return;
+    const cabinetGroupIds = new Set(Object.keys(project.cabinetConfigs ?? {}));
+    const preview = groupSelectedParts(project.parts, selectedPartIds, cabinetGroupIds);
     commitProject((prev) => ({
       ...prev,
-      parts: groupSelectedParts(prev.parts, selectedPartIds).parts,
+      parts: groupSelectedParts(
+        prev.parts,
+        selectedPartIds,
+        new Set(Object.keys(prev.cabinetConfigs ?? {}))
+      ).parts,
     }));
+    const mergedIds = preview.parts
+      .filter((p) => p.groupId === preview.groupId && !p.hidden)
+      .map((p) => p.id);
+    if (mergedIds.length > 0) {
+      setSelectedPartIds(mergedIds);
+      setSelectedPartId(mergedIds[0]);
+    }
+    setActiveGroupEditId(null);
     setMultiSelectMode(false);
-    showToast(`Połączono ${selectedPartIds.length} elementy w jedną grupę`);
-  }, [commitProject, selectedPartIds, showToast]);
+    showToast(
+      preview.addedToExisting
+        ? `Dodano do grupy (łącznie ${preview.totalInGroup} elem.)`
+        : `Połączono ${preview.totalInGroup} elementy w jedną grupę`
+    );
+  }, [commitProject, project.cabinetConfigs, project.parts, selectedPartIds, showToast]);
 
   const handleUngroupSelected = useCallback(() => {
     if (selectedPartIds.length === 0) return;
@@ -2593,6 +2758,11 @@ export default function App() {
         handleRedo();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        handleSelectAllParts();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
         if (selectedPartId) {
           e.preventDefault();
@@ -2700,6 +2870,7 @@ export default function App() {
     assemblyStep,
     handleUndo,
     handleRedo,
+    handleSelectAllParts,
     handleDuplicatePart,
     handleNudgeSelected,
     handleToggleCameraProjection,
@@ -2927,6 +3098,54 @@ export default function App() {
       project.parts.some((p) => selectedPartIds.includes(p.id) && Boolean(p.groupId)),
     [project.parts, selectedPartIds]
   );
+
+  // True ONLY when all selected parts belong to the exact same single group (no extra ungrouped or second-group parts mixed in)
+  const selectedIsSingleWholeGroup = useMemo(() => {
+    if (selectedPartIds.length < 2) return false;
+    const sel = project.parts.filter((p) => selectedPartIds.includes(p.id));
+    if (sel.length < 2) return false;
+    const firstG = sel[0].groupId;
+    if (!firstG) return false;
+    return sel.every((p) => p.groupId === firstG);
+  }, [project.parts, selectedPartIds]);
+
+  const canGroupSelected = useMemo(
+    () =>
+      selectedPartIds.length >= 2 &&
+      !selectedSingleCabinet &&
+      !selectedIsSingleWholeGroup,
+    [selectedIsSingleWholeGroup, selectedPartIds.length, selectedSingleCabinet]
+  );
+
+  const addingToExistingGroup = useMemo(
+    () => canGroupSelected && selectedCanUngroup,
+    [canGroupSelected, selectedCanUngroup]
+  );
+
+  const selectedPairGapLabel = useMemo(() => {
+    if (selectedPartIds.length !== 2 || selectedIsSingleWholeGroup) return null;
+    const a = project.parts.find((p) => p.id === selectedPartIds[0]);
+    const b = project.parts.find((p) => p.id === selectedPartIds[1]);
+    if (!a || !b) return null;
+    return computePairGapSummary(a, b).label;
+  }, [project.parts, selectedIsSingleWholeGroup, selectedPartIds]);
+
+  const detectedSelectedCavity = useMemo(() => {
+    if (selectedPartIds.length < 2 || selectedSingleCabinet) return null;
+    const sel = project.parts.filter((p) => selectedPartIds.includes(p.id));
+    return detectInnerCavityOfParts(sel);
+  }, [project.parts, selectedPartIds, selectedSingleCabinet]);
+
+  const detectedCavityLabel = useMemo(() => {
+    if (!detectedSelectedCavity) return null;
+    if (detectedSelectedCavity.plane === 'xy') {
+      return `${detectedSelectedCavity.width}×${detectedSelectedCavity.height}`;
+    }
+    if (detectedSelectedCavity.plane === 'zy') {
+      return `${detectedSelectedCavity.depth}×${detectedSelectedCavity.height}`;
+    }
+    return `${detectedSelectedCavity.width}×${detectedSelectedCavity.depth}`;
+  }, [detectedSelectedCavity]);
 
   const assemblyPlan = useMemo(
     () =>
@@ -3508,6 +3727,40 @@ export default function App() {
         </div>
       )}
 
+      {/* Mobile Floating Multi-Select Quick Pill (1-tap Select All & Add-to-Group) */}
+      {!presentationMode && viewMode === '3d' && multiSelectMode && (
+        <div className="md:hidden studio-glass animate-studio-pop fixed top-[116px] left-3 right-[62px] z-20 flex items-center justify-between gap-1.5 rounded-2xl border-amber-400/40 px-2.5 py-1.5 text-zinc-100">
+          <span className="text-[11px] font-semibold text-amber-300 truncate font-mono-num">
+            Zaznaczono: {selectedPartIds.length}
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleSelectAllParts}
+              className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[11px] font-semibold text-sky-200 active:bg-sky-500 active:text-zinc-950 whitespace-nowrap"
+            >
+              Wszystko
+            </button>
+            {canGroupSelected && (
+              <button
+                type="button"
+                onClick={handleGroupSelected}
+                className="rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 active:bg-amber-400 whitespace-nowrap"
+              >
+                {addingToExistingGroup ? 'Dodaj do grupy' : 'Grupuj'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMultiSelectMode(false)}
+              className="rounded-lg border border-white/[0.12] bg-white/[0.06] px-2 py-1 text-[11px] font-medium text-zinc-200"
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Calm Empty-Scene Action Dock (gated on select tool so it NEVER collides with BottomDock context bars) */}
       {!presentationMode &&
         viewMode === '3d' &&
@@ -3827,6 +4080,8 @@ export default function App() {
       <ContextMenu
         menu={contextMenu}
         selectedCount={selectedPartIds.length}
+        canGroupSelected={canGroupSelected}
+        addingToExistingGroup={addingToExistingGroup}
         selectedCanUngroup={selectedCanUngroup}
         canEditParametricCabinet={contextMenuCanEditParametric}
         onClose={() => setContextMenu(null)}
@@ -3848,6 +4103,7 @@ export default function App() {
             setSketchOpen(true);
           }
         }}
+        onFitToSpace={(id) => handleFitPartToSpace(id, 'auto', 0)}
         onDuplicate={handleDuplicatePart}
         onMirrorDuplicate={(id) => handleMirrorPart(id, true)}
         onRotate90Y={handleRotate90Y}
@@ -3863,6 +4119,7 @@ export default function App() {
           setSketchOpen(true);
         }}
         onAutoFastenAll={() => handleAutoFasteners()}
+        onSelectAll={handleSelectAllParts}
         onFocusAll={() => viewportRef.current?.focusAll()}
       />
 
@@ -3974,8 +4231,24 @@ export default function App() {
         selectedPartName={selectedPart?.name ?? null}
         selectedCabinetName={selectedSingleCabinet?.config.name ?? null}
         selectedCount={selectedPartIds.length}
+        selectedIsSingleWholeGroup={selectedIsSingleWholeGroup}
+        canGroupSelected={canGroupSelected}
+        addingToExistingGroup={addingToExistingGroup}
         selectedCanUngroup={selectedCanUngroup}
         canEditParametricCabinet={selectedHasParametricConfig}
+        pairGapLabel={selectedPairGapLabel}
+        canFitToSpace={Boolean(
+          selectedPart &&
+            selectedPartIds.length === 1 &&
+            selectedPart.kind !== 'appliance' &&
+            !selectedSingleCabinet
+        )}
+        onFitToSpace={() => {
+          if (selectedPartId) handleFitPartToSpace(selectedPartId, 'auto', 0);
+        }}
+        detectedCavityLabel={detectedCavityLabel}
+        onFillSelectedCavity={handleFillSelectedCavity}
+        onSelectAllParts={handleSelectAllParts}
         latestMeasurementLabel={latestMeasurementLabel}
         selectedFastenerLabel={
           selectedFastener ? SCREW_MAP[selectedFastener.type].name : null
@@ -4087,6 +4360,7 @@ export default function App() {
             setLeftDrawerMode(null);
           }
         }}
+        onSelectAllParts={handleSelectAllParts}
         onTogglePartsHidden={handleTogglePartsHidden}
         onTogglePartsLocked={handleTogglePartsLocked}
         onDeletePart={handleDeletePart}
@@ -4147,6 +4421,7 @@ export default function App() {
         }}
         onMirrorPart={handleMirrorPart}
         onDistributeShelves={handleDistributeShelves}
+        onFitPartToSpace={handleFitPartToSpace}
         onMergeCountertops={handleMergeCountertops}
         onSyncApplianceCutouts={handleSyncApplianceCutouts}
       />
@@ -4157,6 +4432,7 @@ export default function App() {
         customTextures={customTextures}
         onClose={() => setAddPartOpen(false)}
         onAddPart={handleAddPart}
+        onAddPartsGroup={handleAddPartsGroup}
         onOpenCustomSketch={() => {
           setSketchEditingPart(null);
           setSketchOpen(true);

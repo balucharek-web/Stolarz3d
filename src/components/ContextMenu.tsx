@@ -23,12 +23,15 @@ export type ContextMenuTarget =
 interface ContextMenuProps {
   menu: ContextMenuTarget | null;
   selectedCount: number;
+  canGroupSelected?: boolean;
+  addingToExistingGroup?: boolean;
   selectedCanUngroup: boolean;
   canEditParametricCabinet?: boolean;
   onClose: () => void;
   onOpenInspector: (partId: string) => void;
   onEditParametricCabinet?: (partId: string) => void;
   onEditShape2D: (partId: string) => void;
+  onFitToSpace?: (partId: string) => void;
   onDuplicate: (partId: string) => void;
   onMirrorDuplicate: (partId: string) => void;
   onRotate90Y: (partId: string) => void;
@@ -41,18 +44,22 @@ interface ContextMenuProps {
   onAddPart: () => void;
   onSketchNew2D: () => void;
   onAutoFastenAll: () => void;
+  onSelectAll?: () => void;
   onFocusAll: () => void;
 }
 
 export const ContextMenu: React.FC<ContextMenuProps> = ({
   menu,
   selectedCount,
+  canGroupSelected = selectedCount >= 2,
+  addingToExistingGroup = false,
   selectedCanUngroup,
   canEditParametricCabinet = false,
   onClose,
   onOpenInspector,
   onEditParametricCabinet,
   onEditShape2D,
+  onFitToSpace,
   onDuplicate,
   onMirrorDuplicate,
   onRotate90Y,
@@ -65,6 +72,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onAddPart,
   onSketchNew2D,
   onAutoFastenAll,
+  onSelectAll,
   onFocusAll,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -218,6 +226,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               Postaw na podłodze (Y=0)
             </span>
           </button>
+          {!canEditParametricCabinet && onFitToSpace && selectedCount <= 1 && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onFitToSpace(menu.partId);
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2 text-emerald-300">
+                <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+                Dopasuj do przestrzeni / luki
+              </span>
+            </button>
+          )}
           <div className="my-1 h-px bg-zinc-800" />
           <button
             type="button"
@@ -232,7 +255,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               Wkręć łączniki w styki płyty
             </span>
           </button>
-          {!canEditParametricCabinet && selectedCount >= 2 && (
+          {!canEditParametricCabinet && canGroupSelected && (
             <button
               type="button"
               className={itemCls}
@@ -243,7 +266,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             >
               <span className="flex items-center gap-2 text-sky-300">
                 <Group className="h-3.5 w-3.5 text-sky-400" />
-                Połącz zaznaczone w grupę ({selectedCount})
+                {addingToExistingGroup
+                  ? `Dodaj do grupy (${selectedCount} elem.)`
+                  : `Połącz zaznaczone w grupę (${selectedCount})`}
               </span>
             </button>
           )}
@@ -350,6 +375,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               Auto-wkręty (cały mebel)
             </span>
           </button>
+          {onSelectAll && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onSelectAll();
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <Group className="h-3.5 w-3.5 text-sky-400" />
+                Zaznacz wszystko
+              </span>
+              <span className="text-[10px] text-zinc-500 font-mono-num">Ctrl+A</span>
+            </button>
+          )}
           <button
             type="button"
             className={itemCls}

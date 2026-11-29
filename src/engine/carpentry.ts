@@ -4,6 +4,7 @@ import {
   type Fastener,
   type FurniturePart,
   type HandleSide,
+  type MaterialId,
   type RoomConfig,
 } from '../types/furniture';
 import {
@@ -1970,13 +1971,49 @@ export function distributeSelectedParts(
 
 export function groupSelectedParts(
   parts: FurniturePart[],
-  selectedIds: string[]
-): { parts: FurniturePart[]; groupId: string } {
+  selectedIds: string[],
+  cabinetGroupIds?: Set<string>
+): { parts: FurniturePart[]; groupId: string; addedToExisting: boolean; totalInGroup: number } {
   const idSet = new Set(selectedIds);
-  const groupId = `grp_${Date.now().toString(36)}`;
+  const existingGroups = new Set<string>();
+  let preferredGroupId: string | null = null;
+
+  for (const p of parts) {
+    if (!idSet.has(p.id) || !p.groupId) continue;
+    existingGroups.add(p.groupId);
+    if (!preferredGroupId && (!cabinetGroupIds || !cabinetGroupIds.has(p.groupId))) {
+      preferredGroupId = p.groupId;
+    }
+  }
+
+  // Pull in any remaining members of non-cabinet groups that were partially selected so no fragments split off
+  for (const p of parts) {
+    if (
+      p.groupId &&
+      existingGroups.has(p.groupId) &&
+      (!cabinetGroupIds || !cabinetGroupIds.has(p.groupId))
+    ) {
+      idSet.add(p.id);
+    }
+  }
+
+  const addedToExisting = Boolean(preferredGroupId && existingGroups.size >= 1);
+  const groupId = preferredGroupId ?? `grp_${Date.now().toString(36)}`;
+  let totalInGroup = 0;
+
+  const nextParts = parts.map((p) => {
+    if (idSet.has(p.id)) {
+      totalInGroup += 1;
+      return { ...p, groupId };
+    }
+    return p;
+  });
+
   return {
     groupId,
-    parts: parts.map((p) => (idSet.has(p.id) ? { ...p, groupId } : p)),
+    parts: nextParts,
+    addedToExisting,
+    totalInGroup,
   };
 }
 
@@ -3548,5 +3585,640 @@ export function computeProjectWeightSummary(parts: FurniturePart[]): ProjectWeig
   };
 }
 
+// ============================================================================
+// PAIR GAP MEASUREMENT, UNIVERSAL FIT-TO-SPACE & TIMBER FRAME BUILDER
+// ============================================================================
 
+export interface PairGapSummary {
+  gapX: number;
+  gapY: number;
+  gapZ: number;
+  isTouching: boolean;
+  isOverlapping: boolean;
+  label: string;
+}
 
+/**
+ * Computes exact axis-aligned surface-to-surface clearance (mm) between two parts.
+ * Positive = open gap, 0 = flush contact, negative = overlap.
+ */
+export function computePairGapSummary(a: FurniturePart, b: FurniturePart): PairGapSummary {
+  const ba = getPartWorldBox(a);
+  const bb = getPartWorldBox(b);
+
+  const gapX = Math.round(Math.max(bb.minX - ba.maxX, ba.minX - bb.maxX));
+  const gapY = Math.round(Math.max(bb.minY - ba.maxY, ba.minY - bb.maxY));
+  const gapZ = Math.round(Math.max(bb.minZ - ba.maxZ, ba.minZ - bb.maxZ));
+
+  const positiveAxes: Array<{ axis: string; val: number }> = [];
+  if (gapX > 0) positiveAxes.push({ axis: 'X', val: gapX });
+  if (gapY > 0) positiveAxes.push({ axis: 'Y', val: gapY });
+  if (gapZ > 0) positiveAxes.push({ axis: 'Z', val: gapZ });
+
+  if (positiveAxes.length === 0) {
+    const maxNeg = Math.max(gapX, gapY, gapZ);
+    const isTouching = Math.abs(maxNeg) <= 1;
+    if (isTouching) {
+      return { gapX, gapY, gapZ, isTouching: true, isOverlapping: false, label: 'Styk 0 mm' };
+    }
+    return {
+      gapX,
+      gapY,
+      gapZ,
+      isTouching: false,
+      isOverlapping: true,
+      label: `Nachodzą ${Math.abs(maxNeg)} mm`,
+    };
+  }
+
+  positiveAxes.sort((u, v) => v.val - u.val);
+  const label =
+    positiveAxes.length === 1
+      ? `Odstęp ${positiveAxes[0].axis}: ${positiveAxes[0].val} mm`
+      : `Odstęp ${positiveAxes.map((p) => `${p.axis}:${p.val}`).join(' · ')} mm`;
+
+  return { gapX, gapY, gapZ, isTouching: false, isOverlapping: false, label };
+}
+
+export type FitSpaceAxisMode = 'auto' | 'x' | 'y' | 'z' | 'all';
+
+export interface FitToSpaceResult {
+  fitted: boolean;
+  patch?: Partial<FurniturePart>;
+  fittedAxes: Array<'x' | 'y' | 'z'>;
+  alignedThinAxis?: 'x' | 'y' | 'z';
+  newWorldSize?: { width: number; height: number; depth: number };
+  message: string;
+}
+
+/**
+ * Maps each world axis ('x'|'y'|'z') to which local dimension ('width'|'height'|'depth')
+ * controls it for a part with arbitrary 90-degree-multiple (or near-orthogonal) rotation.
+ */
+function resolveLocalDimMapForRotation(
+  rotationDeg: [number, number, number]
+): Record<'x' | 'y' | 'z', 'width' | 'height' | 'depth'> {
+  const euler = new THREE.Euler(
+    THREE.MathUtils.degToRad(rotationDeg[0]),
+    THREE.MathUtils.degToRad(rotationDeg[1]),
+    THREE.MathUtils.degToRad(rotationDeg[2]),
+    'XYZ'
+  );
+  const localAxes: Array<{ dim: 'width' | 'height' | 'depth'; vec: THREE.Vector3 }> = [
+    { dim: 'width', vec: new THREE.Vector3(1, 0, 0).applyEuler(euler) },
+    { dim: 'height', vec: new THREE.Vector3(0, 1, 0).applyEuler(euler) },
+    { dim: 'depth', vec: new THREE.Vector3(0, 0, 1).applyEuler(euler) },
+  ];
+
+  const used = new Set<'width' | 'height' | 'depth'>();
+  const out: Partial<Record<'x' | 'y' | 'z', 'width' | 'height' | 'depth'>> = {};
+
+  for (const [wIdx, wAxis] of [
+    [0, 'x'],
+    [1, 'y'],
+    [2, 'z'],
+  ] as const) {
+    let bestDim: 'width' | 'height' | 'depth' = wIdx === 0 ? 'width' : wIdx === 1 ? 'height' : 'depth';
+    let bestAbs = -1;
+    for (const la of localAxes) {
+      if (used.has(la.dim)) continue;
+      const val = Math.abs(wIdx === 0 ? la.vec.x : wIdx === 1 ? la.vec.y : la.vec.z);
+      if (val > bestAbs) {
+        bestAbs = val;
+        bestDim = la.dim;
+      }
+    }
+    used.add(bestDim);
+    out[wAxis] = bestDim;
+  }
+
+  return out as Record<'x' | 'y' | 'z', 'width' | 'height' | 'depth'>;
+}
+
+/**
+ * Universal Smart Fit-to-Space / Fill-Cavity algorithm.
+ * Works across ALL materials and constructions: styrofoam/mineral wool inside a timber frame,
+ * OSB/plywood between studs, shelves between cabinet sides, glass inside a door frame,
+ * or filler panels against room walls/floor.
+ */
+export function fitPartToSurroundingSpace(
+  partId: string,
+  allParts: FurniturePart[],
+  options?: {
+    axes?: FitSpaceAxisMode;
+    clearanceMm?: number;
+    room?: RoomConfig;
+    alignThinAxis?: boolean;
+  }
+): FitToSpaceResult {
+  const part = allParts.find((p) => p.id === partId);
+  if (!part) {
+    return { fitted: false, fittedAxes: [], message: 'Nie znaleziono elementu do dopasowania.' };
+  }
+  if (part.kind === 'appliance') {
+    return {
+      fitted: false,
+      fittedAxes: [],
+      message: 'Urządzenia AGD mają stałe wymiary katalogowe.',
+    };
+  }
+
+  const axesMode: FitSpaceAxisMode = options?.axes ?? 'auto';
+  const clearance = Math.max(0, Math.min(30, options?.clearanceMm ?? 0));
+  const alignThinAxis = options?.alignThinAxis ?? true;
+
+  const boxP = getPartWorldBox(part);
+  const spanX = Math.max(1, boxP.maxX - boxP.minX);
+  const spanY = Math.max(1, boxP.maxY - boxP.minY);
+  const spanZ = Math.max(1, boxP.maxZ - boxP.minZ);
+  const centerP: Record<AxisKey, number> = {
+    x: (boxP.minX + boxP.maxX) / 2,
+    y: (boxP.minY + boxP.maxY) / 2,
+    z: (boxP.minZ + boxP.maxZ) / 2,
+  };
+
+  // Determine thinnest world axis (board/insulation thickness) vs the 2 primary span axes
+  let thinAxis: AxisKey = 'z';
+  if (spanX <= spanY && spanX <= spanZ) thinAxis = 'x';
+  else if (spanY <= spanX && spanY <= spanZ) thinAxis = 'y';
+  else thinAxis = 'z';
+
+  const thinSpan = thinAxis === 'x' ? spanX : thinAxis === 'y' ? spanY : spanZ;
+  const thinMin = thinAxis === 'x' ? boxP.minX : thinAxis === 'y' ? boxP.minY : boxP.minZ;
+  const thinMax = thinAxis === 'x' ? boxP.maxX : thinAxis === 'y' ? boxP.maxY : boxP.maxZ;
+
+  const targetAxes: AxisKey[] =
+    axesMode === 'x'
+      ? ['x']
+      : axesMode === 'y'
+        ? ['y']
+        : axesMode === 'z'
+          ? ['z']
+          : axesMode === 'all'
+            ? ['x', 'y', 'z']
+            : (['x', 'y', 'z'] as AxisKey[]).filter((a) => a !== thinAxis);
+
+  const thinPlaneTol = Math.max(60, thinSpan * 0.9);
+  const candidates: Array<{ part: FurniturePart; box: WorldBox }> = [];
+  for (const other of allParts) {
+    if (other.id === part.id || other.hidden) continue;
+    const ob = getPartWorldBox(other);
+    const oThin = getBoxSpan(ob, thinAxis);
+    if (axesMode !== 'all') {
+      if (oThin.max < thinMin - thinPlaneTol || oThin.min > thinMax + thinPlaneTol) {
+        continue;
+      }
+    }
+    candidates.push({ part: other, box: ob });
+  }
+
+  const nextMin: Record<AxisKey, number> = { x: boxP.minX, y: boxP.minY, z: boxP.minZ };
+  const nextMax: Record<AxisKey, number> = { x: boxP.maxX, y: boxP.maxY, z: boxP.maxZ };
+  const fittedAxes: AxisKey[] = [];
+  const boundaryPartsUsed: Array<{ part: FurniturePart; box: WorldBox }> = [];
+
+  for (const axis of targetAxes) {
+    const cA = centerP[axis];
+    const otherAxes = (['x', 'y', 'z'] as AxisKey[]).filter((a) => a !== axis);
+    const crossAxis = otherAxes.find((a) => a !== thinAxis) ?? otherAxes[0];
+    const cCross = centerP[crossAxis];
+
+    let bestLow: number | null = null;
+    let bestLowItem: { part: FurniturePart; box: WorldBox } | null = null;
+    let bestHigh: number | null = null;
+    let bestHighItem: { part: FurniturePart; box: WorldBox } | null = null;
+
+    for (const cand of candidates) {
+      const aSpan = getBoxSpan(cand.box, axis);
+      const bSpan = getBoxSpan(cand.box, crossAxis);
+
+      if (bSpan.max < cCross - 6 || bSpan.min > cCross + 6) continue;
+
+      const thirdAxis = otherAxes.find((a) => a !== crossAxis)!;
+      const tSpan = getBoxSpan(cand.box, thirdAxis);
+      const pThird = getBoxSpan(boxP, thirdAxis);
+      const thirdTol = thirdAxis === thinAxis ? thinPlaneTol : 6;
+      if (tSpan.max < pThird.min - thirdTol || tSpan.min > pThird.max + thirdTol) continue;
+
+      if (aSpan.max < cA - 2) {
+        if (bestLow === null || aSpan.max > bestLow) {
+          bestLow = aSpan.max;
+          bestLowItem = cand;
+        }
+      }
+      if (aSpan.min > cA + 2) {
+        if (bestHigh === null || aSpan.min < bestHigh) {
+          bestHigh = aSpan.min;
+          bestHighItem = cand;
+        }
+      }
+    }
+
+    if (axis === 'y' && bestLow === null && bestHigh !== null && cA > 5) {
+      bestLow = 0;
+    }
+
+    const room = options?.room;
+    if (room?.enabled) {
+      if (axis === 'x') {
+        const roomMinX = -room.widthMm / 2;
+        const roomMaxX = room.widthMm / 2;
+        if (bestLow === null && bestHigh !== null && cA > roomMinX + 5 && cA - roomMinX <= 2200) {
+          bestLow = roomMinX;
+        }
+        if (bestHigh === null && bestLow !== null && cA < roomMaxX - 5 && roomMaxX - cA <= 2200) {
+          bestHigh = roomMaxX;
+        }
+      } else if (axis === 'y') {
+        if (bestHigh === null && bestLow !== null && cA < room.heightMm - 5 && room.heightMm - cA <= 2200) {
+          bestHigh = room.heightMm;
+        }
+      } else if (axis === 'z') {
+        const roomMinZ = -room.depthMm / 2;
+        const roomMaxZ = room.depthMm / 2;
+        if (bestLow === null && bestHigh !== null && cA > roomMinZ + 5 && cA - roomMinZ <= 2200) {
+          bestLow = roomMinZ;
+        }
+        if (bestHigh === null && bestLow !== null && cA < roomMaxZ - 5 && roomMaxZ - cA <= 2200) {
+          bestHigh = roomMaxZ;
+        }
+      }
+    }
+
+    if (bestLow !== null && bestHigh !== null) {
+      const lowTarget = bestLow + clearance;
+      const highTarget = bestHigh - clearance;
+      const newSize = highTarget - lowTarget;
+      if (newSize >= 12) {
+        nextMin[axis] = lowTarget;
+        nextMax[axis] = highTarget;
+        fittedAxes.push(axis);
+        if (bestLowItem) boundaryPartsUsed.push(bestLowItem);
+        if (bestHighItem) boundaryPartsUsed.push(bestHighItem);
+      }
+    }
+  }
+
+  if (fittedAxes.length === 0) {
+    return {
+      fitted: false,
+      fittedAxes: [],
+      message:
+        'Nie wykryto otaczającej ramy ani sąsiednich ścianek — przesuń środek elementu w okolice luki i kliknij ponownie.',
+    };
+  }
+
+  let alignedThinAxis: AxisKey | undefined;
+  if (alignThinAxis && axesMode === 'auto' && boundaryPartsUsed.length >= 2) {
+    let sumThinCenter = 0;
+    let maxFrameThin = 0;
+    let minFrameThin = Infinity;
+    for (const bp of boundaryPartsUsed) {
+      const sp = getBoxSpan(bp.box, thinAxis);
+      sumThinCenter += sp.center;
+      maxFrameThin = Math.max(maxFrameThin, sp.size);
+      minFrameThin = Math.min(minFrameThin, sp.size);
+    }
+    if (maxFrameThin <= Math.max(thinSpan * 2.6 + 30, 140) && minFrameThin >= 10) {
+      const avgCenter = sumThinCenter / boundaryPartsUsed.length;
+      nextMin[thinAxis] = avgCenter - thinSpan / 2;
+      nextMax[thinAxis] = avgCenter + thinSpan / 2;
+      alignedThinAxis = thinAxis;
+    }
+  }
+
+  const worldW = Math.max(10, Math.round(nextMax.x - nextMin.x));
+  const worldH = Math.max(10, Math.round(nextMax.y - nextMin.y));
+  const worldD = Math.max(10, Math.round(nextMax.z - nextMin.z));
+
+  const nextPos: [number, number, number] = [
+    Math.round(((nextMin.x + nextMax.x) / 2) * 10) / 10,
+    Math.max(Math.round((worldH / 2) * 10) / 10, Math.round(((nextMin.y + nextMax.y) / 2) * 10) / 10),
+    Math.round(((nextMin.z + nextMax.z) / 2) * 10) / 10,
+  ];
+
+  const dimMap = resolveLocalDimMapForRotation(part.rotation);
+  const nextDims = {
+    width: part.width,
+    height: part.height,
+    depth: part.depth,
+  };
+  if (fittedAxes.includes('x')) nextDims[dimMap.x] = worldW;
+  if (fittedAxes.includes('y')) nextDims[dimMap.y] = worldH;
+  if (fittedAxes.includes('z')) nextDims[dimMap.z] = worldD;
+
+  const axisNames = fittedAxes.map((a) => a.toUpperCase()).join(' × ');
+  return {
+    fitted: true,
+    fittedAxes,
+    alignedThinAxis,
+    newWorldSize: { width: worldW, height: worldH, depth: worldD },
+    patch: {
+      width: nextDims.width,
+      height: nextDims.height,
+      depth: nextDims.depth,
+      position: nextPos,
+    },
+    message: `Dopasowano do luki (${axisNames}): ${worldW} × ${worldH} × ${worldD} mm${
+      clearance > 0 ? ` (luz ${clearance} mm)` : ''
+    }`,
+  };
+}
+
+export interface DetectedInnerCavity {
+  width: number;
+  height: number;
+  depth: number;
+  position: [number, number, number];
+  plane: 'xy' | 'zy' | 'xz';
+  frameThicknessMm: number;
+}
+
+/**
+ * Inspects 2+ selected parts (e.g. a timber wall frame or cabinet sides) and detects
+ * the clean inner rectangular opening enclosed by them so the user can fill it with
+ * any material (styrofoam, OSB, shelf, glass, mineral wool) in 1 click.
+ */
+export function detectInnerCavityOfParts(
+  selectedParts: FurniturePart[]
+): DetectedInnerCavity | null {
+  const valid = selectedParts.filter((p) => !p.hidden && p.kind !== 'appliance');
+  if (valid.length < 2) return null;
+
+  const boxes = valid.map((p) => getPartWorldBox(p));
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  for (const b of boxes) {
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxY > maxY) maxY = b.maxY;
+    if (b.minZ < minZ) minZ = b.minZ;
+    if (b.maxZ > maxZ) maxZ = b.maxZ;
+  }
+
+  const totalX = maxX - minX;
+  const totalY = maxY - minY;
+  const totalZ = maxZ - minZ;
+
+  let plane: 'xy' | 'zy' | 'xz';
+  let axisA: AxisKey;
+  let axisB: AxisKey;
+  let thinAxis: AxisKey;
+
+  if (totalZ <= totalX && totalZ <= totalY) {
+    plane = 'xy';
+    axisA = 'x';
+    axisB = 'y';
+    thinAxis = 'z';
+  } else if (totalX <= totalY && totalX <= totalZ) {
+    plane = 'zy';
+    axisA = 'z';
+    axisB = 'y';
+    thinAxis = 'x';
+  } else {
+    plane = 'xz';
+    axisA = 'x';
+    axisB = 'z';
+    thinAxis = 'y';
+  }
+
+  const spanOf = (a: AxisKey): [number, number] =>
+    a === 'x' ? [minX, maxX] : a === 'y' ? [minY, maxY] : [minZ, maxZ];
+  const overallA = spanOf(axisA);
+  const overallB = spanOf(axisB);
+  const overallThin = spanOf(thinAxis);
+  const frameThicknessMm = Math.max(10, Math.round(overallThin[1] - overallThin[0]));
+
+  const cutsA = new Set<number>([overallA[0], overallA[1]]);
+  const cutsB = new Set<number>([overallB[0], overallB[1]]);
+  for (const b of boxes) {
+    const sA = getBoxSpan(b, axisA);
+    const sB = getBoxSpan(b, axisB);
+    cutsA.add(Math.round(sA.min));
+    cutsA.add(Math.round(sA.max));
+    cutsB.add(Math.round(sB.min));
+    cutsB.add(Math.round(sB.max));
+  }
+
+  const sortedA = Array.from(cutsA).sort((u, v) => u - v);
+  const sortedB = Array.from(cutsB).sort((u, v) => u - v);
+  const cols = sortedA.length - 1;
+  const rows = sortedB.length - 1;
+  if (cols < 1 || rows < 1) return null;
+
+  const empty: boolean[][] = Array.from({ length: rows }, (_, r) => {
+    const midB = (sortedB[r] + sortedB[r + 1]) / 2;
+    return Array.from({ length: cols }, (_, c) => {
+      const midA = (sortedA[c] + sortedA[c + 1]) / 2;
+      if (sortedA[c + 1] - sortedA[c] < 10 || sortedB[r + 1] - sortedB[r] < 10) return false;
+      for (const b of boxes) {
+        const sA = getBoxSpan(b, axisA);
+        const sB = getBoxSpan(b, axisB);
+        if (midA > sA.min + 0.5 && midA < sA.max - 0.5 && midB > sB.min + 0.5 && midB < sB.max - 0.5) {
+          return false;
+        }
+      }
+      return true;
+    });
+  });
+
+  let bestArea = 0;
+  let bestRect: { a0: number; a1: number; b0: number; b1: number } | null = null;
+
+  for (let r0 = 0; r0 < rows; r0++) {
+    for (let c0 = 0; c0 < cols; c0++) {
+      if (!empty[r0][c0]) continue;
+      let maxC = cols;
+      for (let r1 = r0; r1 < rows; r1++) {
+        if (!empty[r1][c0]) break;
+        let c1 = c0;
+        while (c1 < maxC && empty[r1][c1]) c1++;
+        maxC = c1;
+        const w = sortedA[maxC] - sortedA[c0];
+        const h = sortedB[r1 + 1] - sortedB[r0];
+        const area = w * h;
+        if (area > bestArea && w >= 40 && h >= 40) {
+          bestArea = area;
+          bestRect = {
+            a0: sortedA[c0],
+            a1: sortedA[maxC],
+            b0: sortedB[r0],
+            b1: sortedB[r1 + 1],
+          };
+        }
+      }
+    }
+  }
+
+  if (!bestRect) return null;
+
+  const spanA = Math.round(bestRect.a1 - bestRect.a0);
+  const spanB = Math.round(bestRect.b1 - bestRect.b0);
+  const centerA = Math.round(((bestRect.a0 + bestRect.a1) / 2) * 10) / 10;
+  const centerB = Math.round(((bestRect.b0 + bestRect.b1) / 2) * 10) / 10;
+  const centerThin = Math.round(((overallThin[0] + overallThin[1]) / 2) * 10) / 10;
+
+  if (plane === 'xy') {
+    return {
+      plane,
+      width: spanA,
+      height: spanB,
+      depth: frameThicknessMm,
+      position: [centerA, centerB, centerThin],
+      frameThicknessMm,
+    };
+  }
+  if (plane === 'zy') {
+    return {
+      plane,
+      width: frameThicknessMm,
+      height: spanB,
+      depth: spanA,
+      position: [centerThin, centerB, centerA],
+      frameThicknessMm,
+    };
+  }
+  return {
+    plane,
+    width: spanA,
+    height: frameThicknessMm,
+    depth: spanB,
+    position: [centerA, centerThin, centerB],
+    frameThicknessMm,
+  };
+}
+
+export type TimberFramePresetKind = 'rect' | 'door_opening' | 'reinforced';
+
+export interface TimberFrameAssemblyOptions {
+  kind: TimberFramePresetKind;
+  materialId: MaterialId;
+  outerWidthMm: number;
+  outerHeightMm: number;
+  beamSectionMm: number;
+  beamDepthMm?: number;
+  orientation?: 'vertical' | 'horizontal';
+  doorWidthMm?: number;
+  doorHeightMm?: number;
+  infillMaterialId?: MaterialId | null;
+}
+
+/**
+ * Generates a clean, zero-collision, pre-grouped timber frame wall/floor assembly
+ * (and optional perfectly fitted insulation/OSB infill panels inside every cavity).
+ */
+export function buildTimberFrameAssembly(
+  opts: TimberFrameAssemblyOptions
+): Omit<FurniturePart, 'id'>[] {
+  const mat = opts.materialId;
+  const t = Math.max(24, Math.min(160, Math.round(opts.beamSectionMm)));
+  const d = Math.max(24, Math.min(200, Math.round(opts.beamDepthMm ?? opts.beamSectionMm)));
+  const W = Math.max(t * 3 + 60, Math.round(opts.outerWidthMm));
+  const H = Math.max(t * 3 + 60, Math.round(opts.outerHeightMm));
+  const innerW = W - 2 * t;
+  const innerH = H - 2 * t;
+  const horizontal = opts.orientation === 'horizontal';
+  const groupId = `grp_frame_${Date.now().toString(36)}`;
+
+  const parts: Omit<FurniturePart, 'id'>[] = [];
+  const pushBeam = (name: string, cx: number, cy: number, bw: number, bh: number) => {
+    if (horizontal) {
+      parts.push({
+        name,
+        kind: 'panel',
+        materialId: mat,
+        width: Math.round(bw),
+        height: d,
+        depth: Math.round(bh),
+        position: [Math.round(cx), Math.round(d / 2), Math.round(-(cy - H / 2))],
+        rotation: [0, 0, 0],
+        groupId,
+      });
+    } else {
+      parts.push({
+        name,
+        kind: 'panel',
+        materialId: mat,
+        width: Math.round(bw),
+        height: Math.round(bh),
+        depth: d,
+        position: [Math.round(cx), Math.round(cy), 0],
+        rotation: [0, 0, 0],
+        groupId,
+      });
+    }
+  };
+
+  const pushInfill = (name: string, cx: number, cy: number, iw: number, ih: number) => {
+    if (!opts.infillMaterialId || iw < 20 || ih < 20) return;
+    if (horizontal) {
+      parts.push({
+        name,
+        kind: 'panel',
+        materialId: opts.infillMaterialId,
+        width: Math.round(iw),
+        height: d,
+        depth: Math.round(ih),
+        position: [Math.round(cx), Math.round(d / 2), Math.round(-(cy - H / 2))],
+        rotation: [0, 0, 0],
+        groupId,
+      });
+    } else {
+      parts.push({
+        name,
+        kind: 'panel',
+        materialId: opts.infillMaterialId,
+        width: Math.round(iw),
+        height: Math.round(ih),
+        depth: d,
+        position: [Math.round(cx), Math.round(cy), 0],
+        rotation: [0, 0, 0],
+        groupId,
+      });
+    }
+  };
+
+  pushBeam(`Słupek lewy (${t}×${d})`, -W / 2 + t / 2, H / 2, t, H);
+  pushBeam(`Słupek prawy (${t}×${d})`, W / 2 - t / 2, H / 2, t, H);
+  pushBeam(`Belka dolna (${t}×${d})`, 0, t / 2, innerW, t);
+  pushBeam(`Belka górna (${t}×${d})`, 0, H - t / 2, innerW, t);
+
+  if (opts.kind === 'rect') {
+    pushInfill('Wypełnienie ramy', 0, H / 2, innerW, innerH);
+  } else if (opts.kind === 'reinforced') {
+    pushBeam(`Słupek środkowy (${t}×${d})`, 0, H / 2, t, innerH);
+    const halfSpan = (innerW - t) / 2;
+    pushInfill('Wypełnienie lewe', -(t / 2 + halfSpan / 2), H / 2, halfSpan, innerH);
+    pushInfill('Wypełnienie prawe', t / 2 + halfSpan / 2, H / 2, halfSpan, innerH);
+  } else if (opts.kind === 'door_opening') {
+    const maxDoorW = Math.max(120, innerW - 2 * t - 40);
+    const doorW = Math.min(maxDoorW, Math.max(120, Math.round(opts.doorWidthMm ?? Math.round(W * 0.36))));
+    const maxDoorH = Math.max(160, innerH - t - 40);
+    const doorH = Math.min(maxDoorH, Math.max(160, Math.round(opts.doorHeightMm ?? Math.round(H * 0.62))));
+
+    const lintelCenterY = t + doorH + t / 2;
+    pushBeam(`Nadproże otworu (${t}×${d})`, 0, lintelCenterY, innerW, t);
+
+    const jambCenterY = t + doorH / 2;
+    const leftJambX = -(doorW / 2 + t / 2);
+    const rightJambX = doorW / 2 + t / 2;
+    pushBeam(`Słupek otworu lewy (${t}×${d})`, leftJambX, jambCenterY, t, doorH);
+    pushBeam(`Słupek otworu prawy (${t}×${d})`, rightJambX, jambCenterY, t, doorH);
+
+    const topCavityH = H - t - (t + doorH + t);
+    const topCavityY = t + doorH + t + topCavityH / 2;
+    pushInfill('Wypełnienie górne', 0, topCavityY, innerW, topCavityH);
+
+    const sideCavityW = (innerW - doorW - 2 * t) / 2;
+    if (sideCavityW >= 24) {
+      const leftCavityX = -innerW / 2 + sideCavityW / 2;
+      const rightCavityX = innerW / 2 - sideCavityW / 2;
+      pushInfill('Wypełnienie boczne L', leftCavityX, jambCenterY, sideCavityW, doorH);
+      pushInfill('Wypełnienie boczne P', rightCavityX, jambCenterY, sideCavityW, doorH);
+    }
+  }
+
+  return parts;
+}

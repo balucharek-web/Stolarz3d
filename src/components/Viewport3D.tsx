@@ -288,57 +288,330 @@ function buildMeasureVisual(
   return g;
 }
 
-function snapWorldPointToPartMm(
+type MeasureSnapKind =
+  | 'corner'
+  | 'midpoint'
+  | 'edge'
+  | 'face_center'
+  | 'perp_gap'
+  | 'surface'
+  | 'floor';
+
+interface MeasureSnapPick {
+  pointMm: [number, number, number];
+  kind: MeasureSnapKind;
+  label: string;
+  colorHex: string;
+}
+
+const BOX_EDGE_INDICES: Array<[number, number]> = [
+  [0, 1], [1, 3], [3, 2], [2, 0], // -Z face
+  [4, 5], [5, 7], [7, 6], [6, 4], // +Z face
+  [0, 4], [1, 5], [2, 6], [3, 7], // Z-connecting edges
+];
+
+const BOX_FACE_QUADS: Array<[number, number, number, number]> = [
+  [0, 1, 3, 2],
+  [4, 5, 7, 6],
+  [0, 2, 6, 4],
+  [1, 3, 7, 5],
+  [0, 1, 5, 4],
+  [2, 3, 7, 6],
+];
+
+function buildSnapReticle(
+  ptMm: [number, number, number],
+  colorHex: string,
+  kind: MeasureSnapKind
+): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(ptMm[0] * MM_TO_M, ptMm[1] * MM_TO_M, ptMm[2] * MM_TO_M);
+
+  const coreGeo = new THREE.SphereGeometry(kind === 'corner' ? 0.017 : 0.014, 14, 12);
+  const coreMat = new THREE.MeshBasicMaterial({ color: colorHex, depthTest: false });
+  const core = new THREE.Mesh(coreGeo, coreMat);
+  core.renderOrder = 1000;
+  core.userData.disposeMaterial = true;
+  g.add(core);
+
+  const haloGeo = new THREE.SphereGeometry(kind === 'corner' ? 0.03 : 0.024, 14, 12);
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    transparent: true,
+    opacity: 0.28,
+    depthTest: false,
+  });
+  const halo = new THREE.Mesh(haloGeo, haloMat);
+  halo.renderOrder = 999;
+  halo.userData.disposeMaterial = true;
+  g.add(halo);
+
+  return g;
+}
+
+function closestPointOnSegment3D(
+  p: [number, number, number],
+  a: [number, number, number],
+  b: [number, number, number]
+): { pt: [number, number, number]; t: number; dist: number } {
+  const abx = b[0] - a[0];
+  const aby = b[1] - a[1];
+  const abz = b[2] - a[2];
+  const lenSq = abx * abx + aby * aby + abz * abz;
+  if (lenSq < 1e-6) {
+    return {
+      pt: a,
+      t: 0,
+      dist: Math.hypot(p[0] - a[0], p[1] - a[1], p[2] - a[2]),
+    };
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby + (p[2] - a[2]) * abz) / lenSq)
+  );
+  const q: [number, number, number] = [a[0] + abx * t, a[1] + aby * t, a[2] + abz * t];
+  return {
+    pt: q,
+    t,
+    dist: Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]),
+  };
+}
+
+function snapWorldPointToPartOsnap(
   hitWorldM: THREE.Vector3,
+  hitFaceNormalWorld: THREE.Vector3 | null,
   part: FurniturePart | undefined,
-  snapMm: number
-): [number, number, number] {
-  const rawX = hitWorldM.x * M_TO_MM;
-  const rawY = hitWorldM.y * M_TO_MM;
-  const rawZ = hitWorldM.z * M_TO_MM;
+  partNode: THREE.Object3D | undefined,
+  snapMm: number,
+  pendingStartMm: [number, number, number] | null,
+  projectPtToScreen: (ptMm: [number, number, number]) => { x: number; y: number } | null,
+  pointerLocal: { x: number; y: number } | null
+): MeasureSnapPick {
+  const raw: [number, number, number] = [
+    hitWorldM.x * M_TO_MM,
+    hitWorldM.y * M_TO_MM,
+    hitWorldM.z * M_TO_MM,
+  ];
+
+  const screenDistPx = (ptMm: [number, number, number]): number => {
+    if (!pointerLocal) return Infinity;
+    const scr = projectPtToScreen(ptMm);
+    if (!scr) return Infinity;
+    return Math.hypot(scr.x - pointerLocal.x, scr.y - pointerLocal.y);
+  };
 
   if (part) {
-    const box = getPartWorldBox(part);
-    const midX = (box.minX + box.maxX) / 2;
-    const midY = (box.minY + box.maxY) / 2;
-    const midZ = (box.minZ + box.maxZ) / 2;
-    const candidates: [number, number, number][] = [
-      // 8 corners
-      [box.minX, box.minY, box.minZ],
-      [box.maxX, box.minY, box.minZ],
-      [box.minX, box.maxY, box.minZ],
-      [box.maxX, box.maxY, box.minZ],
-      [box.minX, box.minY, box.maxZ],
-      [box.maxX, box.minY, box.maxZ],
-      [box.minX, box.maxY, box.maxZ],
-      [box.maxX, box.maxY, box.maxZ],
-      // 6 face centers
-      [midX, midY, box.minZ],
-      [midX, midY, box.maxZ],
-      [box.minX, midY, midZ],
-      [box.maxX, midY, midZ],
-      [midX, box.minY, midZ],
-      [midX, box.maxY, midZ],
-    ];
-    let best: [number, number, number] | null = null;
-    let bestDist = 26;
-    for (const c of candidates) {
-      const d = Math.hypot(c[0] - rawX, c[1] - rawY, c[2] - rawZ);
-      if (d < bestDist) {
-        bestDist = d;
-        best = c;
+    // Compute true world-space 8 corners (exact even on rotated/angled beams!)
+    const corners: [number, number, number][] = [];
+    if (partNode) {
+      partNode.updateWorldMatrix(true, false);
+      const hx = (part.width / 2) * MM_TO_M;
+      const hy = (part.height / 2) * MM_TO_M;
+      const hz = (part.depth / 2) * MM_TO_M;
+      const v = new THREE.Vector3();
+      for (const sz of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          for (const sx of [-1, 1]) {
+            v.set(sx * hx, sy * hy, sz * hz).applyMatrix4(partNode.matrixWorld);
+            corners.push([v.x * M_TO_MM, v.y * M_TO_MM, v.z * M_TO_MM]);
+          }
+        }
+      }
+    } else {
+      const box = getPartWorldBox(part);
+      for (const z of [box.minZ, box.maxZ]) {
+        for (const y of [box.minY, box.maxY]) {
+          for (const x of [box.minX, box.maxX]) {
+            corners.push([x, y, z]);
+          }
+        }
       }
     }
-    if (best) {
-      return [Math.round(best[0]), Math.round(best[1]), Math.round(best[2])];
+
+    // 1. Priority OSNAP: Corner (Narożnik)
+    let bestCorner: [number, number, number] | null = null;
+    let bestCornerScore = Infinity;
+    for (const c of corners) {
+      const dMm = Math.hypot(c[0] - raw[0], c[1] - raw[1], c[2] - raw[2]);
+      const dPx = screenDistPx(c);
+      if (dMm <= 38 || dPx <= 24) {
+        const score = Math.min(dMm, dPx * 1.4);
+        if (score < bestCornerScore) {
+          bestCornerScore = score;
+          bestCorner = c;
+        }
+      }
     }
+    if (bestCorner) {
+      return {
+        pointMm: [
+          Math.round(bestCorner[0]),
+          Math.max(0, Math.round(bestCorner[1])),
+          Math.round(bestCorner[2]),
+        ],
+        kind: 'corner',
+        label: 'Narożnik',
+        colorHex: '#10B981',
+      };
+    }
+
+    // 2. Priority OSNAP: Edge Midpoint (Środek krawędzi)
+    let bestMid: [number, number, number] | null = null;
+    let bestMidScore = Infinity;
+    for (const [i, j] of BOX_EDGE_INDICES) {
+      const m: [number, number, number] = [
+        (corners[i][0] + corners[j][0]) / 2,
+        (corners[i][1] + corners[j][1]) / 2,
+        (corners[i][2] + corners[j][2]) / 2,
+      ];
+      const dMm = Math.hypot(m[0] - raw[0], m[1] - raw[1], m[2] - raw[2]);
+      const dPx = screenDistPx(m);
+      if (dMm <= 30 || dPx <= 20) {
+        const score = Math.min(dMm, dPx * 1.4);
+        if (score < bestMidScore) {
+          bestMidScore = score;
+          bestMid = m;
+        }
+      }
+    }
+    if (bestMid) {
+      return {
+        pointMm: [
+          Math.round(bestMid[0]),
+          Math.max(0, Math.round(bestMid[1])),
+          Math.round(bestMid[2]),
+        ],
+        kind: 'midpoint',
+        label: 'Środek krawędzi',
+        colorHex: '#06B6D4',
+      };
+    }
+
+    // 3. Priority OSNAP: Closest point on any of the 12 Edges (Krawędź)
+    let bestEdgePt: [number, number, number] | null = null;
+    let bestEdgeScore = Infinity;
+    for (const [i, j] of BOX_EDGE_INDICES) {
+      const seg = closestPointOnSegment3D(raw, corners[i], corners[j]);
+      const dPx = screenDistPx(seg.pt);
+      if (seg.dist <= 32 || dPx <= 20) {
+        const score = Math.min(seg.dist, dPx * 1.4);
+        if (score < bestEdgeScore) {
+          bestEdgeScore = score;
+          bestEdgePt = seg.pt;
+        }
+      }
+    }
+    if (bestEdgePt) {
+      // If P1 is already placed, align the free coordinate along the edge with P1 when nearly perpendicular!
+      let outPt: [number, number, number] = [
+        Math.round(bestEdgePt[0]),
+        Math.max(0, Math.round(bestEdgePt[1])),
+        Math.round(bestEdgePt[2]),
+      ];
+      if (pendingStartMm) {
+        const dx = Math.abs(outPt[0] - pendingStartMm[0]);
+        const dy = Math.abs(outPt[1] - pendingStartMm[1]);
+        const dz = Math.abs(outPt[2] - pendingStartMm[2]);
+        // Only lock if very close (<= 14mm) to axis alignment
+        if (dx > 0 && dx <= 14 && (dy > 30 || dz > 30)) outPt[0] = pendingStartMm[0];
+        if (dy > 0 && dy <= 14 && (dx > 30 || dz > 30)) outPt[1] = pendingStartMm[1];
+        if (dz > 0 && dz <= 14 && (dx > 30 || dy > 30)) outPt[2] = pendingStartMm[2];
+      }
+      return {
+        pointMm: outPt,
+        kind: 'edge',
+        label: 'Krawędź',
+        colorHex: '#F59E0B',
+      };
+    }
+
+    // 4. Smart Perpendicular Gap Snap (P1 -> opposing face) for effortless clearance measurement
+    if (pendingStartMm && hitFaceNormalWorld && hitFaceNormalWorld.lengthSq() > 0.5) {
+      const n = hitFaceNormalWorld.clone().normalize();
+      const vx = raw[0] - pendingStartMm[0];
+      const vy = raw[1] - pendingStartMm[1];
+      const vz = raw[2] - pendingStartMm[2];
+      const vLen = Math.hypot(vx, vy, vz);
+      if (vLen >= 5) {
+        const dot = vx * n.x + vy * n.y + vz * n.z;
+        const cosAngle = Math.abs(dot) / vLen;
+        if (cosAngle >= 0.68) {
+          const perpPt: [number, number, number] = [
+            Math.round(pendingStartMm[0] + n.x * dot),
+            Math.max(0, Math.round(pendingStartMm[1] + n.y * dot)),
+            Math.round(pendingStartMm[2] + n.z * dot),
+          ];
+          const box = getPartWorldBox(part);
+          if (
+            perpPt[0] >= box.minX - 10 &&
+            perpPt[0] <= box.maxX + 10 &&
+            perpPt[1] >= box.minY - 10 &&
+            perpPt[1] <= box.maxY + 10 &&
+            perpPt[2] >= box.minZ - 10 &&
+            perpPt[2] <= box.maxZ + 10
+          ) {
+            return {
+              pointMm: perpPt,
+              kind: 'perp_gap',
+              label: 'Odstęp ⊥',
+              colorHex: '#A855F7',
+            };
+          }
+        }
+      }
+    }
+
+    // 5. Face Center OSNAP
+    let bestFace: [number, number, number] | null = null;
+    let bestFaceScore = Infinity;
+    for (const [a, b, c, d] of BOX_FACE_QUADS) {
+      const fc: [number, number, number] = [
+        (corners[a][0] + corners[b][0] + corners[c][0] + corners[d][0]) / 4,
+        (corners[a][1] + corners[b][1] + corners[c][1] + corners[d][1]) / 4,
+        (corners[a][2] + corners[b][2] + corners[c][2] + corners[d][2]) / 4,
+      ];
+      const dMm = Math.hypot(fc[0] - raw[0], fc[1] - raw[1], fc[2] - raw[2]);
+      const dPx = screenDistPx(fc);
+      if (dMm <= 26 || dPx <= 18) {
+        const score = Math.min(dMm, dPx * 1.4);
+        if (score < bestFaceScore) {
+          bestFaceScore = score;
+          bestFace = fc;
+        }
+      }
+    }
+    if (bestFace) {
+      return {
+        pointMm: [
+          Math.round(bestFace[0]),
+          Math.max(0, Math.round(bestFace[1])),
+          Math.round(bestFace[2]),
+        ],
+        kind: 'face_center',
+        label: 'Środek ściany',
+        colorHex: '#38BDF8',
+      };
+    }
+
+    return {
+      pointMm: [Math.round(raw[0]), Math.max(0, Math.round(raw[1])), Math.round(raw[2])],
+      kind: 'surface',
+      label: 'Powierzchnia',
+      colorHex: '#F59E0B',
+    };
   }
+
   const step = snapMm > 0 ? Math.min(5, snapMm) : 1;
-  return [
-    Math.round(rawX / step) * step,
-    Math.max(0, Math.round(rawY / step) * step),
-    Math.round(rawZ / step) * step,
-  ];
+  return {
+    pointMm: [
+      Math.round(raw[0] / step) * step,
+      Math.max(0, Math.round(raw[1] / step) * step),
+      Math.round(raw[2] / step) * step,
+    ],
+    kind: 'floor',
+    label: 'Podłoga',
+    colorHex: '#F59E0B',
+  };
 }
 
 function disposeObjectTree(obj: THREE.Object3D) {
@@ -1178,6 +1451,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       let pendingMeasureStartMm: [number, number, number] | null = null;
       let pendingMeasureHoverMm: [number, number, number] | null = null;
+      let pendingMeasureSnapLabel: string | null = null;
       const _projVec = new THREE.Vector3();
 
       const projectMmToScreen = (ptMm: [number, number, number]) => {
@@ -1304,18 +1578,22 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             const scr = projectMmToScreen(midMm);
             if (scr && total > 0) {
               const cmStr = `${(total / 10).toFixed(1).replace('.', ',')} cm`;
-              const sub = `${cmStr} · ΔX ${dx} · ΔY ${dy} · ΔZ ${dz}`;
+              const snapTag = pendingMeasureSnapLabel ? `${pendingMeasureSnapLabel} · ` : '';
+              const sub = `${snapTag}${cmStr} · ΔX ${dx} · ΔY ${dy} · ΔZ ${dz}`;
               appendMeasureBadge(layer, scr.x, scr.y, formatMeasureDistanceMm(total), sub, true);
             }
           } else if (!pendingMeasureStartMm && pendingMeasureHoverMm) {
             const scr = projectMmToScreen(pendingMeasureHoverMm);
             if (scr) {
               const [hx, hy, hz] = pendingMeasureHoverMm;
+              const snapTitle = pendingMeasureSnapLabel
+                ? `P1 · ${pendingMeasureSnapLabel}`
+                : 'Kliknij punkt 1';
               appendMeasureBadge(
                 layer,
                 scr.x,
                 scr.y,
-                'Kliknij punkt 1',
+                snapTitle,
                 `X:${Math.round(hx)} · Y:${Math.round(hy)} · Z:${Math.round(hz)} mm`,
                 true
               );
@@ -1324,9 +1602,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         }
       };
 
-      const pickMeasurePointMm = (clientX: number, clientY: number): [number, number, number] | null => {
+      const pickMeasureSnap = (clientX: number, clientY: number): MeasureSnapPick | null => {
         updateNdc(clientX, clientY);
         raycaster.setFromCamera(_pointerNdc, camera);
+        const rect = renderer.domElement.getBoundingClientRect();
+        const pointerLocal = { x: clientX - rect.left, y: clientY - rect.top };
+
         const partMeshes: THREE.Object3D[] = [];
         partNodes.forEach((g) => {
           const m = g.getObjectByName('main_mesh');
@@ -1334,9 +1615,25 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         });
         const partHits = raycaster.intersectObjects(partMeshes, false);
         if (partHits.length > 0) {
-          const { partId } = resolveHitIds(partHits[0].object);
+          const hit0 = partHits[0];
+          const { partId } = resolveHitIds(hit0.object);
           const hitPart = propsRef.current.parts.find((p) => p.id === partId);
-          return snapWorldPointToPartMm(partHits[0].point, hitPart, propsRef.current.snapMm);
+          const hitNode = partId ? partNodes.get(partId) : undefined;
+          let worldNormal: THREE.Vector3 | null = null;
+          if (hit0.face) {
+            _mat3A.getNormalMatrix(hit0.object.matrixWorld);
+            worldNormal = hit0.face.normal.clone().applyMatrix3(_mat3A).normalize();
+          }
+          return snapWorldPointToPartOsnap(
+            hit0.point,
+            worldNormal,
+            hitPart,
+            hitNode,
+            propsRef.current.snapMm,
+            pendingMeasureStartMm,
+            projectMmToScreen,
+            pointerLocal
+          );
         }
 
         // Raycast room walls/floor/obstacles when present so users can measure room niches & walls accurately
@@ -1364,16 +1661,32 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             const halfW = room ? room.widthMm / 2 : 0;
             const halfD = room ? room.depthMm / 2 : 0;
             const roomH = room ? room.heightMm : 0;
-            return [
-              room ? snapRoomVal(rawX, [-halfW, 0, halfW]) : Math.round(rawX / step) * step,
-              room ? Math.max(0, snapRoomVal(rawY, [0, roomH])) : Math.max(0, Math.round(rawY / step) * step),
-              room ? snapRoomVal(rawZ, [-halfD, 0, halfD]) : Math.round(rawZ / step) * step,
-            ];
+            return {
+              pointMm: [
+                room ? snapRoomVal(rawX, [-halfW, 0, halfW]) : Math.round(rawX / step) * step,
+                room
+                  ? Math.max(0, snapRoomVal(rawY, [0, roomH]))
+                  : Math.max(0, Math.round(rawY / step) * step),
+                room ? snapRoomVal(rawZ, [-halfD, 0, halfD]) : Math.round(rawZ / step) * step,
+              ],
+              kind: 'surface',
+              label: 'Ściana pokoju',
+              colorHex: '#38BDF8',
+            };
           }
         }
 
         if (raycaster.ray.intersectPlane(_floorPlane, _dragHit)) {
-          return snapWorldPointToPartMm(_dragHit, undefined, propsRef.current.snapMm);
+          return snapWorldPointToPartOsnap(
+            _dragHit,
+            null,
+            undefined,
+            undefined,
+            propsRef.current.snapMm,
+            pendingMeasureStartMm,
+            projectMmToScreen,
+            pointerLocal
+          );
         }
         return null;
       };
@@ -1381,6 +1694,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       const clearPendingMeasure = () => {
         pendingMeasureStartMm = null;
         pendingMeasureHoverMm = null;
+        pendingMeasureSnapLabel = null;
         disposeObjectTree(measureLiveRoot);
         measureLiveRoot.clear();
         requestRender();
@@ -2119,28 +2433,26 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           }
         }
 
-        // Live 3D Tape Measure preview cursor & rubber-band segment
+        // Live 3D Tape Measure preview cursor & rubber-band segment with OSNAP reticle
         if (propsRef.current.tool === 'measure') {
           const now = performance.now();
           if (now - lastMoveRaycast < 24) return;
           lastMoveRaycast = now;
 
-          const ptMm = pickMeasurePointMm(e.clientX, e.clientY);
-          pendingMeasureHoverMm = ptMm;
+          const snap = pickMeasureSnap(e.clientX, e.clientY);
+          pendingMeasureHoverMm = snap?.pointMm ?? null;
+          pendingMeasureSnapLabel = snap?.label ?? null;
 
           disposeObjectTree(measureLiveRoot);
           measureLiveRoot.clear();
-          if (ptMm) {
+          if (snap) {
             if (pendingMeasureStartMm) {
-              measureLiveRoot.add(buildMeasureVisual(pendingMeasureStartMm, ptMm, '#F59E0B'));
+              measureLiveRoot.add(
+                buildMeasureVisual(pendingMeasureStartMm, snap.pointMm, snap.colorHex)
+              );
+              measureLiveRoot.add(buildSnapReticle(snap.pointMm, snap.colorHex, snap.kind));
             } else {
-              const dotGeo = new THREE.SphereGeometry(0.016, 14, 12);
-              const dotMat = new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false });
-              const dot = new THREE.Mesh(dotGeo, dotMat);
-              dot.position.set(ptMm[0] * MM_TO_M, ptMm[1] * MM_TO_M, ptMm[2] * MM_TO_M);
-              dot.renderOrder = 999;
-              dot.userData.disposeMaterial = true;
-              measureLiveRoot.add(dot);
+              measureLiveRoot.add(buildSnapReticle(snap.pointMm, snap.colorHex, snap.kind));
             }
           }
           requestRender();
@@ -2358,32 +2670,28 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const maxTapDist = e.pointerType === 'touch' ? 14 : 7;
         if (dist > maxTapDist || elapsed > 500) return;
 
-        // 3D Point-to-Point Tape Measure click handling
+        // 3D Point-to-Point Tape Measure click handling with CAD OSNAP
         if (propsRef.current.tool === 'measure') {
-          const ptMm = pickMeasurePointMm(e.clientX, e.clientY);
+          const snap = pickMeasureSnap(e.clientX, e.clientY);
 
-          if (ptMm) {
+          if (snap) {
             if (!pendingMeasureStartMm) {
-              pendingMeasureStartMm = ptMm;
-              pendingMeasureHoverMm = ptMm;
+              pendingMeasureStartMm = snap.pointMm;
+              pendingMeasureHoverMm = snap.pointMm;
+              pendingMeasureSnapLabel = snap.label;
               disposeObjectTree(measureLiveRoot);
               measureLiveRoot.clear();
-              const dotGeo = new THREE.SphereGeometry(0.017, 14, 12);
-              const dotMat = new THREE.MeshBasicMaterial({ color: '#F59E0B', depthTest: false });
-              const dot = new THREE.Mesh(dotGeo, dotMat);
-              dot.position.set(ptMm[0] * MM_TO_M, ptMm[1] * MM_TO_M, ptMm[2] * MM_TO_M);
-              dot.renderOrder = 999;
-              dot.userData.disposeMaterial = true;
-              measureLiveRoot.add(dot);
+              measureLiveRoot.add(buildSnapReticle(snap.pointMm, snap.colorHex, snap.kind));
               requestRender();
             } else {
               const seg: MeasureSegment = {
                 id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
                 startMm: pendingMeasureStartMm,
-                endMm: ptMm,
+                endMm: snap.pointMm,
               };
               pendingMeasureStartMm = null;
               pendingMeasureHoverMm = null;
+              pendingMeasureSnapLabel = null;
               disposeObjectTree(measureLiveRoot);
               measureLiveRoot.clear();
               propsRef.current.onAddMeasurement(seg);

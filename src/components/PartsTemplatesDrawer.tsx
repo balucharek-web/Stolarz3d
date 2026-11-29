@@ -65,6 +65,7 @@ interface PartsTemplatesDrawerProps {
   onRestoreStarterTemplates: () => void;
   onSelectPart: (id: string) => void;
   onSelectGroup: (groupId: string) => void;
+  onSelectAllParts?: () => void;
   onTogglePartsHidden: (ids: string[], hidden: boolean) => void;
   onTogglePartsLocked: (ids: string[], locked: boolean) => void;
   onDeletePart: (id: string) => void;
@@ -114,6 +115,7 @@ export const PartsTemplatesDrawer: React.FC<PartsTemplatesDrawerProps> = ({
   onRestoreStarterTemplates,
   onSelectPart,
   onSelectGroup,
+  onSelectAllParts,
   onTogglePartsHidden,
   onTogglePartsLocked,
   onDeletePart,
@@ -723,6 +725,19 @@ export const PartsTemplatesDrawer: React.FC<PartsTemplatesDrawerProps> = ({
                     </button>
                   )}
                 </div>
+                {onSelectAllParts && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectAllParts();
+                      if (window.innerWidth < 640) onClose();
+                    }}
+                    title="Zaznacz wszystkie widoczne elementy (Ctrl+A)"
+                    className="flex min-h-[36px] items-center rounded-xl border border-sky-500/35 bg-sky-500/12 px-2.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/22 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Wszystko
+                  </button>
+                )}
                 {hiddenCount > 0 && (
                   <button
                     type="button"

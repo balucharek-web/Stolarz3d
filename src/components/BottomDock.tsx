@@ -54,6 +54,7 @@ import {
   AlignMode,
   CameraPreset,
   EditorTool,
+  MaterialId,
   SceneBackdropTheme,
   SCREW_CATALOG,
   ScrewType,
@@ -118,8 +119,17 @@ interface BottomDockProps {
   selectedPartName: string | null;
   selectedCabinetName?: string | null;
   selectedCount: number;
+  selectedIsSingleWholeGroup?: boolean;
+  canGroupSelected?: boolean;
+  addingToExistingGroup?: boolean;
   selectedCanUngroup: boolean;
   canEditParametricCabinet?: boolean;
+  pairGapLabel?: string | null;
+  canFitToSpace?: boolean;
+  onFitToSpace?: () => void;
+  detectedCavityLabel?: string | null;
+  onFillSelectedCavity?: (materialId: MaterialId) => void;
+  onSelectAllParts?: () => void;
   latestMeasurementLabel?: string | null;
   selectedFastenerLabel: string | null;
   onAlignSelected: (mode: AlignMode) => void;
@@ -153,6 +163,16 @@ interface BottomDockProps {
   onEnterPresentation?: () => void;
   onAddCornerBracket?: () => void;
 }
+
+const QUICK_INFILL_MATERIALS: Array<{ id: MaterialId; label: string }> = [
+  { id: 'styrofoam_eps', label: 'Styropian EPS' },
+  { id: 'mineral_wool', label: 'Wełna min.' },
+  { id: 'osb3', label: 'Płyta OSB' },
+  { id: 'birch_plywood', label: 'Sklejka' },
+  { id: 'white_matte', label: 'Płyta biała' },
+  { id: 'oak_sonoma', label: 'Dąb Sonoma' },
+  { id: 'glass_clear', label: 'Szkło' },
+];
 
 const LIGHTING_LABELS: Record<StudioLighting, string> = {
   daylight: 'Dzień',
@@ -220,8 +240,17 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   selectedPartName,
   selectedCabinetName = null,
   selectedCount,
+  selectedIsSingleWholeGroup = false,
+  canGroupSelected = false,
+  addingToExistingGroup = false,
   selectedCanUngroup,
   canEditParametricCabinet = false,
+  pairGapLabel = null,
+  canFitToSpace = false,
+  onFitToSpace,
+  detectedCavityLabel = null,
+  onFillSelectedCavity,
+  onSelectAllParts,
   latestMeasurementLabel = null,
   selectedFastenerLabel,
   onAlignSelected,
@@ -257,6 +286,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
+  const [fillPickerOpen, setFillPickerOpen] = useState(false);
 
   const isExpert = uiMode === 'expert';
 
@@ -590,21 +620,30 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     <span>Wyjdź z edycji</span>
                   </button>
                 </>
-              ) : selectedCount >= 2 && !selectedCabinetName && !selectedInGroup && onJoinSelected ? (
+              ) : selectedCount >= 2 && !selectedCabinetName && !selectedIsSingleWholeGroup && onJoinSelected ? (
                 <div className="w-full space-y-1.5 py-0.5">
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="text-[11px] font-semibold text-amber-300 truncate pl-0.5 font-mono-num">
-                      Połącz ({selectedCount} elem.)
-                    </span>
+                    <div className="min-w-0 flex items-center gap-1.5 pl-0.5">
+                      <span className="text-[11px] font-semibold text-amber-300 truncate font-mono-num">
+                        {selectedCount} elem.
+                      </span>
+                      {pairGapLabel && (
+                        <span className="rounded-md bg-sky-500/15 border border-sky-400/30 px-1.5 py-0.5 text-[10px] font-mono-num text-sky-200 whitespace-nowrap">
+                          {pairGapLabel}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={onGroupSelected}
-                        className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 text-[11px] font-semibold text-sky-200 active:bg-sky-500/30"
-                      >
-                        <Group className="h-3.5 w-3.5" />
-                        <span>Grupuj</span>
-                      </button>
+                      {canGroupSelected && (
+                        <button
+                          type="button"
+                          onClick={onGroupSelected}
+                          className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2 text-[11px] font-semibold text-sky-100 active:bg-sky-500/35 whitespace-nowrap"
+                        >
+                          <Group className="h-3.5 w-3.5" />
+                          <span>{addingToExistingGroup ? 'Dodaj do grupy' : 'Grupuj'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={onToggleNudgePad}
@@ -630,6 +669,16 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     </div>
                   </div>
                   <div className="flex items-center gap-1 overflow-x-auto cad-scroll">
+                    {detectedCavityLabel && onFillSelectedCavity && (
+                      <button
+                        type="button"
+                        onClick={() => setFillPickerOpen((o) => !o)}
+                        className="flex min-h-[36px] items-center justify-center gap-1 rounded-xl border border-emerald-400/55 bg-emerald-500/22 px-2.5 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>Wypełnij lukę ({detectedCavityLabel})</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onJoinSelected('corner_l')}
@@ -681,100 +730,196 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     >
                       Lico
                     </button>
+                    {selectedCanUngroup && (
+                      <button
+                        type="button"
+                        onClick={onUngroupSelected}
+                        className="flex min-h-[36px] items-center justify-center gap-1 rounded-xl border border-white/[0.1] bg-white/[0.05] px-2.5 text-[11px] font-medium text-zinc-200 active:bg-white/[0.14] whitespace-nowrap shrink-0"
+                      >
+                        <Ungroup className="h-3.5 w-3.5" />
+                        <span>Rozgrupuj</span>
+                      </button>
+                    )}
                   </div>
+                  {fillPickerOpen && detectedCavityLabel && onFillSelectedCavity && (
+                    <div className="flex items-center gap-1 overflow-x-auto cad-scroll pt-0.5">
+                      {QUICK_INFILL_MATERIALS.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            onFillSelectedCavity(m.id);
+                            setFillPickerOpen(false);
+                          }}
+                          className="rounded-lg border border-emerald-400/40 bg-emerald-950/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : (
-                <>
-                  <div className="min-w-0 flex-1 pl-1">
-                    <div className="text-xs font-semibold text-white truncate">
-                      {selectedCabinetName
-                        ? selectedCabinetName
-                        : selectedCount > 1
-                          ? `${selectedCount} zaznaczonych`
-                          : selectedPartName}
+                <div className="w-full space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1 pl-1">
+                      <div className="text-xs font-semibold text-white truncate">
+                        {selectedCabinetName
+                          ? selectedCabinetName
+                          : selectedIsSingleWholeGroup
+                            ? `Grupa (${selectedCount} elem.)`
+                            : selectedCount > 1
+                              ? `${selectedCount} zaznaczonych`
+                              : selectedPartName}
+                      </div>
+                      {activeGroupEditLabel ? (
+                        <button
+                          type="button"
+                          onClick={onExitGroupEdit}
+                          className="text-[11px] font-medium text-sky-300"
+                        >
+                          ← Wróć do całej grupy
+                        </button>
+                      ) : !selectedCabinetName && selectedIsSingleWholeGroup ? (
+                        <div className="flex items-center gap-2.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={onEnterSinglePartEdit}
+                            className="font-medium text-sky-300"
+                          >
+                            Edytuj 1 elem.
+                          </button>
+                          {onToggleMultiSelectMode && (
+                            <button
+                              type="button"
+                              onClick={onToggleMultiSelectMode}
+                              className="font-semibold text-amber-300"
+                            >
+                              {multiSelectMode ? 'Tapnij elem. do dodania...' : '+ Dodaj do grupy'}
+                            </button>
+                          )}
+                        </div>
+                      ) : !selectedCabinetName && onToggleMultiSelectMode ? (
+                        <button
+                          type="button"
+                          onClick={onToggleMultiSelectMode}
+                          className="text-[11px] font-medium text-sky-300"
+                        >
+                          {multiSelectMode
+                            ? 'Tapnij kolejne elementy...'
+                            : '+ Zaznacz 2. element (połącz)'}
+                        </button>
+                      ) : null}
                     </div>
-                    {activeGroupEditLabel ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      {canFitToSpace && onFitToSpace && (
+                        <button
+                          type="button"
+                          onClick={onFitToSpace}
+                          aria-label="Dopasuj do przestrzeni / luki"
+                          title="Dopasuj rozmiar i pozycję do otaczającej ramy lub wnęki"
+                          className="flex h-9 items-center gap-1 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-2.5 text-[11px] font-semibold text-emerald-200 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Dopasuj</span>
+                        </button>
+                      )}
+                      {selectedIsSingleWholeGroup && detectedCavityLabel && onFillSelectedCavity && (
+                        <button
+                          type="button"
+                          onClick={() => setFillPickerOpen((o) => !o)}
+                          aria-label="Wypełnij środek ramy"
+                          className="flex h-9 items-center gap-1 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-2.5 text-[11px] font-semibold text-emerald-200 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Wypełnij</span>
+                        </button>
+                      )}
+                      {selectedIsSingleWholeGroup && !selectedCabinetName && selectedCanUngroup && (
+                        <button
+                          type="button"
+                          onClick={onUngroupSelected}
+                          aria-label="Rozgrupuj"
+                          title="Rozgrupuj"
+                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
+                        >
+                          <Ungroup className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={onExitGroupEdit}
-                        className="text-[11px] font-medium text-sky-300"
+                        onClick={onToggleNudgePad}
+                        aria-label="Pad precyzyjnego przesuwania"
+                        title="Pad precyzji ±mm"
+                        className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-colors ${
+                          nudgePadOpen
+                            ? 'border-amber-400/60 bg-amber-500/20 text-amber-300'
+                            : 'border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]'
+                        }`}
                       >
-                        ← Wróć do całej szafki
+                        <Gamepad2 className="h-4 w-4" />
                       </button>
-                    ) : !selectedCabinetName && selectedInGroup && selectedCount > 1 ? (
+                      {onRotateSelected90 && !selectedIsSingleWholeGroup && (
+                        <button
+                          type="button"
+                          onClick={onRotateSelected90}
+                          aria-label="Obróć o 90 stopni"
+                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
+                        >
+                          <RotateCw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {onDeleteSelected && (
+                        <button
+                          type="button"
+                          onClick={onDeleteSelected}
+                          aria-label="Usuń zaznaczone"
+                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-red-500/25 bg-red-500/10 text-red-300 active:bg-red-500/25"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {canEditParametricCabinet && onEditParametricCabinet && (
+                        <button
+                          type="button"
+                          onClick={onEditParametricCabinet}
+                          aria-label="Edytuj szafkę w kreatorze"
+                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.12] bg-white/[0.08] text-zinc-100 active:bg-white/[0.16]"
+                        >
+                          <LayoutPanelTop className="h-4 w-4 text-amber-400" />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={onEnterSinglePartEdit}
-                        className="text-[11px] font-medium text-sky-300"
+                        onClick={onOpenInspector}
+                        className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-zinc-950 active:bg-amber-400 whitespace-nowrap"
                       >
-                        Edytuj pojedynczą płytę
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        <span>Edytuj</span>
                       </button>
-                    ) : !selectedCabinetName && onToggleMultiSelectMode ? (
-                      <button
-                        type="button"
-                        onClick={onToggleMultiSelectMode}
-                        className="text-[11px] font-medium text-sky-300"
-                      >
-                        {multiSelectMode
-                          ? 'Tapnij 2. element, aby połączyć...'
-                          : '+ Zaznacz 2. element (połącz)'}
-                      </button>
-                    ) : null}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={onToggleNudgePad}
-                      aria-label="Pad precyzyjnego przesuwania"
-                      title="Pad precyzji ±mm"
-                      className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-colors ${
-                        nudgePadOpen
-                          ? 'border-amber-400/60 bg-amber-500/20 text-amber-300'
-                          : 'border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]'
-                      }`}
-                    >
-                      <Gamepad2 className="h-4 w-4" />
-                    </button>
-                    {onRotateSelected90 && (
-                      <button
-                        type="button"
-                        onClick={onRotateSelected90}
-                        aria-label="Obróć o 90 stopni"
-                        className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
-                      >
-                        <RotateCw className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    {onDeleteSelected && (
-                      <button
-                        type="button"
-                        onClick={onDeleteSelected}
-                        aria-label="Usuń zaznaczone"
-                        className="flex h-9 w-9 items-center justify-center rounded-xl border border-red-500/25 bg-red-500/10 text-red-300 active:bg-red-500/25"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    {canEditParametricCabinet && onEditParametricCabinet && (
-                      <button
-                        type="button"
-                        onClick={onEditParametricCabinet}
-                        aria-label="Edytuj szafkę w kreatorze"
-                        className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.12] bg-white/[0.08] text-zinc-100 active:bg-white/[0.16]"
-                      >
-                        <LayoutPanelTop className="h-4 w-4 text-amber-400" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={onOpenInspector}
-                      className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-zinc-950 active:bg-amber-400 whitespace-nowrap"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5" />
-                      <span>Edytuj</span>
-                    </button>
-                  </div>
-                </>
+                  {fillPickerOpen && selectedIsSingleWholeGroup && detectedCavityLabel && onFillSelectedCavity && (
+                    <div className="flex items-center gap-1 overflow-x-auto cad-scroll pt-0.5">
+                      <span className="text-[10px] text-emerald-300 font-mono-num whitespace-nowrap shrink-0 pl-1">
+                        Luka {detectedCavityLabel}:
+                      </span>
+                      {QUICK_INFILL_MATERIALS.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            onFillSelectedCavity(m.id);
+                            setFillPickerOpen(false);
+                          }}
+                          className="rounded-lg border border-emerald-400/40 bg-emerald-950/80 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -1521,17 +1666,39 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               ) : selectedCount >= 2 ? (
                 <div className="flex items-center gap-1 min-w-0 flex-wrap">
                   <span className="font-semibold text-amber-300 whitespace-nowrap mr-1 font-mono-num">
-                    {selectedInGroup ? `Grupa (${selectedCount})` : `${selectedCount} elem.`}
+                    {selectedIsSingleWholeGroup ? `Grupa (${selectedCount})` : `${selectedCount} elem.`}
                   </span>
-                  {selectedInGroup ? (
-                    <button
-                      type="button"
-                      onClick={onEnterSinglePartEdit}
-                      title="Wejdź do wnętrza grupy, aby edytować pojedynczą płytę (lub kliknij 2× w 3D)"
-                      className="h-7 rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 mr-1 cursor-pointer whitespace-nowrap transition-colors"
-                    >
-                      Edytuj pojedynczą płytę
-                    </button>
+                  {pairGapLabel && (
+                    <span className="rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-mono-num text-sky-200 mr-1 whitespace-nowrap">
+                      {pairGapLabel}
+                    </span>
+                  )}
+                  {selectedIsSingleWholeGroup ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onEnterSinglePartEdit}
+                        title="Wejdź do wnętrza grupy, aby edytować pojedynczy element (lub kliknij 2× w 3D)"
+                        className="h-7 rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 cursor-pointer whitespace-nowrap transition-colors"
+                      >
+                        Edytuj 1 element
+                      </button>
+                      {onToggleMultiSelectMode && (
+                        <button
+                          type="button"
+                          onClick={onToggleMultiSelectMode}
+                          title="Włącz zaznaczanie wielu elementów (lub przytrzymaj Shift + klik), aby dodać kolejne elementy do tej grupy"
+                          className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                            multiSelectMode
+                              ? 'border-amber-400/60 bg-amber-500/25 text-amber-200'
+                              : 'border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/22'
+                          }`}
+                        >
+                          <CheckSquare className="h-3 w-3" />
+                          <span>{multiSelectMode ? 'Kliknij elem. do dodania...' : '+ Dodaj do grupy'}</span>
+                        </button>
+                      )}
+                    </>
                   ) : onJoinSelected ? (
                     <>
                       <button
@@ -1587,6 +1754,39 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       <div className="mx-0.5 h-4 w-px bg-white/[0.1] shrink-0" aria-hidden="true" />
                     </>
                   ) : null}
+                  {detectedCavityLabel && onFillSelectedCavity && (
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setFillPickerOpen((o) => !o)}
+                        title={`Wypełnij wykrytą lukę (${detectedCavityLabel}) dowolnym materiałem`}
+                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 cursor-pointer whitespace-nowrap transition-colors"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>Wypełnij lukę ({detectedCavityLabel})</span>
+                      </button>
+                      {fillPickerOpen && (
+                        <div className="studio-glass absolute bottom-9 left-0 z-50 flex flex-wrap gap-1 rounded-xl p-1.5 w-64 shadow-2xl">
+                          <div className="w-full px-1.5 pb-1 text-[10px] font-semibold text-emerald-300">
+                            Wybierz materiał wypełnienia:
+                          </div>
+                          {QUICK_INFILL_MATERIALS.map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                onFillSelectedCavity(m.id);
+                                setFillPickerOpen(false);
+                              }}
+                              className="rounded-lg border border-white/[0.1] bg-white/[0.06] px-2 py-1 text-[11px] font-medium text-zinc-100 hover:border-emerald-400/60 hover:bg-emerald-500/20 hover:text-emerald-100 cursor-pointer transition-colors"
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => onAlignSelected('left')}
@@ -1635,7 +1835,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   >
                     Lico
                   </button>
-                  {selectedCount >= 3 && !selectedInGroup && (
+                  {selectedCount >= 3 && !selectedIsSingleWholeGroup && (
                     <>
                       <button
                         type="button"
@@ -1669,7 +1869,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       onClick={onExitGroupEdit}
                       className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 cursor-pointer whitespace-nowrap"
                     >
-                      ← Wróć do całej szafki
+                      ← Wróć do całej grupy
                     </button>
                   ) : selectedInGroup ? (
                     <button
@@ -1677,13 +1877,13 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       onClick={onSelectWholeGroup}
                       className="rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 cursor-pointer whitespace-nowrap"
                     >
-                      Zaznacz całą szafkę
+                      Zaznacz całą grupę
                     </button>
                   ) : onToggleMultiSelectMode ? (
                     <button
                       type="button"
                       onClick={onToggleMultiSelectMode}
-                      title="Włącz zaznaczanie wielu elementów (lub przytrzymaj Shift + klik), aby połączyć ze sobą 2 elementy"
+                      title="Włącz zaznaczanie wielu elementów (lub przytrzymaj Shift + klik), aby połączyć ze sobą elementy"
                       className={`flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
                         multiSelectMode
                           ? 'border-sky-400/60 bg-sky-500/25 text-sky-200'
@@ -1692,10 +1892,20 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     >
                       <CheckSquare className="h-3 w-3 text-sky-400" />
                       <span>
-                        {multiSelectMode ? 'Kliknij 2. element...' : '+ Zaznacz 2. (połącz)'}
+                        {multiSelectMode ? 'Kliknij kolejne elementy...' : '+ Zaznacz 2. (połącz)'}
                       </span>
                     </button>
                   ) : null}
+                  {onSelectAllParts && (
+                    <button
+                      type="button"
+                      onClick={onSelectAllParts}
+                      title="Zaznacz wszystkie widoczne elementy (Ctrl+A)"
+                      className="hidden xl:inline-flex items-center rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-zinc-400 hover:bg-white/[0.1] hover:text-white cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      Wszystko
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1721,14 +1931,25 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   </button>
                 ) : selectedPartName && tool !== 'screw' ? (
                   <>
-                    {!selectedCabinetName && selectedCount >= 2 && !selectedInGroup && (
+                    {canFitToSpace && onFitToSpace && (
+                      <button
+                        type="button"
+                        onClick={onFitToSpace}
+                        title="Automatycznie dopasuj wymiary i pozycję elementu do otaczającej ramy, luki lub wnęki"
+                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>Dopasuj do luki</span>
+                      </button>
+                    )}
+                    {canGroupSelected && (
                       <button
                         type="button"
                         onClick={onGroupSelected}
-                        className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap cursor-pointer transition-colors"
+                        className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 whitespace-nowrap cursor-pointer transition-colors"
                       >
                         <Group className="h-3.5 w-3.5" />
-                        <span>Grupuj</span>
+                        <span>{addingToExistingGroup ? 'Dodaj do grupy' : 'Grupuj'}</span>
                       </button>
                     )}
                     {!selectedCabinetName && selectedCanUngroup && (

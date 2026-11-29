@@ -61,12 +61,18 @@ import {
   getSectionsForMaterial,
 } from '../data/materialCatalogPresets';
 
+import {
+  buildTimberFrameAssembly,
+  type TimberFramePresetKind,
+} from '../engine/carpentry';
+
 interface AddPartDrawerProps {
   open: boolean;
   materialsVersion: number;
   customTextures: Partial<Record<MaterialId, string>>;
   onClose: () => void;
   onAddPart: (part: Omit<FurniturePart, 'id'>) => void;
+  onAddPartsGroup?: (parts: Omit<FurniturePart, 'id'>[], toastLabel: string) => void;
   onOpenCustomSketch: () => void;
   onOpenCabinetBuilder: () => void;
   onOpenMaterialsManager: () => void;
@@ -239,6 +245,7 @@ export const AddPartDrawer: React.FC<AddPartDrawerProps> = ({
   customTextures,
   onClose,
   onAddPart,
+  onAddPartsGroup,
   onOpenCustomSketch,
   onOpenCabinetBuilder,
   onOpenMaterialsManager,
@@ -250,6 +257,9 @@ export const AddPartDrawer: React.FC<AddPartDrawerProps> = ({
   const [catalogParams, setCatalogParams] = useState<MaterialCatalogParams>(() =>
     getDefaultParamsForMaterial(getMaterialMeta('osb3'))
   );
+  const [frameW, setFrameW] = useState<number>(800);
+  const [frameH, setFrameH] = useState<number>(600);
+  const [frameInfill, setFrameInfill] = useState<MaterialId | null>(null);
 
   const selectedMeta = useMemo(() => {
     void materialsVersion;
@@ -926,6 +936,153 @@ export const AddPartDrawer: React.FC<AddPartDrawerProps> = ({
 
                 {/* Step 3: Material-Specific Grouped Catalog Sections */}
                 <div className="space-y-5">
+                  {/* Quick 1-Click Timber Frame Assembly Builder (pre-joined & pre-grouped!) */}
+                  {familyConfig.family === 'timber' && onAddPartsGroup && (
+                    <div className="rounded-2xl border border-emerald-500/35 bg-emerald-950/20 p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+                            <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+                            <span>Gotowa rama szkieletowa z kantówek (1 klik = gotowa grupa)</span>
+                          </div>
+                          <p className="text-[11px] text-zinc-400">
+                            Ściana, podłoga lub front z otworem — idealnie spasowane kantówki {catalogParams.thicknessMm}×{catalogParams.depthMm} mm bez ręcznego składania.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { w: 600, h: 600, label: '600×600' },
+                            { w: 800, h: 600, label: '800×600' },
+                            { w: 1000, h: 800, label: '1000×800' },
+                            { w: 1200, h: 1000, label: '1200×1000' },
+                          ] as const
+                        ).map((sz) => (
+                          <button
+                            key={sz.label}
+                            type="button"
+                            onClick={() => {
+                              setFrameW(sz.w);
+                              setFrameH(sz.h);
+                            }}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-mono-num font-semibold cursor-pointer transition-colors ${
+                              frameW === sz.w && frameH === sz.h
+                                ? 'bg-emerald-500 text-zinc-950'
+                                : 'border border-zinc-700/80 bg-zinc-950/60 text-zinc-300 hover:border-emerald-500/50'
+                            }`}
+                          >
+                            {sz.label}
+                          </button>
+                        ))}
+                        <div className="flex items-center gap-1 text-[11px] text-zinc-400 ml-auto">
+                          <span>Szer:</span>
+                          <input
+                            type="number"
+                            min={200}
+                            max={4000}
+                            step={50}
+                            value={frameW}
+                            onChange={(e) => setFrameW(Math.max(200, Math.min(4000, Number(e.target.value) || 600)))}
+                            className="w-16 rounded-lg border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-center font-mono-num text-xs text-white focus:border-emerald-400 focus:outline-none"
+                          />
+                          <span>×</span>
+                          <input
+                            type="number"
+                            min={200}
+                            max={3500}
+                            step={50}
+                            value={frameH}
+                            onChange={(e) => setFrameH(Math.max(200, Math.min(3500, Number(e.target.value) || 600)))}
+                            className="w-16 rounded-lg border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-center font-mono-num text-xs text-white focus:border-emerald-400 focus:outline-none"
+                          />
+                          <span>mm</span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-zinc-400 mr-1">Wypełnienie środka:</span>
+                        {(
+                          [
+                            { id: null, label: 'Pusta rama' },
+                            { id: 'styrofoam_eps' as MaterialId, label: '+ Styropian EPS' },
+                            { id: 'mineral_wool' as MaterialId, label: '+ Wełna min.' },
+                            { id: 'osb3' as MaterialId, label: '+ Płyta OSB' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={() => setFrameInfill(opt.id)}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors ${
+                              frameInfill === opt.id
+                                ? 'bg-sky-500 text-zinc-950 font-semibold'
+                                : 'border border-zinc-700/80 bg-zinc-950/60 text-zinc-300 hover:border-sky-400/50'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {(
+                          [
+                            {
+                              kind: 'rect' as TimberFramePresetKind,
+                              title: 'Rama prostokątna (4 belki)',
+                              desc: 'Gotowa ściana boczna, tylna, podłoga lub dach',
+                            },
+                            {
+                              kind: 'door_opening' as TimberFramePresetKind,
+                              title: 'Rama z otworem (wejście / okno)',
+                              desc: '7 kantówek: rama + nadproże + słupki otworu',
+                            },
+                            {
+                              kind: 'reinforced' as TimberFramePresetKind,
+                              title: 'Rama wzmocniona (5 belek)',
+                              desc: 'Dodatkowy słupek środkowy do długich ścian',
+                            },
+                          ] as const
+                        ).map((preset) => (
+                          <button
+                            key={preset.kind}
+                            type="button"
+                            onClick={() => {
+                              const built = buildTimberFrameAssembly({
+                                kind: preset.kind,
+                                materialId: selectedMaterial,
+                                outerWidthMm: frameW,
+                                outerHeightMm: frameH,
+                                beamSectionMm: catalogParams.thicknessMm,
+                                beamDepthMm: catalogParams.depthMm,
+                                orientation: catalogParams.orientation,
+                                infillMaterialId: frameInfill,
+                              });
+                              onAddPartsGroup(
+                                built,
+                                `Dodano: ${preset.title} (${frameW}×${frameH} mm)`
+                              );
+                              onClose();
+                            }}
+                            className="group flex flex-col justify-between rounded-xl border border-emerald-500/35 bg-zinc-900/85 p-2.5 text-left hover:border-emerald-400 hover:bg-emerald-950/40 transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-xs font-semibold text-emerald-100 group-hover:text-white leading-snug">
+                                {preset.title}
+                              </span>
+                              <Plus className="h-4 w-4 text-emerald-400 shrink-0" />
+                            </div>
+                            <p className="mt-1 text-[10px] text-zinc-400 leading-snug">
+                              {preset.desc}
+                            </p>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {materialSections.map((section) => (
                     <div key={section.id} className="space-y-2.5">
                       <div className="flex items-end justify-between gap-2 border-b border-zinc-800/80 pb-1.5">

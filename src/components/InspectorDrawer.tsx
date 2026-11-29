@@ -21,6 +21,7 @@ import {
   RotateCcw,
   RotateCw,
   Ruler,
+  Sparkles,
   Trash2,
   Ungroup,
   Unlock,
@@ -55,6 +56,7 @@ import {
   type CountertopBridgeIssue,
   type DoorSwingCollision,
   type FastenerAudit,
+  type FitSpaceAxisMode,
   type ShelfDeflectionAudit,
 } from '../engine/carpentry';
 
@@ -106,6 +108,7 @@ interface InspectorDrawerProps {
   onEditPartShape: (part: FurniturePart) => void;
   onMirrorPart: (id: string, asDuplicate: boolean) => void;
   onDistributeShelves: (id: string, count: number, spanHeightMm: number) => void;
+  onFitPartToSpace?: (id: string, axes: FitSpaceAxisMode, clearanceMm: number) => void;
   onMergeCountertops?: () => void;
   onSyncApplianceCutouts?: () => void;
 }
@@ -222,11 +225,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onEditPartShape,
   onMirrorPart,
   onDistributeShelves,
+  onFitPartToSpace,
   onMergeCountertops,
   onSyncApplianceCutouts,
 }) => {
   const textureFileRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>('dimensions');
+  const [fitClearanceMm, setFitClearanceMm] = useState<number>(0);
   const [batchMode, setBatchMode] = useState<boolean>(true);
   const [editingClearanceDir, setEditingClearanceDir] = useState<
     ClearanceGuide['direction'] | null
@@ -982,6 +987,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       Cała grupa ({sameGroupCount})
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelectPartIds(allParts.filter((p) => !p.hidden).map((p) => p.id))
+                    }
+                    className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-amber-500/60 hover:text-amber-200 cursor-pointer"
+                  >
+                    Wszystko ({allParts.filter((p) => !p.hidden).length})
+                  </button>
                 </div>
               </div>
             </div>
@@ -1002,6 +1016,66 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   <LayoutPanelTop className="h-3.5 w-3.5 shrink-0" />
                   <span>Edytuj całą szafkę w kreatorze</span>
                 </button>
+              )}
+
+              {/* Universal Smart Fit-to-Space / Fill-Cavity Tool */}
+              {onFitPartToSpace && part.kind !== 'appliance' && (
+                <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/25 px-3 py-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <span>Dopasuj do przestrzeni / luki</span>
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-zinc-400">Luz:</span>
+                      {[0, 1, 2].map((mm) => (
+                        <button
+                          key={mm}
+                          type="button"
+                          onClick={() => setFitClearanceMm(mm)}
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-mono-num font-semibold cursor-pointer transition-colors ${
+                            fitClearanceMm === mm
+                              ? 'bg-emerald-500 text-zinc-950'
+                              : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {mm}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onFitPartToSpace(part.id, 'auto', fitClearanceMm)}
+                    className="flex w-full min-h-[36px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Dopasuj automatycznie w ramę / wnękę</span>
+                  </button>
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onFitPartToSpace(part.id, 'x', fitClearanceMm)}
+                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                    >
+                      Tylko oś X
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onFitPartToSpace(part.id, 'y', fitClearanceMm)}
+                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                    >
+                      Tylko oś Y
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onFitPartToSpace(part.id, 'z', fitClearanceMm)}
+                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                    >
+                      Tylko oś Z
+                    </button>
+                  </div>
+                </div>
               )}
 
               {/* Interactive Clearances (Click to edit exact mm or snap 0 mm) */}
