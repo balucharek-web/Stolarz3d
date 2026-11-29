@@ -263,6 +263,43 @@ export interface SectionPlaneState {
   invert: boolean;
 }
 
+export type Region3DPlacement = 'front' | 'inside' | 'back';
+
+export type Region3DShapeMode = 'rect' | 'polygon';
+
+export interface Region3DSelection {
+  /** 'rect' for 2-corner rectangle, 'polygon' for arbitrary N-vertex contour (e.g. U-shape around opening) */
+  mode?: Region3DShapeMode;
+  /** First snapped 3D corner in mm */
+  pointA: [number, number, number];
+  /** Second snapped 3D corner in mm */
+  pointB: [number, number, number];
+  /** Ordered 3D world vertices in mm when mode === 'polygon' */
+  polygonPointsMm?: [number, number, number][];
+  /** Ordered local 2D vertices in mm (centered on bounding box, matching customPolygon convention) */
+  polygon2DMm?: [number, number][];
+  /** True planar surface area in m² */
+  areaM2?: number;
+  /** Inferred normal / thickness axis of the selected area ('x' | 'y' | 'z') */
+  planeAxis: 'x' | 'y' | 'z';
+  /** Outward face normal direction (+1 or -1) along planeAxis facing the user */
+  outwardSign: 1 | -1;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  /** Primary planar width in mm */
+  spanUMm: number;
+  /** Primary planar height in mm */
+  spanVMm: number;
+  /** Span along planeAxis (e.g. frame depth if front-to-back corners were picked) */
+  depthSpanMm: number;
+  hitPartIdA?: string;
+  hitPartIdB?: string;
+}
+
 export interface FurniturePart {
   id: string;
   name: string;

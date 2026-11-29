@@ -47,6 +47,7 @@ import {
 } from './engine/cloudSync';
 import {
   AlignMode,
+  ArchCutoutStyle,
   CameraPreset,
   DEFAULT_ROOM_CONFIG,
   EditorTool,
@@ -61,6 +62,9 @@ import {
   MeasureSegment,
   ParametricCabinetConfig,
   QuoteSettings,
+  Region3DPlacement,
+  Region3DSelection,
+  Region3DShapeMode,
   SceneBackdropTheme,
   SCREW_MAP,
   ScrewType,
@@ -90,13 +94,17 @@ import {
   auditRoomClearances,
   bindFastenerToJoint,
   buildCornerBracketForPair,
+  buildRegion3DFromCorners,
+  buildRegion3DFromPolygon,
   computeJointZones,
   computePairGapSummary,
   computePartClearances,
   createEvenShelfArray,
+  createPartForRegion3D,
   detectInnerCavityOfParts,
   detectPartCollisions,
   distributeSelectedParts,
+  fitExistingPartToRegion3D,
   fitPartToAdjacentSurface,
   fitPartToSurroundingSpace,
   fitPartToTarget,
@@ -106,6 +114,7 @@ import {
   mergeCountertopsForRow,
   mirrorPartX,
   mirrorPartsGroup,
+  punchCutoutFromRegion3D,
   syncApplianceCutoutsOnCountertops,
   syncFastenersWithParts,
   ungroupSelectedParts,
@@ -177,6 +186,10 @@ import {
 import { Plan2DOverlay } from './components/Plan2DOverlay';
 import { TimberStructureModal } from './components/TimberStructureModal';
 import { ClientShareViewer } from './components/ClientShareViewer';
+import {
+  Region3DActionPanel,
+  type Region3DPhase,
+} from './components/Region3DActionPanel';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 
 const SNAP_STEPS = [10, 5, 25, 0];
@@ -335,6 +348,34 @@ export default function App() {
     anchorMm: [number, number, number] | null;
   } | null>(null);
   const [roofTrimPickIds, setRoofTrimPickIds] = useState<string[] | null>(null);
+  const [regionState, setRegionState] = useState<{
+    phase: Region3DPhase;
+    shapeMode: Region3DShapeMode;
+    pointA: [number, number, number] | null;
+    normalA: [number, number, number] | null;
+    hitPartIdA?: string;
+    polyPoints: [number, number, number][];
+    polyNormals: ([number, number, number] | null)[];
+    polyHitPartIds: (string | undefined)[];
+    region: Region3DSelection | null;
+    preselectedPartId: string | null;
+    pickPartOptions?: {
+      placement: Region3DPlacement;
+      keepOwnThickness: boolean;
+      thicknessMm: number;
+      clearanceMm: number;
+    };
+  }>({
+    phase: 'idle',
+    shapeMode: 'rect',
+    pointA: null,
+    normalA: null,
+    polyPoints: [],
+    polyNormals: [],
+    polyHitPartIds: [],
+    region: null,
+    preselectedPartId: null,
+  });
   const [timberModalOpen, setTimberModalOpen] = useState<boolean>(false);
   const [clientSharePayload, setClientSharePayload] = useState<SharedClientPayload | null>(null);
   const [isClientPreviewFromEditor, setIsClientPreviewFromEditor] = useState<boolean>(false);
@@ -2951,6 +2992,17 @@ export default function App() {
     }
     setFitPickState(null);
     setRoofTrimPickIds(null);
+    setRegionState((curr) => ({
+      ...curr,
+      phase: 'idle',
+      pointA: null,
+      normalA: null,
+      polyPoints: [],
+      polyNormals: [],
+      polyHitPartIds: [],
+      region: null,
+      preselectedPartId: null,
+    }));
     setInspectorOpen(false);
     setP2PMoveState({ partIds: ids, anchorMm: null });
     showToast('Tryb Pkt→Pkt: kliknij punkt bazowy A (OSNAP narożnika / krawędzi)');
@@ -2999,6 +3051,17 @@ export default function App() {
     }
     setFitPickState(null);
     setP2PMoveState(null);
+    setRegionState((curr) => ({
+      ...curr,
+      phase: 'idle',
+      pointA: null,
+      normalA: null,
+      polyPoints: [],
+      polyNormals: [],
+      polyHitPartIds: [],
+      region: null,
+      preselectedPartId: null,
+    }));
     setInspectorOpen(false);
     setRoofTrimPickIds(ids);
     showToast('Kliknij pochyłą połać dachu lub krokiew, do której przyciąć elementy');
@@ -3026,6 +3089,264 @@ export default function App() {
       showToast(res.message);
     },
     [commitProject, project.parts, roofTrimPickIds, showToast]
+  );
+
+  const handleCloseRegionSelect = useCallback(() => {
+    setRegionState((curr) => ({
+      ...curr,
+      phase: 'idle',
+      pointA: null,
+      normalA: null,
+      hitPartIdA: undefined,
+      polyPoints: [],
+      polyNormals: [],
+      polyHitPartIds: [],
+      region: null,
+      preselectedPartId: null,
+    }));
+  }, []);
+
+  const handleStartRegionSelect = useCallback(() => {
+    setFitPickState(null);
+    setP2PMoveState(null);
+    setRoofTrimPickIds(null);
+    setInspectorOpen(false);
+    setNudgePadOpen(false);
+    setViewMode('3d');
+    setRegionState((curr) => ({
+      ...curr,
+      phase: curr.shapeMode === 'polygon' ? 'pick_poly' : 'pick_a',
+      pointA: null,
+      normalA: null,
+      hitPartIdA: undefined,
+      polyPoints: [],
+      polyNormals: [],
+      polyHitPartIds: [],
+      region: null,
+      preselectedPartId: selectedPartId,
+    }));
+  }, [selectedPartId]);
+
+  const handleChangeRegionShapeMode = useCallback((mode: Region3DShapeMode) => {
+    setRegionState((curr) => ({
+      ...curr,
+      shapeMode: mode,
+      phase: mode === 'polygon' ? 'pick_poly' : 'pick_a',
+      pointA: null,
+      normalA: null,
+      hitPartIdA: undefined,
+      polyPoints: [],
+      polyNormals: [],
+      polyHitPartIds: [],
+      region: null,
+    }));
+  }, []);
+
+  const handlePickRegionCorner = useCallback(
+    (
+      worldMm: [number, number, number],
+      worldNormal: [number, number, number] | null,
+      hitPartId?: string
+    ) => {
+      setRegionState((curr) => {
+        if (curr.phase === 'pick_a') {
+          return {
+            ...curr,
+            phase: 'pick_b',
+            pointA: worldMm,
+            normalA: worldNormal,
+            hitPartIdA: hitPartId,
+            region: null,
+          };
+        }
+        if (curr.phase === 'pick_b' && curr.pointA) {
+          const built = buildRegion3DFromCorners(
+            curr.pointA,
+            worldMm,
+            curr.normalA,
+            worldNormal,
+            curr.hitPartIdA,
+            hitPartId
+          );
+          if (!built) {
+            showToast('Zaznaczony obszar jest za mały — wskaż przeciwległy narożnik');
+            return curr;
+          }
+          return {
+            ...curr,
+            phase: 'ready',
+            region: built,
+          };
+        }
+        return curr;
+      });
+    },
+    [showToast]
+  );
+
+  const handlePickRegionPolyVertex = useCallback(
+    (
+      worldMm: [number, number, number],
+      worldNormal: [number, number, number] | null,
+      hitPartId?: string
+    ) => {
+      setRegionState((curr) => {
+        if (curr.phase !== 'pick_poly') return curr;
+        const last = curr.polyPoints[curr.polyPoints.length - 1];
+        if (
+          last &&
+          Math.hypot(worldMm[0] - last[0], worldMm[1] - last[1], worldMm[2] - last[2]) < 5
+        ) {
+          return curr;
+        }
+        return {
+          ...curr,
+          polyPoints: [...curr.polyPoints, worldMm],
+          polyNormals: [...curr.polyNormals, worldNormal],
+          polyHitPartIds: [...curr.polyHitPartIds, hitPartId],
+        };
+      });
+    },
+    []
+  );
+
+  const handleUndoRegionPolyPoint = useCallback(() => {
+    setRegionState((curr) => {
+      if (curr.phase !== 'pick_poly' || curr.polyPoints.length === 0) return curr;
+      return {
+        ...curr,
+        polyPoints: curr.polyPoints.slice(0, -1),
+        polyNormals: curr.polyNormals.slice(0, -1),
+        polyHitPartIds: curr.polyHitPartIds.slice(0, -1),
+      };
+    });
+  }, []);
+
+  const handleCloseRegionPoly = useCallback(() => {
+    setRegionState((curr) => {
+      if (curr.phase !== 'pick_poly') return curr;
+      const built = buildRegion3DFromPolygon(
+        curr.polyPoints,
+        curr.polyNormals,
+        curr.polyHitPartIds
+      );
+      if (!built) {
+        showToast('Obrys wymaga min. 3 punktów na jednej płaszczyźnie');
+        return curr;
+      }
+      return {
+        ...curr,
+        phase: 'ready',
+        region: built,
+      };
+    });
+  }, [showToast]);
+
+  const handleFillRegionWithMaterial = useCallback(
+    (options: {
+      materialId: MaterialId;
+      thicknessMm: number;
+      placement: Region3DPlacement;
+      clearanceMm: number;
+    }) => {
+      if (!regionState.region) return;
+      const newPart = createPartForRegion3D(regionState.region, options);
+      commitProject((prev) => ({
+        ...prev,
+        parts: [...prev.parts, newPart],
+      }));
+      setSelectedFastenerId(null);
+      setSelectedPartId(newPart.id);
+      setSelectedPartIds([newPart.id]);
+      handleCloseRegionSelect();
+      showToast(
+        `Wstawiono „${newPart.name}” (${regionState.region.spanUMm} × ${regionState.region.spanVMm} × ${options.thicknessMm} mm)`
+      );
+    },
+    [commitProject, handleCloseRegionSelect, regionState.region, showToast]
+  );
+
+  const handleFitExistingPartToRegion = useCallback(
+    (
+      partId: string,
+      options: {
+        placement: Region3DPlacement;
+        keepOwnThickness: boolean;
+        thicknessMm: number;
+        clearanceMm: number;
+      }
+    ) => {
+      if (!regionState.region) return;
+      const targetPart = project.parts.find((p) => p.id === partId);
+      if (!targetPart) return;
+      if (targetPart.locked) {
+        showToast('Wybrana formatka jest zablokowana — najpierw ją odblokuj');
+        return;
+      }
+      const res = fitExistingPartToRegion3D(targetPart, regionState.region, options);
+      const movedSet = new Set([partId]);
+      commitProject((prev) => {
+        const nextParts = prev.parts.map((p) =>
+          p.id === partId ? { ...p, ...res.patch } : p
+        );
+        const synced = syncFastenersWithParts(prev.parts, nextParts, prev.fasteners, movedSet);
+        return { ...prev, parts: nextParts, fasteners: synced.fasteners };
+      });
+      setSelectedFastenerId(null);
+      setSelectedPartId(partId);
+      setSelectedPartIds([partId]);
+      handleCloseRegionSelect();
+      showToast(res.message);
+    },
+    [commitProject, handleCloseRegionSelect, project.parts, regionState.region, showToast]
+  );
+
+  const handlePickRegionExistingPart = useCallback(
+    (partId: string) => {
+      const opts = regionState.pickPartOptions ?? {
+        placement: 'front' as Region3DPlacement,
+        keepOwnThickness: true,
+        thicknessMm: 18,
+        clearanceMm: 0,
+      };
+      handleFitExistingPartToRegion(partId, opts);
+    },
+    [handleFitExistingPartToRegion, regionState.pickPartOptions]
+  );
+
+  const handlePunchRegionCutout = useCallback(
+    (
+      targetPartId: string,
+      options: {
+        shape: 'rect' | 'arch';
+        archStyle: ArchCutoutStyle;
+      }
+    ) => {
+      if (!regionState.region) return;
+      const targetPart = project.parts.find((p) => p.id === targetPartId);
+      if (!targetPart) return;
+      if (targetPart.locked) {
+        showToast('Wybrana płyta jest zablokowana — najpierw ją odblokuj');
+        return;
+      }
+      const res = punchCutoutFromRegion3D(targetPart, regionState.region, options);
+      if (!res.patch) {
+        showToast(res.message);
+        return;
+      }
+      commitProject((prev) => ({
+        ...prev,
+        parts: prev.parts.map((p) =>
+          p.id === targetPartId ? { ...p, ...res.patch } : p
+        ),
+      }));
+      setSelectedFastenerId(null);
+      setSelectedPartId(targetPartId);
+      setSelectedPartIds([targetPartId]);
+      handleCloseRegionSelect();
+      showToast(res.message);
+    },
+    [commitProject, handleCloseRegionSelect, project.parts, regionState.region, showToast]
   );
 
   const handleToggleSectionPlane = useCallback(() => {
@@ -3237,6 +3558,15 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
+        if (regionState.phase !== 'idle') {
+          if (regionState.phase === 'pick_part') {
+            setRegionState((curr) => ({ ...curr, phase: 'ready' }));
+          } else {
+            handleCloseRegionSelect();
+            showToast('Anulowano zaznaczanie Obszaru 3D');
+          }
+          return;
+        }
         if (p2pMoveState) {
           setP2PMoveState(null);
           showToast('Anulowano przesuwanie punkt → punkt');
@@ -3433,9 +3763,18 @@ export default function App() {
         case '?':
           setShortcutsOpen((s) => !s);
           break;
+        case 'enter':
+          if (regionState.phase === 'pick_poly' && regionState.polyPoints.length >= 3) {
+            e.preventDefault();
+            handleCloseRegionPoly();
+          }
+          break;
         case 'delete':
         case 'backspace':
-          if (selectedFastenerId) {
+          if (regionState.phase === 'pick_poly') {
+            e.preventDefault();
+            handleUndoRegionPolyPoint();
+          } else if (selectedFastenerId) {
             handleDeleteFastener(selectedFastenerId);
           } else if (selectedPartId) {
             handleDeletePart(selectedPartId);
@@ -3478,6 +3817,11 @@ export default function App() {
     fitPickState,
     p2pMoveState,
     roofTrimPickIds,
+    regionState.phase,
+    regionState.polyPoints.length,
+    handleCloseRegionSelect,
+    handleUndoRegionPolyPoint,
+    handleCloseRegionPoly,
     timberModalOpen,
     clientSharePayload,
     isClientPreviewFromEditor,
@@ -4268,10 +4612,63 @@ export default function App() {
       )}
 
       {/* Subtle Frosted Toast Notification */}
-      {toastMsg && !fitPickState && !p2pMoveState && !roofTrimPickIds && (
+      {toastMsg &&
+        !fitPickState &&
+        !p2pMoveState &&
+        !roofTrimPickIds &&
+        regionState.phase !== 'pick_a' &&
+        regionState.phase !== 'pick_b' &&
+        regionState.phase !== 'pick_poly' &&
+        regionState.phase !== 'pick_part' && (
         <div className="studio-glass animate-studio-pop pointer-events-none fixed top-[62px] left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-zinc-100 whitespace-nowrap max-w-[calc(100vw-24px)] truncate">
           {toastMsg}
         </div>
+      )}
+
+      {/* Interactive 3D Region Selector HUD (2-Corner Rectangle OR Multi-Vertex Polygon -> Fill / Fit / Cutout) */}
+      {!presentationMode && viewMode === '3d' && !anyModalOpen && (
+        <Region3DActionPanel
+          phase={regionState.phase}
+          shapeMode={regionState.shapeMode}
+          pointA={regionState.pointA}
+          polyPoints={regionState.polyPoints}
+          region={regionState.region}
+          parts={project.parts}
+          preselectedPartId={regionState.preselectedPartId}
+          onChangeShapeMode={handleChangeRegionShapeMode}
+          onUndoPolyPoint={handleUndoRegionPolyPoint}
+          onFinishPoly={handleCloseRegionPoly}
+          onResetToPickA={() =>
+            setRegionState((curr) => ({
+              ...curr,
+              phase: curr.shapeMode === 'polygon' ? 'pick_poly' : 'pick_a',
+              pointA: null,
+              normalA: null,
+              hitPartIdA: undefined,
+              polyPoints: [],
+              polyNormals: [],
+              polyHitPartIds: [],
+              region: null,
+            }))
+          }
+          onStartPickExistingPart={(opts) =>
+            setRegionState((curr) => ({
+              ...curr,
+              phase: 'pick_part',
+              pickPartOptions: opts,
+            }))
+          }
+          onCancelPickExistingPart={() =>
+            setRegionState((curr) => ({
+              ...curr,
+              phase: curr.region ? 'ready' : curr.shapeMode === 'polygon' ? 'pick_poly' : 'pick_a',
+            }))
+          }
+          onFillNewMaterial={handleFillRegionWithMaterial}
+          onFitExistingPart={handleFitExistingPartToRegion}
+          onPunchCutout={handlePunchRegionCutout}
+          onClose={handleCloseRegionSelect}
+        />
       )}
 
       {/* Point-to-Point Precision Move Banner (OSNAP A -> B) */}
@@ -4781,6 +5178,16 @@ export default function App() {
           onPickP2PPoint={handlePickP2PPoint}
           roofTrimPickActive={Boolean(roofTrimPickIds)}
           onPickRoofTrimPart={handlePickRoofTrimPart}
+          regionSelectPhase={regionState.phase}
+          regionPointA={regionState.pointA}
+          regionNormalA={regionState.normalA}
+          regionPolyPoints={regionState.polyPoints}
+          regionPolyNormals={regionState.polyNormals}
+          regionSelection={regionState.region}
+          onPickRegionCorner={handlePickRegionCorner}
+          onPickRegionPolyVertex={handlePickRegionPolyVertex}
+          onCloseRegionPoly={handleCloseRegionPoly}
+          onPickRegionExistingPart={handlePickRegionExistingPart}
         />
 
         {/* Direct 3D Wall & Roof Slope Live Inspector Panel */}
@@ -5010,6 +5417,7 @@ export default function App() {
         onMirrorGroupAxis={handleMirrorSelectedGroup}
         onStartP2PMove={handleStartP2PMove}
         onStartRoofTrimPick={handleStartRoofTrimPick}
+        onStartRegionSelect={handleStartRegionSelect}
         onRotate90Y={handleRotate90Y}
         onDropToFloor={handleDropToFloor}
         onAutoFastenPart={(id) => handleAutoFasteners(id)}
@@ -5221,6 +5629,8 @@ export default function App() {
         p2pMoveActive={Boolean(p2pMoveState)}
         onStartP2PMove={handleStartP2PMove}
         onStartRoofTrimPick={handleStartRoofTrimPick}
+        regionSelectActive={regionState.phase !== 'idle'}
+        onStartRegionSelect={handleStartRegionSelect}
         onOpenTimberBuilder={() => setTimberModalOpen(true)}
         onMirrorSelectedGroup={handleMirrorSelectedGroup}
         onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
@@ -5354,6 +5764,7 @@ export default function App() {
         onMirrorGroup={handleMirrorSelectedGroup}
         onStartP2PMove={handleStartP2PMove}
         onStartRoofTrimPick={handleStartRoofTrimPick}
+        onStartRegionSelect={handleStartRegionSelect}
         onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
       />
 

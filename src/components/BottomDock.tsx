@@ -175,6 +175,8 @@ interface BottomDockProps {
   onOpenTimberBuilder?: () => void;
   onMirrorSelectedGroup?: (axis: 'x' | 'z', asDuplicate: boolean) => void;
   onApplyCarpentryJoinery?: (mode: CarpentryJoineryActionMode) => void;
+  regionSelectActive?: boolean;
+  onStartRegionSelect?: () => void;
 }
 
 const QUICK_INFILL_MATERIALS: Array<{ id: MaterialId; label: string }> = [
@@ -306,6 +308,8 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onOpenTimberBuilder,
   onMirrorSelectedGroup,
   onApplyCarpentryJoinery,
+  regionSelectActive = false,
+  onStartRegionSelect,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
@@ -947,6 +951,19 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   </div>
                   {fitPickerOpen && canFitToSpace && (
                     <div className="flex items-center gap-1 overflow-x-auto cad-scroll pt-0.5">
+                      {onStartRegionSelect && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onStartRegionSelect();
+                            setFitPickerOpen(false);
+                          }}
+                          className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-zinc-950 active:bg-emerald-400 whitespace-nowrap shrink-0"
+                        >
+                          <Square className="h-3 w-3" />
+                          <span>Obszar 3D (A→B)</span>
+                        </button>
+                      )}
                       {onStartFitTargetPick && (
                         <button
                           type="button"
@@ -954,7 +971,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                             onStartFitTargetPick('surface_cover');
                             setFitPickerOpen(false);
                           }}
-                          className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-zinc-950 active:bg-emerald-400 whitespace-nowrap shrink-0"
+                          className="flex items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-950/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
                         >
                           <Crosshair className="h-3 w-3" />
                           <span>Wskaż cel w 3D</span>
@@ -1143,6 +1160,23 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         >
                           <Hammer className="h-4 w-4 text-amber-400" />
                           <span>Kreator konstrukcji i dachu 3D</span>
+                        </button>
+                      )}
+                      {onStartRegionSelect && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileMenuOpen(false);
+                            onStartRegionSelect();
+                          }}
+                          className={`col-span-2 flex min-h-[46px] items-center justify-center gap-2 rounded-xl border px-3 text-xs font-semibold ${
+                            regionSelectActive
+                              ? 'border-emerald-300 bg-emerald-500 text-zinc-950'
+                              : 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 active:bg-emerald-500/30'
+                          }`}
+                        >
+                          <Square className="h-4 w-4 shrink-0" />
+                          <span>Obszar 3D — wypełnij / dopasuj / wytnij</span>
                         </button>
                       )}
                     </div>
@@ -2076,12 +2110,27 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   </button>
                 ) : selectedPartName && tool !== 'screw' ? (
                   <>
+                    {onStartRegionSelect && (
+                      <button
+                        type="button"
+                        onClick={onStartRegionSelect}
+                        title="Zaznacz 2 narożniki A→B obszaru 3D, aby wypełnić materiałem, dopasować tę formatkę lub wyciąć otwór"
+                        className={`flex h-7 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                          regionSelectActive
+                            ? 'bg-emerald-400 text-zinc-950'
+                            : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+                        }`}
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                        <span>Obszar 3D</span>
+                      </button>
+                    )}
                     {canFitToSpace && onStartFitTargetPick && (
                       <button
                         type="button"
                         onClick={() => onStartFitTargetPick('surface_cover')}
                         title="Kliknij dowolną ścianę, ramę lub element w 3D, aby dopasować tam zaznaczony obiekt"
-                        className="flex h-7 items-center gap-1 rounded-lg bg-emerald-500 px-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 whitespace-nowrap cursor-pointer transition-colors"
+                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
                       >
                         <Crosshair className="h-3.5 w-3.5" />
                         <span>Dopasuj do...</span>
@@ -2366,6 +2415,22 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 >
                   <Scissors className="h-3.5 w-3.5" />
                   <span>Przekrój</span>
+                </button>
+              )}
+
+              {onStartRegionSelect && (
+                <button
+                  type="button"
+                  onClick={onStartRegionSelect}
+                  className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    regionSelectActive
+                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                      : 'text-emerald-300 hover:bg-emerald-500/15'
+                  }`}
+                  title="Zaznacz obszar 3D (narożnik A → B), aby wypełnić materiałem, dopasować formatkę lub wyciąć otwór"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  <span>Obszar 3D</span>
                 </button>
               )}
 

@@ -41,6 +41,7 @@ interface ContextMenuProps {
   onMirrorGroupAxis?: (axis: 'x' | 'z', asDuplicate: boolean) => void;
   onStartP2PMove?: () => void;
   onStartRoofTrimPick?: () => void;
+  onStartRegionSelect?: () => void;
   onRotate90Y: (partId: string) => void;
   onDropToFloor: (partId: string) => void;
   onAutoFastenPart: (partId: string) => void;
@@ -74,6 +75,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onMirrorGroupAxis,
   onStartP2PMove,
   onStartRoofTrimPick,
+  onStartRegionSelect,
   onRotate90Y,
   onDropToFloor,
   onAutoFastenPart,
@@ -228,6 +230,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               <span className="flex items-center gap-2 text-sky-300">
                 <Crosshair className="h-3.5 w-3.5 text-sky-400" />
                 Przesuń punkt→punkt (CAD)
+              </span>
+            </button>
+          )}
+          {onStartRegionSelect && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onStartRegionSelect();
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2 text-emerald-300">
+                <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+                Zaznacz obszar 3D (wypełnij / dopasuj)
               </span>
             </button>
           )}
@@ -441,6 +458,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               Rysuj własny kształt 2D
             </span>
           </button>
+          {onStartRegionSelect && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onStartRegionSelect();
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2 text-emerald-300">
+                <Crosshair className="h-3.5 w-3.5 text-emerald-400" />
+                Zaznacz obszar 3D (wypełnij / dopasuj)
+              </span>
+            </button>
+          )}
           <div className="my-1 h-px bg-zinc-800" />
           <button
             type="button"

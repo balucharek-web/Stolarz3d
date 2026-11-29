@@ -1,12 +1,17 @@
 import * as THREE from 'three';
 import {
   SCREW_MAP,
+  type ArchCutoutStyle,
+  type CutoutOpenEdge,
   type Fastener,
   type FitTargetMode,
   type FitTargetScope,
   type FurniturePart,
   type HandleSide,
   type MaterialId,
+  type PartCutout,
+  type Region3DPlacement,
+  type Region3DSelection,
   type RoomConfig,
 } from '../types/furniture';
 import {
@@ -5110,5 +5115,684 @@ export function applyCarpentryJoinery(
     message: `Dodano złącze ciesielskie: ${connectorLabels[mode]} (uwzględnione w kosztorysie).`,
   };
 }
+
+// ============================================================================
+// INTERACTIVE 3D REGION SELECTOR -> FILL / FIT EXISTING BOARD / PUNCH OPENING
+// ============================================================================
+
+/**
+ * Infers an exact planar 3D region from two user-picked OSNAP corners (A and B)
+ * along with the clicked surface normals.
+ */
+export function buildRegion3DFromCorners(
+  pointA: [number, number, number],
+  pointB: [number, number, number],
+  normalA?: [number, number, number] | null,
+  normalB?: [number, number, number] | null,
+  hitPartIdA?: string,
+  hitPartIdB?: string
+): Region3DSelection | null {
+  const minX = Math.min(pointA[0], pointB[0]);
+  const maxX = Math.max(pointA[0], pointB[0]);
+  const minY = Math.min(pointA[1], pointB[1]);
+  const maxY = Math.max(pointA[1], pointB[1]);
+  const minZ = Math.min(pointA[2], pointB[2]);
+  const maxZ = Math.max(pointA[2], pointB[2]);
+
+  const dx = Math.round((maxX - minX) * 10) / 10;
+  const dy = Math.round((maxY - minY) * 10) / 10;
+  const dz = Math.round((maxZ - minZ) * 10) / 10;
+
+  // Determine dominant face normal from clicked corners (for smart tie-breaking)
+  const nRef = normalA ?? normalB ?? [0, 0, 1];
+  const anx = Math.abs(nRef[0]);
+  const any = Math.abs(nRef[1]);
+  const anz = Math.abs(nRef[2]);
+  const dominantNormalAxis: AxisKey =
+    anz >= anx && anz >= any ? 'z' : anx >= any ? 'x' : 'y';
+
+  // Pick the thin/normal axis: smallest delta, with a preference for dominantNormalAxis when close
+  let planeAxis: AxisKey;
+  const minDelta = Math.min(dx, dy, dz);
+  const deltaFor = (ax: AxisKey) => (ax === 'x' ? dx : ax === 'y' ? dy : dz);
+  if (deltaFor(dominantNormalAxis) <= minDelta + 15 && deltaFor(dominantNormalAxis) < 160) {
+    planeAxis = dominantNormalAxis;
+  } else if (dz <= dx && dz <= dy) {
+    planeAxis = 'z';
+  } else if (dx <= dy && dx <= dz) {
+    planeAxis = 'x';
+  } else {
+    planeAxis = 'y';
+  }
+
+  const spanUMm =
+    planeAxis === 'z' ? Math.round(dx) : planeAxis === 'x' ? Math.round(dz) : Math.round(dx);
+  const spanVMm =
+    planeAxis === 'z' ? Math.round(dy) : planeAxis === 'x' ? Math.round(dy) : Math.round(dz);
+  const depthSpanMm = Math.round(deltaFor(planeAxis));
+
+  if (spanUMm < 12 || spanVMm < 12) {
+    return null;
+  }
+
+  const rawSign =
+    planeAxis === 'x' ? nRef[0] : planeAxis === 'y' ? nRef[1] : nRef[2];
+  const outwardSign: 1 | -1 = rawSign < -0.15 ? -1 : 1;
+
+  return {
+    mode: 'rect',
+    pointA,
+    pointB,
+    areaM2: Math.round(((spanUMm * spanVMm) / 1_000_000) * 1000) / 1000,
+    planeAxis,
+    outwardSign,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    spanUMm,
+    spanVMm,
+    depthSpanMm,
+    hitPartIdA,
+    hitPartIdB,
+  };
+}
+
+function ensurePolygonCCW(pts: [number, number][]): [number, number][] {
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    area2 += x1 * y2 - x2 * y1;
+  }
+  return area2 < 0 ? [...pts].reverse() : pts;
+}
+
+/**
+ * Infers an exact planar 3D polygon region from N (>= 3) snapped 3D vertices
+ * (supports U-shapes / Π-shapes around doorways, L-shapes, notched panels, and gable triangles).
+ */
+export function buildRegion3DFromPolygon(
+  rawPointsMm: [number, number, number][],
+  normals?: ([number, number, number] | null)[],
+  hitPartIds?: (string | undefined)[]
+): Region3DSelection | null {
+  if (rawPointsMm.length < 3) return null;
+
+  // Deduplicate near-identical consecutive points (< 4 mm)
+  const pts: [number, number, number][] = [];
+  for (const p of rawPointsMm) {
+    const prev = pts[pts.length - 1];
+    if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]) < 4) {
+      continue;
+    }
+    pts.push(p);
+  }
+  if (pts.length >= 2) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1], first[2] - last[2]) < 4) {
+      pts.pop();
+    }
+  }
+  if (pts.length < 3) return null;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const [x, y, z] of pts) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+
+  const dx = Math.round((maxX - minX) * 10) / 10;
+  const dy = Math.round((maxY - minY) * 10) / 10;
+  const dz = Math.round((maxZ - minZ) * 10) / 10;
+
+  // Average available normals to infer preferred face orientation
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+  if (normals) {
+    for (const n of normals) {
+      if (!n) continue;
+      nx += n[0];
+      ny += n[1];
+      nz += n[2];
+    }
+  }
+  const nLen = Math.hypot(nx, ny, nz);
+  const nRef: [number, number, number] =
+    nLen > 0.05 ? [nx / nLen, ny / nLen, nz / nLen] : [0, 0, 1];
+
+  const anx = Math.abs(nRef[0]);
+  const any = Math.abs(nRef[1]);
+  const anz = Math.abs(nRef[2]);
+  const dominantNormalAxis: AxisKey =
+    anz >= anx && anz >= any ? 'z' : anx >= any ? 'x' : 'y';
+
+  const deltaFor = (ax: AxisKey) => (ax === 'x' ? dx : ax === 'y' ? dy : dz);
+  const minDelta = Math.min(dx, dy, dz);
+
+  let planeAxis: AxisKey;
+  if (deltaFor(dominantNormalAxis) <= minDelta + 20 && deltaFor(dominantNormalAxis) < 160) {
+    planeAxis = dominantNormalAxis;
+  } else if (dz <= dx && dz <= dy) {
+    planeAxis = 'z';
+  } else if (dx <= dy && dx <= dz) {
+    planeAxis = 'x';
+  } else {
+    planeAxis = 'y';
+  }
+
+  const spanUMm =
+    planeAxis === 'z' ? Math.round(dx) : planeAxis === 'x' ? Math.round(dz) : Math.round(dx);
+  const spanVMm =
+    planeAxis === 'z' ? Math.round(dy) : planeAxis === 'x' ? Math.round(dy) : Math.round(dz);
+  const depthSpanMm = Math.round(deltaFor(planeAxis));
+
+  if (spanUMm < 12 || spanVMm < 12) return null;
+
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const cz = (minZ + maxZ) / 2;
+
+  // Project 3D points to local 2D coordinates matching geometry.ts customPolygon rotation convention:
+  // - planeAxis 'z' (rot [0, 0, 0]): local X = wx - cx, local Y = wy - cy
+  // - planeAxis 'x' (rot [0, 90, 0]): local X = -(wz - cz), local Y = wy - cy
+  // - planeAxis 'y' (rot [-90, 0, 0]): local X = wx - cx, local Y = -(wz - cz)
+  const raw2D: [number, number][] = pts.map(([wx, wy, wz]) => {
+    if (planeAxis === 'z') {
+      return [Math.round((wx - cx) * 10) / 10, Math.round((wy - cy) * 10) / 10];
+    }
+    if (planeAxis === 'x') {
+      return [Math.round(-(wz - cz) * 10) / 10, Math.round((wy - cy) * 10) / 10];
+    }
+    return [Math.round((wx - cx) * 10) / 10, Math.round(-(wz - cz) * 10) / 10];
+  });
+
+  // Remove consecutive duplicate 2D points after projection
+  const clean2D: [number, number][] = [];
+  for (const pt of raw2D) {
+    const prev = clean2D[clean2D.length - 1];
+    if (prev && Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) < 3) continue;
+    clean2D.push(pt);
+  }
+  if (clean2D.length >= 2) {
+    const first = clean2D[0];
+    const last = clean2D[clean2D.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 3) {
+      clean2D.pop();
+    }
+  }
+  if (clean2D.length < 3) return null;
+
+  let area2 = 0;
+  for (let i = 0; i < clean2D.length; i++) {
+    const [x1, y1] = clean2D[i];
+    const [x2, y2] = clean2D[(i + 1) % clean2D.length];
+    area2 += x1 * y2 - x2 * y1;
+  }
+  const areaMm2 = Math.abs(area2) * 0.5;
+  if (areaMm2 < 150) return null;
+
+  const rawSign =
+    planeAxis === 'x' ? nRef[0] : planeAxis === 'y' ? nRef[1] : nRef[2];
+  const outwardSign: 1 | -1 = rawSign < -0.15 ? -1 : 1;
+
+  const validHits = (hitPartIds ?? []).filter((id): id is string => Boolean(id));
+
+  return {
+    mode: 'polygon',
+    pointA: pts[0],
+    pointB: pts[pts.length - 1],
+    polygonPointsMm: pts,
+    polygon2DMm: clean2D,
+    areaM2: Math.round((areaMm2 / 1_000_000) * 1000) / 1000,
+    planeAxis,
+    outwardSign,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    spanUMm,
+    spanVMm,
+    depthSpanMm,
+    hitPartIdA: validHits[0],
+    hitPartIdB: validHits[validHits.length - 1],
+  };
+}
+
+function computeRegionWorldPlacement(
+  region: Region3DSelection,
+  thicknessMm: number,
+  placement: Region3DPlacement,
+  clearanceMm = 0
+): {
+  worldW: number;
+  worldH: number;
+  worldD: number;
+  position: [number, number, number];
+} {
+  const clear = Math.max(0, Math.min(20, clearanceMm));
+  const t = Math.max(4, Math.round(thicknessMm));
+  const cx = (region.minX + region.maxX) / 2;
+  const cy = (region.minY + region.maxY) / 2;
+  const cz = (region.minZ + region.maxZ) / 2;
+
+  const spanX = Math.max(12, Math.round(region.maxX - region.minX - clear * 2));
+  const spanY = Math.max(12, Math.round(region.maxY - region.minY - clear * 2));
+  const spanZ = Math.max(12, Math.round(region.maxZ - region.minZ - clear * 2));
+
+  let worldW = spanX;
+  let worldH = spanY;
+  let worldD = spanZ;
+  let px = cx;
+  let py = cy;
+  let pz = cz;
+
+  const sign =
+    placement === 'front'
+      ? region.outwardSign
+      : placement === 'back'
+        ? ((region.outwardSign === 1 ? -1 : 1) as 1 | -1)
+        : 0;
+
+  if (region.planeAxis === 'z') {
+    worldD = t;
+    if (sign > 0) pz = region.maxZ + t / 2;
+    else if (sign < 0) pz = region.minZ - t / 2;
+    else pz = cz;
+  } else if (region.planeAxis === 'x') {
+    worldW = t;
+    if (sign > 0) px = region.maxX + t / 2;
+    else if (sign < 0) px = region.minX - t / 2;
+    else px = cx;
+  } else {
+    worldH = t;
+    if (sign > 0) py = region.maxY + t / 2;
+    else if (sign < 0) py = region.minY - t / 2;
+    else py = cy;
+  }
+
+  py = Math.max(worldH / 2, py);
+  return {
+    worldW,
+    worldH,
+    worldD,
+    position: [
+      Math.round(px * 10) / 10,
+      Math.round(py * 10) / 10,
+      Math.round(pz * 10) / 10,
+    ],
+  };
+}
+
+function buildPolygonCustomLayout(
+  region: Region3DSelection,
+  thicknessMm: number,
+  placement: Region3DPlacement,
+  clearanceMm = 0
+): {
+  width: number;
+  height: number;
+  depth: number;
+  position: [number, number, number];
+  rotation: [number, number, number];
+  customPolygon: [number, number][];
+} {
+  const t = Math.max(4, Math.round(thicknessMm));
+  const { worldW, worldH, worldD, position } = computeRegionWorldPlacement(
+    region,
+    t,
+    placement,
+    clearanceMm
+  );
+  const ccw = ensurePolygonCCW(region.polygon2DMm ?? []);
+
+  if (region.planeAxis === 'z') {
+    return {
+      width: worldW,
+      height: worldH,
+      depth: t,
+      position,
+      rotation: [0, 0, 0],
+      customPolygon: ccw,
+    };
+  }
+  if (region.planeAxis === 'x') {
+    return {
+      width: worldD,
+      height: worldH,
+      depth: t,
+      position,
+      rotation: [0, 90, 0],
+      customPolygon: ccw,
+    };
+  }
+  return {
+    width: worldW,
+    height: worldD,
+    depth: t,
+    position,
+    rotation: [-90, 0, 0],
+    customPolygon: ccw,
+  };
+}
+
+/**
+ * Creates a brand-new board/insulation panel sized and positioned cleanly for a selected 3D region
+ * (supports both standard 2-corner rectangles and arbitrary multi-vertex custom polygons).
+ */
+export function createPartForRegion3D(
+  region: Region3DSelection,
+  options: {
+    materialId: MaterialId;
+    thicknessMm: number;
+    placement: Region3DPlacement;
+    clearanceMm?: number;
+    name?: string;
+  }
+): FurniturePart {
+  const labelPrefix =
+    options.materialId === 'styrofoam_eps'
+      ? 'Styropian'
+      : options.materialId === 'mineral_wool'
+        ? 'Wełna'
+        : options.materialId === 'glass_clear'
+          ? 'Szyba'
+          : 'Formatka';
+
+  if (region.mode === 'polygon' && region.polygon2DMm && region.polygon2DMm.length >= 3) {
+    const layout = buildPolygonCustomLayout(
+      region,
+      options.thicknessMm,
+      options.placement,
+      options.clearanceMm ?? 0
+    );
+    return {
+      id: `reg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name:
+        options.name?.trim() ||
+        `${labelPrefix} obrys ${region.spanUMm}×${region.spanVMm}`,
+      kind: 'custom',
+      customPolygon: layout.customPolygon,
+      materialId: options.materialId,
+      width: layout.width,
+      height: layout.height,
+      depth: layout.depth,
+      position: layout.position,
+      rotation: layout.rotation,
+    };
+  }
+
+  const { worldW, worldH, worldD, position } = computeRegionWorldPlacement(
+    region,
+    options.thicknessMm,
+    options.placement,
+    options.clearanceMm ?? 0
+  );
+
+  return {
+    id: `reg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: options.name?.trim() || `${labelPrefix} ${region.spanUMm}×${region.spanVMm}`,
+    kind: 'panel',
+    materialId: options.materialId,
+    width: worldW,
+    height: worldH,
+    depth: worldD,
+    position,
+    rotation: [0, 0, 0],
+  };
+}
+
+/**
+ * Teleports, orients, and resizes (or reshapes into an exact custom polygon) an existing board
+ * cleanly into a selected 3D region.
+ */
+export function fitExistingPartToRegion3D(
+  part: FurniturePart,
+  region: Region3DSelection,
+  options: {
+    placement: Region3DPlacement;
+    keepOwnThickness: boolean;
+    thicknessMm?: number;
+    clearanceMm?: number;
+  }
+): { patch: Partial<FurniturePart>; message: string } {
+  const ownThin = Math.max(4, Math.round(Math.min(part.width, part.height, part.depth)));
+  const resolvedThickness = options.keepOwnThickness
+    ? ownThin
+    : Math.max(4, Math.round(options.thicknessMm ?? ownThin));
+
+  if (region.mode === 'polygon' && region.polygon2DMm && region.polygon2DMm.length >= 3) {
+    const layout = buildPolygonCustomLayout(
+      region,
+      resolvedThickness,
+      options.placement,
+      options.clearanceMm ?? 0
+    );
+    return {
+      patch: {
+        kind: 'custom',
+        customPolygon: layout.customPolygon,
+        cutouts: undefined,
+        width: layout.width,
+        height: layout.height,
+        depth: layout.depth,
+        rotation: layout.rotation,
+        position: layout.position,
+      },
+      message: `Dopasowano „${part.name}” do wielokąta ${region.polygon2DMm.length}-pkt (${region.spanUMm} × ${region.spanVMm} mm, grub. ${resolvedThickness} mm).`,
+    };
+  }
+
+  const { worldW, worldH, worldD, position } = computeRegionWorldPlacement(
+    region,
+    resolvedThickness,
+    options.placement,
+    options.clearanceMm ?? 0
+  );
+  const oriented = buildOrientedBoardDimsAndRot(part, worldW, worldH, worldD, region.planeAxis);
+
+  return {
+    patch: {
+      width: oriented.width,
+      height: oriented.height,
+      depth: oriented.depth,
+      rotation: oriented.rotation,
+      position,
+    },
+    message: `Dopasowano „${part.name}” do obszaru ${region.spanUMm} × ${region.spanVMm} mm (grub. ${resolvedThickness} mm).`,
+  };
+}
+
+/**
+ * Finds boards/panels that overlap the selected 3D region (candidates for punching a doorway/window cutout).
+ */
+export function findBoardsOverlappingRegion3D(
+  region: Region3DSelection,
+  allParts: FurniturePart[]
+): FurniturePart[] {
+  const pad = 45;
+  const rMinX = region.minX - pad;
+  const rMaxX = region.maxX + pad;
+  const rMinY = region.minY - pad;
+  const rMaxY = region.maxY + pad;
+  const rMinZ = region.minZ - pad;
+  const rMaxZ = region.maxZ + pad;
+
+  const candidates = allParts.filter((p) => {
+    if (p.hidden || p.kind === 'appliance' || p.hardwareTag === 'timber_connector') return false;
+    if (p.kind === 'custom' || p.kind === 'sloped') return false;
+    const b = getPartWorldBox(p);
+    if (b.maxX < rMinX || b.minX > rMaxX) return false;
+    if (b.maxY < rMinY || b.minY > rMaxY) return false;
+    if (b.maxZ < rMinZ || b.minZ > rMaxZ) return false;
+    // Prefer boards whose thin axis matches the region's planeAxis and are larger than the cutout
+    const sx = b.maxX - b.minX;
+    const sy = b.maxY - b.minY;
+    const sz = b.maxZ - b.minZ;
+    const thin = Math.min(sx, sy, sz);
+    const maxSpan = Math.max(sx, sy, sz);
+    return thin <= 90 && maxSpan >= Math.min(region.spanUMm, region.spanVMm) * 0.8;
+  });
+
+  // Sort by hitPartId match first, then by largest planar overlap area
+  return candidates.sort((a, b) => {
+    const aHit = a.id === region.hitPartIdA || a.id === region.hitPartIdB ? 1 : 0;
+    const bHit = b.id === region.hitPartIdA || b.id === region.hitPartIdB ? 1 : 0;
+    if (aHit !== bHit) return bHit - aHit;
+    const boxA = getPartWorldBox(a);
+    const boxB = getPartWorldBox(b);
+    const areaA = (boxA.maxX - boxA.minX) * (boxA.maxY - boxA.minY) + (boxA.maxZ - boxA.minZ) * (boxA.maxY - boxA.minY);
+    const areaB = (boxB.maxX - boxB.minX) * (boxB.maxY - boxB.minY) + (boxB.maxZ - boxB.minZ) * (boxB.maxY - boxB.minY);
+    return areaB - areaA;
+  });
+}
+
+/**
+ * Punches an exact rectangular or arched opening cutout into `targetPart` matching a selected 3D region.
+ * Automatically converts edge-touching regions (e.g. doorway reaching floor) into an open-edge cutout!
+ */
+export function punchCutoutFromRegion3D(
+  targetPart: FurniturePart,
+  region: Region3DSelection,
+  options: {
+    shape: 'rect' | 'arch';
+    archStyle?: ArchCutoutStyle;
+  }
+): { patch: Partial<FurniturePart> | null; message: string } {
+  if (targetPart.kind === 'custom' || targetPart.kind === 'sloped') {
+    return {
+      patch: null,
+      message: 'Wycinanie otworów z obszaru 3D obsługuje standardowe płyty i ścianki.',
+    };
+  }
+
+  // Transform all 8 corners of the region into targetPart's local space (in mm)
+  const qInv = getPartQuaternion(targetPart).invert();
+  const center = new THREE.Vector3(
+    targetPart.position[0],
+    targetPart.position[1],
+    targetPart.position[2]
+  );
+
+  const corners: [number, number, number][] = [
+    [region.minX, region.minY, region.minZ],
+    [region.maxX, region.minY, region.minZ],
+    [region.minX, region.maxY, region.minZ],
+    [region.maxX, region.maxY, region.minZ],
+    [region.minX, region.minY, region.maxZ],
+    [region.maxX, region.minY, region.maxZ],
+    [region.minX, region.maxY, region.maxZ],
+    [region.maxX, region.maxY, region.maxZ],
+  ];
+
+  // Determine targetPart's local thin axis & shape-space mapping (matches geometry.ts exactly)
+  const w = targetPart.width;
+  const h = targetPart.height;
+  const d = targetPart.depth;
+  const thinAxis: AxisKey =
+    h <= w && h <= d ? 'y' : w < h && w < d ? 'x' : 'z';
+
+  const faceW = thinAxis === 'z' ? w : thinAxis === 'y' ? w : d;
+  const faceH = thinAxis === 'z' ? h : thinAxis === 'y' ? d : h;
+
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+
+  for (const [cx, cy, cz] of corners) {
+    const local = new THREE.Vector3(cx, cy, cz).sub(center).applyQuaternion(qInv);
+    const u = thinAxis === 'z' ? local.x : thinAxis === 'y' ? local.x : -local.z;
+    const v = thinAxis === 'z' ? local.y : thinAxis === 'y' ? -local.z : local.y;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+
+  const halfW = faceW / 2;
+  const halfH = faceH / 2;
+  const cMinU = Math.max(-halfW, minU);
+  const cMaxU = Math.min(halfW, maxU);
+  const cMinV = Math.max(-halfH, minV);
+  const cMaxV = Math.min(halfH, maxV);
+
+  const cutW = Math.round(cMaxU - cMinU);
+  const cutH = Math.round(cMaxV - cMinV);
+
+  if (cutW < 20 || cutH < 20) {
+    return {
+      patch: null,
+      message: `Zaznaczony obszar nie przecina powierzchni płyty „${targetPart.name}”.`,
+    };
+  }
+
+  // Auto-detect if the opening touches one of the board's outer edges (e.g. doorway from bottom)
+  const edgeTol = 25;
+  let openEdge: CutoutOpenEdge = 'none';
+  if (cMinV <= -halfH + edgeTol && cMaxV < halfH - 12) {
+    openEdge = 'bottom';
+  } else if (cMaxV >= halfH - edgeTol && cMinV > -halfH + 12) {
+    openEdge = 'top';
+  } else if (cMinU <= -halfW + edgeTol && cMaxU < halfW - 12) {
+    openEdge = 'left';
+  } else if (cMaxU >= halfW - edgeTol && cMinU > -halfW + 12) {
+    openEdge = 'right';
+  }
+
+  const resolvedCutH = openEdge === 'bottom' ? Math.round(cMaxV - -halfH) : openEdge === 'top' ? Math.round(halfH - cMinV) : cutH;
+  const resolvedCutW = openEdge === 'left' ? Math.round(cMaxU - -halfW) : openEdge === 'right' ? Math.round(halfW - cMinU) : cutW;
+  const xMm = Math.round((cMinU + cMaxU) / 2);
+  const yMm = Math.round((cMinV + cMaxV) / 2);
+
+  const style: ArchCutoutStyle = options.archStyle ?? 'semicircle';
+  const suggestedRise =
+    style === 'semicircle'
+      ? Math.round(resolvedCutW / 2)
+      : style === 'segmental'
+        ? Math.round(resolvedCutW * 0.24)
+        : style === 'gothic'
+          ? Math.round(resolvedCutW * 0.58)
+          : Math.round(resolvedCutW * 0.34);
+
+  const cutout: PartCutout = {
+    id: `cut_reg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    shape: options.shape,
+    xMm,
+    yMm,
+    widthMm: Math.max(20, Math.min(faceW - 8, resolvedCutW)),
+    heightMm: Math.max(20, Math.min(faceH - 8, resolvedCutH)),
+    archStyle: options.shape === 'arch' ? style : undefined,
+    archRiseMm:
+      options.shape === 'arch'
+        ? Math.min(Math.max(20, resolvedCutH - 10), Math.max(20, suggestedRise))
+        : undefined,
+    openEdge: openEdge !== 'none' ? openEdge : undefined,
+    label: options.shape === 'arch' ? 'Wejście łukowe (Obszar 3D)' : 'Otwór (Obszar 3D)',
+  };
+
+  return {
+    patch: {
+      cutouts: [...(targetPart.cutouts ?? []), cutout],
+    },
+    message: `Wycięto ${options.shape === 'arch' ? 'łuk' : 'otwór'} ${cutout.widthMm} × ${cutout.heightMm} mm w płycie „${targetPart.name}”.`,
+  };
+}
+
 
 

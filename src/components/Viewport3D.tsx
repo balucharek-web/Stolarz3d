@@ -16,6 +16,7 @@ import {
   Fastener,
   FurniturePart,
   MeasureSegment,
+  Region3DSelection,
   RoomConfig,
   SceneBackdropTheme,
   ScrewType,
@@ -35,6 +36,8 @@ import {
 } from '../engine/geometry';
 import type { AssemblyPlan } from '../engine/assembly';
 import {
+  buildRegion3DFromCorners,
+  buildRegion3DFromPolygon,
   evaluateScrewPlacement,
   getPartQuaternion,
   getPartWorldBox,
@@ -151,6 +154,24 @@ interface Viewport3DProps {
   onPickP2PPoint?: (worldMm: [number, number, number]) => void;
   roofTrimPickActive?: boolean;
   onPickRoofTrimPart?: (roofPartId: string) => void;
+  regionSelectPhase?: 'idle' | 'pick_a' | 'pick_b' | 'pick_poly' | 'ready' | 'pick_part';
+  regionPointA?: [number, number, number] | null;
+  regionNormalA?: [number, number, number] | null;
+  regionPolyPoints?: [number, number, number][];
+  regionPolyNormals?: ([number, number, number] | null)[];
+  regionSelection?: Region3DSelection | null;
+  onPickRegionCorner?: (
+    pointMm: [number, number, number],
+    normal: [number, number, number],
+    hitPartId?: string
+  ) => void;
+  onPickRegionPolyVertex?: (
+    pointMm: [number, number, number],
+    normal: [number, number, number],
+    hitPartId?: string
+  ) => void;
+  onCloseRegionPoly?: () => void;
+  onPickRegionExistingPart?: (partId: string) => void;
 }
 
 const _vec3A = new THREE.Vector3();
@@ -312,6 +333,333 @@ interface MeasureSnapPick {
   kind: MeasureSnapKind;
   label: string;
   colorHex: string;
+  worldNormal?: [number, number, number];
+  hitPartId?: string;
+}
+
+function buildRegion3DPreviewGroup(
+  region: Region3DSelection | null,
+  pointA?: [number, number, number] | null
+): THREE.Group {
+  const g = new THREE.Group();
+  if (!region) {
+    if (pointA) g.add(buildSnapReticle(pointA, '#10B981', 'corner'));
+    return g;
+  }
+
+  const cx = ((region.minX + region.maxX) / 2) * MM_TO_M;
+  const cy = ((region.minY + region.maxY) / 2) * MM_TO_M;
+  const cz = ((region.minZ + region.maxZ) / 2) * MM_TO_M;
+  const sx = Math.max(0.008, (region.maxX - region.minX) * MM_TO_M);
+  const sy = Math.max(0.008, (region.maxY - region.minY) * MM_TO_M);
+  const sz = Math.max(0.008, (region.maxZ - region.minZ) * MM_TO_M);
+  const nudge = 0.0025 * region.outwardSign;
+
+  const planePos = new THREE.Vector3(cx, cy, cz);
+  if (region.planeAxis === 'z') {
+    planePos.z =
+      region.outwardSign > 0
+        ? region.maxZ * MM_TO_M + Math.abs(nudge)
+        : region.minZ * MM_TO_M - Math.abs(nudge);
+  } else if (region.planeAxis === 'x') {
+    planePos.x =
+      region.outwardSign > 0
+        ? region.maxX * MM_TO_M + Math.abs(nudge)
+        : region.minX * MM_TO_M - Math.abs(nudge);
+  } else {
+    planePos.y =
+      region.outwardSign > 0
+        ? region.maxY * MM_TO_M + Math.abs(nudge)
+        : region.minY * MM_TO_M - Math.abs(nudge);
+  }
+
+  const planeMat = new THREE.MeshBasicMaterial({
+    color: '#10B981',
+    transparent: true,
+    opacity: 0.26,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+
+  if (region.mode === 'polygon' && region.polygon2DMm && region.polygon2DMm.length >= 3) {
+    const shape = new THREE.Shape();
+    region.polygon2DMm.forEach(([u, v], idx) => {
+      if (idx === 0) shape.moveTo(u * MM_TO_M, v * MM_TO_M);
+      else shape.lineTo(u * MM_TO_M, v * MM_TO_M);
+    });
+    shape.closePath();
+
+    const shapeGeo = new THREE.ShapeGeometry(shape);
+    if (region.planeAxis === 'x') shapeGeo.rotateY(Math.PI / 2);
+    else if (region.planeAxis === 'y') shapeGeo.rotateX(-Math.PI / 2);
+
+    const mesh = new THREE.Mesh(shapeGeo, planeMat);
+    mesh.position.copy(planePos);
+    mesh.renderOrder = 996;
+    mesh.userData.disposeMaterial = true;
+    g.add(mesh);
+
+    // Crisp outer contour loop + corner dots along exact polygon perimeter
+    const loopPts = region.polygon2DMm.map(([u, v]) => {
+      const um = u * MM_TO_M;
+      const vm = v * MM_TO_M;
+      if (region.planeAxis === 'z') {
+        return new THREE.Vector3(planePos.x + um, planePos.y + vm, planePos.z);
+      }
+      if (region.planeAxis === 'x') {
+        return new THREE.Vector3(planePos.x, planePos.y + vm, planePos.z - um);
+      }
+      return new THREE.Vector3(planePos.x + um, planePos.y, planePos.z - vm);
+    });
+    const loopGeo = new THREE.BufferGeometry().setFromPoints(loopPts);
+    const loopMat = new THREE.LineBasicMaterial({ color: '#34D399', depthTest: false });
+    const loop = new THREE.LineLoop(loopGeo, loopMat);
+    loop.renderOrder = 999;
+    loop.userData.disposeMaterial = true;
+    g.add(loop);
+
+    const dotGeo = new THREE.SphereGeometry(0.011, 10, 8);
+    const dotMat = new THREE.MeshBasicMaterial({ color: '#34D399', depthTest: false });
+    loopPts.forEach((pt) => {
+      const dot = new THREE.Mesh(dotGeo.clone(), dotMat.clone());
+      dot.position.copy(pt);
+      dot.renderOrder = 1000;
+      dot.userData.disposeMaterial = true;
+      g.add(dot);
+    });
+    dotGeo.dispose();
+    dotMat.dispose();
+  } else {
+    if (pointA) g.add(buildSnapReticle(pointA, '#10B981', 'corner'));
+    g.add(buildSnapReticle(region.pointB, '#38BDF8', 'corner'));
+
+    let planeGeo: THREE.PlaneGeometry;
+    if (region.planeAxis === 'z') {
+      planeGeo = new THREE.PlaneGeometry(sx, sy);
+    } else if (region.planeAxis === 'x') {
+      planeGeo = new THREE.PlaneGeometry(sz, sy);
+      planeGeo.rotateY(Math.PI / 2);
+    } else {
+      planeGeo = new THREE.PlaneGeometry(sx, sz);
+      planeGeo.rotateX(-Math.PI / 2);
+    }
+
+    const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+    planeMesh.position.copy(planePos);
+    planeMesh.renderOrder = 996;
+    planeMesh.userData.disposeMaterial = true;
+    g.add(planeMesh);
+
+    const edgesGeo = new THREE.EdgesGeometry(planeGeo);
+    const edgesMat = new THREE.LineBasicMaterial({
+      color: '#34D399',
+      depthTest: false,
+    });
+    const edges = new THREE.LineSegments(edgesGeo, edgesMat);
+    edges.position.copy(planePos);
+    edges.renderOrder = 999;
+    edges.userData.disposeMaterial = true;
+    g.add(edges);
+  }
+
+  // If corners spanned noticeable frame depth, show thin 3D bounding wireframe
+  if (region.depthSpanMm >= 14) {
+    const boxGeo = new THREE.BoxGeometry(sx, sy, sz);
+    const boxEdges = new THREE.EdgesGeometry(boxGeo);
+    boxGeo.dispose();
+    const boxMat = new THREE.LineBasicMaterial({
+      color: '#6EE7B7',
+      transparent: true,
+      opacity: 0.55,
+      depthTest: false,
+    });
+    const boxWire = new THREE.LineSegments(boxEdges, boxMat);
+    boxWire.position.set(cx, cy, cz);
+    boxWire.renderOrder = 997;
+    boxWire.userData.disposeMaterial = true;
+    g.add(boxWire);
+  }
+
+  // Live center dimension label sprite
+  const labelText =
+    region.mode === 'polygon' && region.polygon2DMm
+      ? `${region.spanUMm} × ${region.spanVMm} · ${region.polygon2DMm.length} pkt`
+      : `${region.spanUMm} × ${region.spanVMm} mm`;
+  const sprite = createClearanceSprite(labelText, false);
+  sprite.position.copy(planePos);
+  if (region.planeAxis === 'z') sprite.position.z += 0.016 * region.outwardSign;
+  else if (region.planeAxis === 'x') sprite.position.x += 0.016 * region.outwardSign;
+  else sprite.position.y += 0.026;
+  sprite.scale.set(region.mode === 'polygon' ? 0.28 : 0.24, 0.068, 1);
+  sprite.renderOrder = 1001;
+  g.add(sprite);
+
+  return g;
+}
+
+function buildRegion3DPolyDraftGroup(
+  pointsMm: [number, number, number][],
+  normals: ([number, number, number] | null)[],
+  hoverSnap?: MeasureSnapPick | null
+): THREE.Group {
+  const g = new THREE.Group();
+  const canClose = pointsMm.length >= 3;
+  const firstPt = pointsMm[0];
+  let snappedClose = false;
+  let activeHoverMm = hoverSnap?.pointMm ?? null;
+
+  if (canClose && firstPt && activeHoverMm) {
+    const dToFirst = Math.hypot(
+      activeHoverMm[0] - firstPt[0],
+      activeHoverMm[1] - firstPt[1],
+      activeHoverMm[2] - firstPt[2]
+    );
+    if (dToFirst <= 28) {
+      snappedClose = true;
+      activeHoverMm = firstPt;
+    }
+  }
+
+  // Placed vertex markers (Vertex 0 turns amber when >= 3 vertices so user knows they can click to close)
+  pointsMm.forEach((pt, idx) => {
+    const color = idx === 0 && canClose ? '#F59E0B' : '#10B981';
+    g.add(buildSnapReticle(pt, color, 'corner'));
+  });
+
+  // Live placed polyline
+  if (pointsMm.length >= 2) {
+    const linePts = pointsMm.map(
+      (p) => new THREE.Vector3(p[0] * MM_TO_M, p[1] * MM_TO_M, p[2] * MM_TO_M)
+    );
+    const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+    const lineMat = new THREE.LineBasicMaterial({ color: '#34D399', depthTest: false });
+    const line = new THREE.Line(lineGeo, lineMat);
+    line.renderOrder = 999;
+    line.userData.disposeMaterial = true;
+    g.add(line);
+  }
+
+  // Rubber-band edge from last placed vertex to hover point + live edge length badge
+  if (activeHoverMm) {
+    if (!snappedClose) {
+      g.add(buildSnapReticle(activeHoverMm, '#38BDF8', hoverSnap?.kind ?? 'corner'));
+    }
+    const lastPt = pointsMm[pointsMm.length - 1];
+    if (lastPt) {
+      const segLen = Math.hypot(
+        activeHoverMm[0] - lastPt[0],
+        activeHoverMm[1] - lastPt[1],
+        activeHoverMm[2] - lastPt[2]
+      );
+      const rbGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(lastPt[0] * MM_TO_M, lastPt[1] * MM_TO_M, lastPt[2] * MM_TO_M),
+        new THREE.Vector3(
+          activeHoverMm[0] * MM_TO_M,
+          activeHoverMm[1] * MM_TO_M,
+          activeHoverMm[2] * MM_TO_M
+        ),
+      ]);
+      const rbMat = new THREE.LineDashedMaterial({
+        color: snappedClose ? '#F59E0B' : '#38BDF8',
+        dashSize: 0.022,
+        gapSize: 0.014,
+        depthTest: false,
+      });
+      const rbLine = new THREE.Line(rbGeo, rbMat);
+      rbLine.computeLineDistances();
+      rbLine.renderOrder = 999;
+      rbLine.userData.disposeMaterial = true;
+      g.add(rbLine);
+
+      if (segLen >= 15) {
+        const badge = createClearanceSprite(
+          snappedClose ? 'Zamknij obrys' : `${Math.round(segLen)} mm`,
+          false
+        );
+        badge.position.set(
+          ((lastPt[0] + activeHoverMm[0]) / 2) * MM_TO_M,
+          ((lastPt[1] + activeHoverMm[1]) / 2) * MM_TO_M + 0.02,
+          ((lastPt[2] + activeHoverMm[2]) / 2) * MM_TO_M
+        );
+        badge.scale.set(snappedClose ? 0.22 : 0.17, 0.052, 1);
+        badge.renderOrder = 1001;
+        g.add(badge);
+      }
+    }
+  }
+
+  // Live translucent polygon fill preview as soon as >= 3 vertices are available
+  const candidatePts =
+    activeHoverMm && !snappedClose ? [...pointsMm, activeHoverMm] : pointsMm;
+  const candidateNorms =
+    activeHoverMm && !snappedClose
+      ? [...normals, hoverSnap?.worldNormal ?? null]
+      : normals;
+  if (candidatePts.length >= 3) {
+    const previewReg = buildRegion3DFromPolygon(candidatePts, candidateNorms);
+    if (previewReg && previewReg.polygon2DMm && previewReg.polygon2DMm.length >= 3) {
+      const shape = new THREE.Shape();
+      previewReg.polygon2DMm.forEach(([u, v], idx) => {
+        if (idx === 0) shape.moveTo(u * MM_TO_M, v * MM_TO_M);
+        else shape.lineTo(u * MM_TO_M, v * MM_TO_M);
+      });
+      shape.closePath();
+
+      const fillGeo = new THREE.ShapeGeometry(shape);
+      const cx = ((previewReg.minX + previewReg.maxX) / 2) * MM_TO_M;
+      const cy = ((previewReg.minY + previewReg.maxY) / 2) * MM_TO_M;
+      const cz = ((previewReg.minZ + previewReg.maxZ) / 2) * MM_TO_M;
+      const nudge = 0.002 * previewReg.outwardSign;
+      const fillMesh = new THREE.Mesh(
+        fillGeo,
+        new THREE.MeshBasicMaterial({
+          color: '#10B981',
+          transparent: true,
+          opacity: 0.2,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        })
+      );
+      if (previewReg.planeAxis === 'z') {
+        fillMesh.position.set(
+          cx,
+          cy,
+          previewReg.outwardSign > 0
+            ? previewReg.maxZ * MM_TO_M + Math.abs(nudge)
+            : previewReg.minZ * MM_TO_M - Math.abs(nudge)
+        );
+      } else if (previewReg.planeAxis === 'x') {
+        fillGeo.rotateY(Math.PI / 2);
+        fillMesh.position.set(
+          previewReg.outwardSign > 0
+            ? previewReg.maxX * MM_TO_M + Math.abs(nudge)
+            : previewReg.minX * MM_TO_M - Math.abs(nudge),
+          cy,
+          cz
+        );
+      } else {
+        fillGeo.rotateX(-Math.PI / 2);
+        fillMesh.position.set(
+          cx,
+          previewReg.outwardSign > 0
+            ? previewReg.maxY * MM_TO_M + Math.abs(nudge)
+            : previewReg.minY * MM_TO_M - Math.abs(nudge),
+          cz
+        );
+      }
+      fillMesh.renderOrder = 995;
+      fillMesh.userData.disposeMaterial = true;
+      g.add(fillMesh);
+    }
+  }
+
+  return g;
 }
 
 const BOX_EDGE_INDICES: Array<[number, number]> = [
@@ -772,6 +1120,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       measureRoot: THREE.Group;
       measureLiveRoot: THREE.Group;
       p2pLiveRoot: THREE.Group;
+      regionLiveRoot: THREE.Group;
       sectionFrameRoot: THREE.Group;
       clipPlane: THREE.Plane;
       partNodes: Map<string, THREE.Group>;
@@ -901,6 +1250,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const prevResizeVis = rt.resizeHandlesRoot.visible;
         const prevMeasureLiveVis = rt.measureLiveRoot.visible;
         const prevP2PVis = rt.p2pLiveRoot.visible;
+        const prevRegionVis = rt.regionLiveRoot.visible;
         const prevSectionFrameVis = rt.sectionFrameRoot.visible;
         if (helper) helper.visible = false;
         rt.screwPreview.visible = false;
@@ -909,6 +1259,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.resizeHandlesRoot.visible = false;
         rt.measureLiveRoot.visible = false;
         rt.p2pLiveRoot.visible = false;
+        rt.regionLiveRoot.visible = false;
         rt.sectionFrameRoot.visible = false;
 
         let dataUrl: string | null = null;
@@ -942,6 +1293,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.resizeHandlesRoot.visible = prevResizeVis;
         rt.measureLiveRoot.visible = prevMeasureLiveVis;
         rt.p2pLiveRoot.visible = prevP2PVis;
+        rt.regionLiveRoot.visible = prevRegionVis;
         rt.sectionFrameRoot.visible = prevSectionFrameVis;
         rt.requestRender();
         return dataUrl;
@@ -1164,6 +1516,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       const p2pLiveRoot = new THREE.Group();
       scene.add(p2pLiveRoot);
+
+      const regionLiveRoot = new THREE.Group();
+      scene.add(regionLiveRoot);
 
       const sectionFrameRoot = new THREE.Group();
       scene.add(sectionFrameRoot);
@@ -1652,7 +2007,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             _mat3A.getNormalMatrix(hit0.object.matrixWorld);
             worldNormal = hit0.face.normal.clone().applyMatrix3(_mat3A).normalize();
           }
-          return snapWorldPointToPartOsnap(
+          const snapped = snapWorldPointToPartOsnap(
             hit0.point,
             worldNormal,
             hitPart,
@@ -1662,6 +2017,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             projectMmToScreen,
             pointerLocal
           );
+          return {
+            ...snapped,
+            worldNormal: worldNormal
+              ? [
+                  Number(worldNormal.x.toFixed(3)),
+                  Number(worldNormal.y.toFixed(3)),
+                  Number(worldNormal.z.toFixed(3)),
+                ]
+              : undefined,
+            hitPartId: partId ?? undefined,
+          };
         }
 
         // Raycast room walls/floor/obstacles when present so users can measure room niches & walls accurately
@@ -1675,6 +2041,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           const roomHits = raycaster.intersectObjects(roomMeshes, false);
           if (roomHits.length > 0) {
             const hitPt = roomHits[0].point;
+            let roomNormal: [number, number, number] = [0, 0, 1];
+            if (roomHits[0].face) {
+              _mat3A.getNormalMatrix(roomHits[0].object.matrixWorld);
+              const wn = roomHits[0].face.normal.clone().applyMatrix3(_mat3A).normalize();
+              roomNormal = [
+                Number(wn.x.toFixed(3)),
+                Number(wn.y.toFixed(3)),
+                Number(wn.z.toFixed(3)),
+              ];
+            }
             const room = propsRef.current.room;
             const rawX = hitPt.x * M_TO_MM;
             const rawY = hitPt.y * M_TO_MM;
@@ -1700,12 +2076,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
               kind: 'surface',
               label: 'Ściana pokoju',
               colorHex: '#38BDF8',
+              worldNormal: roomNormal,
             };
           }
         }
 
         if (raycaster.ray.intersectPlane(_floorPlane, _dragHit)) {
-          return snapWorldPointToPartOsnap(
+          const snapped = snapWorldPointToPartOsnap(
             _dragHit,
             null,
             undefined,
@@ -1715,6 +2092,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             projectMmToScreen,
             pointerLocal
           );
+          return {
+            ...snapped,
+            worldNormal: [0, 1, 0],
+          };
         }
         return null;
       };
@@ -1746,6 +2127,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         measureRoot,
         measureLiveRoot,
         p2pLiveRoot,
+        regionLiveRoot,
         sectionFrameRoot,
         clipPlane,
         partNodes,
@@ -2464,6 +2846,55 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           }
         }
 
+        // Live 3D Region Selection OSNAP hover reticle & stretching rectangle OR live multi-vertex polygon
+        const regPhase = propsRef.current.regionSelectPhase;
+        if (regPhase === 'pick_a' || regPhase === 'pick_b' || regPhase === 'pick_poly') {
+          const now = performance.now();
+          if (now - lastMoveRaycast < 24) return;
+          lastMoveRaycast = now;
+
+          const snap = pickMeasureSnap(e.clientX, e.clientY);
+          disposeObjectTree(regionLiveRoot);
+          regionLiveRoot.clear();
+
+          if (regPhase === 'pick_poly') {
+            const polyPts = propsRef.current.regionPolyPoints ?? [];
+            const polyNorms = propsRef.current.regionPolyNormals ?? [];
+            regionLiveRoot.add(buildRegion3DPolyDraftGroup(polyPts, polyNorms, snap));
+          } else {
+            const ptA = propsRef.current.regionPointA;
+            const normA = propsRef.current.regionNormalA;
+            if (regPhase === 'pick_b' && ptA && snap) {
+              const previewRegion = buildRegion3DFromCorners(
+                ptA,
+                snap.pointMm,
+                normA,
+                snap.worldNormal,
+                undefined,
+                snap.hitPartId
+              );
+              regionLiveRoot.add(buildRegion3DPreviewGroup(previewRegion, ptA));
+              if (!previewRegion) {
+                regionLiveRoot.add(buildSnapReticle(snap.pointMm, '#38BDF8', snap.kind));
+              }
+            } else {
+              if (ptA) {
+                regionLiveRoot.add(buildSnapReticle(ptA, '#10B981', 'corner'));
+              }
+              if (snap) {
+                regionLiveRoot.add(buildSnapReticle(snap.pointMm, '#10B981', snap.kind));
+              }
+            }
+          }
+          renderer.domElement.style.cursor = 'crosshair';
+          requestRender();
+          return;
+        }
+        if (regPhase === 'pick_part') {
+          renderer.domElement.style.cursor = 'pointer';
+          return;
+        }
+
         // Live 3D Point-to-Point Move CAD OSNAP hover reticle & rubber-band A->B vector
         if (propsRef.current.p2pMoveActive) {
           const now = performance.now();
@@ -2848,6 +3279,67 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           return null;
         };
 
+        // Interactive 3D Region Selection Pick Mode (Rect A->B, Multi-Vertex Polygon, or Pick Existing Board)
+        const regClickPhase = propsRef.current.regionSelectPhase;
+        if (
+          (regClickPhase === 'pick_a' ||
+            regClickPhase === 'pick_b' ||
+            regClickPhase === 'pick_poly') &&
+          (propsRef.current.onPickRegionCorner || propsRef.current.onPickRegionPolyVertex)
+        ) {
+          const snap = pickMeasureSnap(e.clientX, e.clientY);
+          if (snap) {
+            let normal: [number, number, number] = snap.worldNormal ?? [0, 0, 1];
+            if (!snap.worldNormal) {
+              _vec3A.copy(camera.position).sub(
+                _vec3B.set(
+                  snap.pointMm[0] * MM_TO_M,
+                  snap.pointMm[1] * MM_TO_M,
+                  snap.pointMm[2] * MM_TO_M
+                )
+              );
+              if (_vec3A.lengthSq() > 1e-6) {
+                _vec3A.normalize();
+                normal = [
+                  Number(_vec3A.x.toFixed(3)),
+                  Number(_vec3A.y.toFixed(3)),
+                  Number(_vec3A.z.toFixed(3)),
+                ];
+              }
+            }
+            if (regClickPhase === 'pick_poly') {
+              const polyPts = propsRef.current.regionPolyPoints ?? [];
+              if (polyPts.length >= 3) {
+                const first = polyPts[0];
+                const dToFirst = Math.hypot(
+                  snap.pointMm[0] - first[0],
+                  snap.pointMm[1] - first[1],
+                  snap.pointMm[2] - first[2]
+                );
+                if (dToFirst <= 28 && propsRef.current.onCloseRegionPoly) {
+                  propsRef.current.onCloseRegionPoly();
+                  return;
+                }
+              }
+              propsRef.current.onPickRegionPolyVertex?.(snap.pointMm, normal, snap.hitPartId);
+            } else {
+              propsRef.current.onPickRegionCorner?.(snap.pointMm, normal, snap.hitPartId);
+            }
+          }
+          return;
+        }
+        if (regClickPhase === 'pick_part' && propsRef.current.onPickRegionExistingPart) {
+          const targets = collectRaycastTargets();
+          const hits = raycaster.intersectObjects(targets, true);
+          for (const h of hits) {
+            const { partId } = resolveHitIds(h.object);
+            if (!partId) continue;
+            propsRef.current.onPickRegionExistingPart(partId);
+            return;
+          }
+          return;
+        }
+
         // Interactive 3D Point-to-Point Move Pick Mode (Anchor A -> Target B)
         if (propsRef.current.p2pMoveActive && propsRef.current.onPickP2PPoint) {
           const snap = pickMeasureSnap(e.clientX, e.clientY);
@@ -3184,6 +3676,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         disposeObjectTree(measureRoot);
         disposeObjectTree(measureLiveRoot);
         disposeObjectTree(p2pLiveRoot);
+        disposeObjectTree(regionLiveRoot);
         disposeObjectTree(sectionFrameRoot);
         materials.dispose();
         floorGeo.dispose();
@@ -4184,13 +4677,63 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       if (props.p2pMoveActive && props.p2pAnchorMm) {
         rt.p2pLiveRoot.add(buildSnapReticle(props.p2pAnchorMm, '#10B981', 'corner'));
       }
-      if (!props.p2pMoveActive && !props.roofTrimPickActive && !props.fitPickActive) {
+      if (
+        !props.p2pMoveActive &&
+        !props.roofTrimPickActive &&
+        !props.fitPickActive &&
+        (!props.regionSelectPhase || props.regionSelectPhase === 'idle' || props.regionSelectPhase === 'ready')
+      ) {
         rt.renderer.domElement.style.cursor = '';
-      } else if (props.roofTrimPickActive || props.fitPickActive) {
+      } else if (
+        props.roofTrimPickActive ||
+        props.fitPickActive ||
+        props.regionSelectPhase === 'pick_a' ||
+        props.regionSelectPhase === 'pick_b' ||
+        props.regionSelectPhase === 'pick_poly'
+      ) {
         rt.renderer.domElement.style.cursor = 'crosshair';
+      } else if (props.regionSelectPhase === 'pick_part') {
+        rt.renderer.domElement.style.cursor = 'pointer';
       }
       rt.requestRender();
-    }, [props.p2pMoveActive, props.p2pAnchorMm, props.roofTrimPickActive, props.fitPickActive]);
+    }, [
+      props.p2pMoveActive,
+      props.p2pAnchorMm,
+      props.roofTrimPickActive,
+      props.fitPickActive,
+      props.regionSelectPhase,
+    ]);
+
+    // Sync Live 3D Region Selection preview (Corner A / Polygon Draft / Finalized 3D area or polygon)
+    useEffect(() => {
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      disposeObjectTree(rt.regionLiveRoot);
+      rt.regionLiveRoot.clear();
+      if (props.regionSelectPhase && props.regionSelectPhase !== 'idle') {
+        if (props.regionSelection) {
+          rt.regionLiveRoot.add(
+            buildRegion3DPreviewGroup(props.regionSelection, props.regionSelection.pointA)
+          );
+        } else if (props.regionSelectPhase === 'pick_poly') {
+          const polyPts = props.regionPolyPoints ?? [];
+          if (polyPts.length > 0) {
+            rt.regionLiveRoot.add(
+              buildRegion3DPolyDraftGroup(polyPts, props.regionPolyNormals ?? [], null)
+            );
+          }
+        } else if (props.regionPointA) {
+          rt.regionLiveRoot.add(buildSnapReticle(props.regionPointA, '#10B981', 'corner'));
+        }
+      }
+      rt.requestRender();
+    }, [
+      props.regionSelectPhase,
+      props.regionPointA,
+      props.regionPolyPoints,
+      props.regionPolyNormals,
+      props.regionSelection,
+    ]);
 
     // Sync Live 3D Section Plane clipping (X / Y / Z) across parts & room meshes + visual cutting frame
     useEffect(() => {

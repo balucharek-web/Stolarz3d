@@ -157,6 +157,7 @@ interface InspectorDrawerProps {
   onStartP2PMove?: () => void;
   onStartRoofTrimPick?: () => void;
   onApplyCarpentryJoinery?: (mode: CarpentryJoineryActionMode) => void;
+  onStartRegionSelect?: () => void;
 }
 
 const THICKNESS_PRESETS = [6, 12, 16, 18, 22, 38];
@@ -285,6 +286,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onStartP2PMove,
   onStartRoofTrimPick,
   onApplyCarpentryJoinery,
+  onStartRegionSelect,
 }) => {
   const textureFileRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>('dimensions');
@@ -1315,6 +1317,19 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     >
                       <Crosshair className="h-3.5 w-3.5 shrink-0" />
                       <span>Wskaż cel na ekranie 3D</span>
+                    </button>
+                  )}
+                  {onStartRegionSelect && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onStartRegionSelect();
+                        onClose();
+                      }}
+                      className="flex w-full min-h-[36px] items-center justify-center gap-1.5 rounded-xl border border-emerald-400/50 bg-emerald-500/15 px-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors cursor-pointer"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <span>Zaznacz obszar 3D (2 narożniki A→B)</span>
                     </button>
                   )}
 
