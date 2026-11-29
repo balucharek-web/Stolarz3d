@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { Fastener, FurniturePart, ScrewType } from '../types/furniture';
+import {
+  ArchCutoutStyle,
+  Fastener,
+  FurniturePart,
+  PartCutout,
+  ScrewType,
+} from '../types/furniture';
 import {
   auditSingleFastener,
   computeJointZones,
@@ -230,11 +236,396 @@ function assignFaceEdgeGroups(
   }
 }
 
+/**
+ * Samples a smooth 2D arch curve from left spring point `(cx - halfSpan, ySpring)`
+ * over apex `(cx, ySpring + rise)` to right spring point `(cx + halfSpan, ySpring)`.
+ * Works in any consistent unit (mm or meters).
+ */
+export function sampleArchCurve2D(
+  cx: number,
+  halfSpan: number,
+  ySpring: number,
+  rise: number,
+  style: ArchCutoutStyle = 'semicircle',
+  segments = 24
+): [number, number][] {
+  const hw = Math.max(0.0001, halfSpan);
+  const h = Math.max(0.0001, rise);
+  const segs = Math.max(8, segments);
+  const pts: [number, number][] = [];
+
+  if (style === 'gothic') {
+    // True two-center pointed Gothic arch meeting crisply at (cx, ySpring + h)
+    const halfSegs = Math.max(4, Math.round(segs / 2));
+    const R = (hw * hw + h * h) / (2 * hw);
+    const leftCenterX = cx - hw + R;
+    const leftEndAngle = Math.atan2(h, cx - leftCenterX);
+    for (let i = 0; i <= halfSegs; i++) {
+      const t = i / halfSegs;
+      const a = Math.PI + (leftEndAngle - Math.PI) * t;
+      pts.push([leftCenterX + R * Math.cos(a), ySpring + R * Math.sin(a)]);
+    }
+    const rightCenterX = cx + hw - R;
+    const rightStartAngle = Math.atan2(h, cx - rightCenterX);
+    for (let i = 1; i <= halfSegs; i++) {
+      const t = i / halfSegs;
+      const a = rightStartAngle + (0 - rightStartAngle) * t;
+      pts.push([rightCenterX + R * Math.cos(a), ySpring + R * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  if (style === 'elliptical') {
+    for (let i = 0; i <= segs; i++) {
+      const a = Math.PI * (1 - i / segs);
+      pts.push([cx + hw * Math.cos(a), ySpring + h * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  if (style === 'segmental' || Math.abs(h - hw) > hw * 0.04) {
+    // True circular segmental arc through (-hw, ySpring), (0, ySpring+h), (+hw, ySpring)
+    // If h > hw (stilted semicircle), fall back to elliptical so arc stays tangent at jambs
+    if (h > hw * 1.02) {
+      for (let i = 0; i <= segs; i++) {
+        const a = Math.PI * (1 - i / segs);
+        pts.push([cx + hw * Math.cos(a), ySpring + h * Math.sin(a)]);
+      }
+      return pts;
+    }
+    const R = (hw * hw + h * h) / (2 * h);
+    const centerY = ySpring + h - R;
+    const alpha = Math.asin(Math.min(1, hw / R));
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const a = Math.PI / 2 + alpha - 2 * alpha * t;
+      pts.push([cx + R * Math.cos(a), centerY + R * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  // Classic semicircular arch (r = hw)
+  for (let i = 0; i <= segs; i++) {
+    const a = Math.PI * (1 - i / segs);
+    pts.push([cx + hw * Math.cos(a), ySpring + hw * Math.sin(a)]);
+  }
+  return pts;
+}
+
+/**
+ * Computes effective arch rise for a cutout (in same unit as width/height).
+ */
+function resolveArchRise(
+  cutout: PartCutout,
+  widthUnit: number,
+  heightUnit: number,
+  unitScale: number
+): number {
+  const style: ArchCutoutStyle = cutout.archStyle ?? 'semicircle';
+  const hw = widthUnit * 0.5;
+  const maxRise = Math.max(0.001, heightUnit * 0.96);
+  if (cutout.archRiseMm !== undefined && cutout.archRiseMm > 0) {
+    return Math.min(maxRise, Math.max(0.002 * unitScale / MM_TO_M, cutout.archRiseMm * unitScale));
+  }
+  if (style === 'segmental') return Math.min(maxRise, hw * 0.45);
+  if (style === 'gothic') return Math.min(maxRise, hw * 1.15);
+  if (style === 'elliptical') return Math.min(maxRise, hw * 0.65);
+  return Math.min(maxRise, hw);
+}
+
+/**
+ * Generates an ordered 2D indentation path (in the panel's face coordinates centered at 0,0)
+ * for an open-edge cutout entering from one of the 4 outer edges ('bottom'|'top'|'left'|'right').
+ * Points are returned in CCW outer-boundary travel order along that edge.
+ */
+function buildEdgeCutoutIndentPoints(
+  cutout: PartCutout,
+  faceW: number,
+  faceH: number,
+  unitScale: number,
+  segments = 24
+): { edge: 'bottom' | 'top' | 'left' | 'right'; sortKey: number; pts: [number, number][] } | null {
+  const edge = cutout.openEdge;
+  if (!edge || edge === 'none') return null;
+
+  const hw = faceW / 2;
+  const hh = faceH / 2;
+  const minMargin = Math.min(0.008 / MM_TO_M * unitScale, faceW * 0.08, faceH * 0.08);
+  const cxRaw = cutout.xMm * unitScale;
+  const cyRaw = cutout.yMm * unitScale;
+
+  const cutW =
+    cutout.shape === 'circle'
+      ? (cutout.diameterMm ?? cutout.widthMm) * unitScale
+      : cutout.widthMm * unitScale;
+  const cutH =
+    cutout.shape === 'circle'
+      ? (cutout.diameterMm ?? cutout.heightMm) * unitScale
+      : cutout.heightMm * unitScale;
+
+  if (edge === 'bottom' || edge === 'top') {
+    const maxSpan = Math.max(0.004 * (unitScale / MM_TO_M), faceW - minMargin * 2);
+    const span = Math.min(cutW, maxSpan);
+    const halfSpan = span / 2;
+    const cx = Math.max(-hw + minMargin + halfSpan, Math.min(hw - minMargin - halfSpan, cxRaw));
+    const maxDepth = Math.max(0.004 * (unitScale / MM_TO_M), faceH - minMargin);
+    const depth = Math.min(cutH, maxDepth);
+    const sign = edge === 'bottom' ? 1 : -1;
+    const edgeY = edge === 'bottom' ? -hh : hh;
+
+    // Build profile from left (-halfSpan) to right (+halfSpan) entering along +sign*Y
+    const localPts: [number, number][] = [];
+    if (cutout.shape === 'rect') {
+      localPts.push([cx - halfSpan, edgeY]);
+      localPts.push([cx - halfSpan, edgeY + sign * depth]);
+      localPts.push([cx + halfSpan, edgeY + sign * depth]);
+      localPts.push([cx + halfSpan, edgeY]);
+    } else if (cutout.shape === 'circle' || cutout.shape === 'oval') {
+      const rx = halfSpan;
+      const ry = cutout.shape === 'circle' ? Math.min(halfSpan, depth) : depth;
+      for (let i = 0; i <= segments; i++) {
+        const a = Math.PI * (1 - i / segments);
+        localPts.push([cx + rx * Math.cos(a), edgeY + sign * ry * Math.sin(a)]);
+      }
+    } else {
+      // 'arch'
+      const rise = Math.min(depth, resolveArchRise(cutout, span, depth, unitScale));
+      const straight = Math.max(0, depth - rise);
+      const archPts = sampleArchCurve2D(
+        cx,
+        halfSpan,
+        straight,
+        rise,
+        cutout.archStyle ?? 'semicircle',
+        segments
+      );
+      if (straight > 0.0005 * (unitScale / MM_TO_M)) {
+        localPts.push([cx - halfSpan, edgeY]);
+      }
+      for (const [ax, ay] of archPts) {
+        localPts.push([ax, edgeY + sign * ay]);
+      }
+      if (straight > 0.0005 * (unitScale / MM_TO_M)) {
+        localPts.push([cx + halfSpan, edgeY]);
+      }
+    }
+
+    // Bottom travels left->right (increasing X); Top travels right->left (decreasing X)
+    const ordered = edge === 'bottom' ? localPts : [...localPts].reverse();
+    return { edge, sortKey: edge === 'bottom' ? cx : -cx, pts: ordered };
+  }
+
+  // Left or Right edge: widthMm is opening span along Y, heightMm is inward depth along X
+  const maxSpan = Math.max(0.004 * (unitScale / MM_TO_M), faceH - minMargin * 2);
+  const span = Math.min(cutW, maxSpan);
+  const halfSpan = span / 2;
+  const cy = Math.max(-hh + minMargin + halfSpan, Math.min(hh - minMargin - halfSpan, cyRaw));
+  const maxDepth = Math.max(0.004 * (unitScale / MM_TO_M), faceW - minMargin);
+  const depth = Math.min(cutH, maxDepth);
+  const sign = edge === 'left' ? 1 : -1;
+  const edgeX = edge === 'left' ? -hw : hw;
+
+  // Build profile from low Y (cy - halfSpan) to high Y (cy + halfSpan) entering along +sign*X
+  const localPts: [number, number][] = [];
+  if (cutout.shape === 'rect') {
+    localPts.push([edgeX, cy - halfSpan]);
+    localPts.push([edgeX + sign * depth, cy - halfSpan]);
+    localPts.push([edgeX + sign * depth, cy + halfSpan]);
+    localPts.push([edgeX, cy + halfSpan]);
+  } else if (cutout.shape === 'circle' || cutout.shape === 'oval') {
+    const ry = halfSpan;
+    const rx = cutout.shape === 'circle' ? Math.min(halfSpan, depth) : depth;
+    for (let i = 0; i <= segments; i++) {
+      const a = Math.PI * (1 - i / segments);
+      localPts.push([edgeX + sign * rx * Math.sin(a), cy + ry * Math.cos(a)]);
+    }
+  } else {
+    const rise = Math.min(depth, resolveArchRise(cutout, span, depth, unitScale));
+    const straight = Math.max(0, depth - rise);
+    const archPts = sampleArchCurve2D(
+      cy,
+      halfSpan,
+      straight,
+      rise,
+      cutout.archStyle ?? 'semicircle',
+      segments
+    );
+    if (straight > 0.0005 * (unitScale / MM_TO_M)) {
+      localPts.push([edgeX, cy - halfSpan]);
+    }
+    for (const [ay, axDepth] of archPts) {
+      localPts.push([edgeX + sign * axDepth, ay]);
+    }
+    if (straight > 0.0005 * (unitScale / MM_TO_M)) {
+      localPts.push([edgeX, cy + halfSpan]);
+    }
+  }
+
+  // Right travels bottom->top (increasing Y); Left travels top->bottom (decreasing Y)
+  const ordered = edge === 'right' ? localPts : [...localPts].reverse();
+  return { edge, sortKey: edge === 'right' ? cy : -cy, pts: ordered };
+}
+
+/**
+ * Generates closed 2D outline points (centered at 0,0 in mm) for any internal cutout
+ * ('rect' | 'circle' | 'arch' | 'oval'), usable by DXF/SVG documentation and 3D geometry.
+ */
+export function getCutoutOutlinePointsMm(
+  cutout: PartCutout,
+  faceWMm: number,
+  faceHMm: number,
+  segments = 24
+): [number, number][] {
+  const maxHalfW = Math.max(5, faceWMm / 2 - 8);
+  const maxHalfH = Math.max(5, faceHMm / 2 - 8);
+  const cx = Math.max(-maxHalfW + 5, Math.min(maxHalfW - 5, cutout.xMm));
+  const cy = Math.max(-maxHalfH + 5, Math.min(maxHalfH - 5, cutout.yMm));
+
+  if (cutout.shape === 'circle') {
+    const r = Math.max(
+      4,
+      Math.min((cutout.diameterMm ?? cutout.widthMm) * 0.5, maxHalfW - Math.abs(cx), maxHalfH - Math.abs(cy))
+    );
+    const pts: [number, number][] = [];
+    for (let i = 0; i < segments; i++) {
+      const a = (i / segments) * Math.PI * 2;
+      pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  const hw = Math.max(5, Math.min(cutout.widthMm * 0.5, maxHalfW - Math.abs(cx)));
+  const hh = Math.max(5, Math.min(cutout.heightMm * 0.5, maxHalfH - Math.abs(cy)));
+
+  if (cutout.shape === 'oval') {
+    const pts: [number, number][] = [];
+    for (let i = 0; i < segments; i++) {
+      const a = (i / segments) * Math.PI * 2;
+      pts.push([cx + hw * Math.cos(a), cy + hh * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  if (cutout.shape === 'arch') {
+    const rise = Math.min(hh * 1.92, resolveArchRise(cutout, hw * 2, hh * 2, 1));
+    const ySpring = cy + hh - rise;
+    const archPts = sampleArchCurve2D(cx, hw, ySpring, rise, cutout.archStyle ?? 'semicircle', segments);
+    const pts: [number, number][] = [[cx - hw, cy - hh]];
+    for (const p of archPts) pts.push(p);
+    pts.push([cx + hw, cy - hh]);
+    return pts;
+  }
+
+  return [
+    [cx - hw, cy - hh],
+    [cx - hw, cy + hh],
+    [cx + hw, cy + hh],
+    [cx + hw, cy - hh],
+  ];
+}
+
+/**
+ * Generates the CCW outer 2D polygon in mm (origin at 0,0 -> faceWMm x faceHMm)
+ * incorporating rounded corners and any open-edge cutouts (e.g. arched doghouse doorway).
+ */
+export function getPanelOuterPolygonWithCutoutsMm(
+  faceWMm: number,
+  faceHMm: number,
+  cornerRadiusMm = 0,
+  cutouts?: PartCutout[],
+  segments = 24
+): [number, number][] {
+  const hw = faceWMm / 2;
+  const hh = faceHMm / 2;
+  const r = Math.max(0, Math.min(cornerRadiusMm, hw * 0.45, hh * 0.45));
+  const indents = (cutouts ?? [])
+    .map((c) => buildEdgeCutoutIndentPoints(c, faceWMm, faceHMm, 1, segments))
+    .filter((v): v is NonNullable<typeof v> => v !== null);
+
+  const byEdge = {
+    bottom: indents.filter((i) => i.edge === 'bottom').sort((a, b) => a.sortKey - b.sortKey),
+    right: indents.filter((i) => i.edge === 'right').sort((a, b) => a.sortKey - b.sortKey),
+    top: indents.filter((i) => i.edge === 'top').sort((a, b) => a.sortKey - b.sortKey),
+    left: indents.filter((i) => i.edge === 'left').sort((a, b) => a.sortKey - b.sortKey),
+  };
+
+  const pts: [number, number][] = [];
+  const pushPt = (x: number, y: number) => {
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(prev[0] - x, prev[1] - y) > 0.2) {
+      pts.push([x, y]);
+    }
+  };
+  const pushCornerArc = (cx: number, cy: number, a0: number, a1: number) => {
+    const steps = 6;
+    for (let i = 0; i <= steps; i++) {
+      const a = a0 + ((a1 - a0) * i) / steps;
+      pushPt(cx + r * Math.cos(a), cy + r * Math.sin(a));
+    }
+  };
+
+  // Bottom edge (-hw -> +hw)
+  if (r > 0.5) pushPt(-hw + r, -hh);
+  else pushPt(-hw, -hh);
+  for (const ind of byEdge.bottom) {
+    for (const [x, y] of ind.pts) pushPt(x, y);
+  }
+  if (r > 0.5) pushCornerArc(hw - r, -hh + r, -Math.PI / 2, 0);
+  else pushPt(hw, -hh);
+
+  // Right edge (-hh -> +hh)
+  for (const ind of byEdge.right) {
+    for (const [x, y] of ind.pts) pushPt(x, y);
+  }
+  if (r > 0.5) pushCornerArc(hw - r, hh - r, 0, Math.PI / 2);
+  else pushPt(hw, hh);
+
+  // Top edge (+hw -> -hw)
+  for (const ind of byEdge.top) {
+    for (const [x, y] of ind.pts) pushPt(x, y);
+  }
+  if (r > 0.5) pushCornerArc(-hw + r, hh - r, Math.PI / 2, Math.PI);
+  else pushPt(-hw, hh);
+
+  // Left edge (+hh -> -hh)
+  for (const ind of byEdge.left) {
+    for (const [x, y] of ind.pts) pushPt(x, y);
+  }
+  if (r > 0.5) pushCornerArc(-hw + r, -hh + r, Math.PI, Math.PI * 1.5);
+
+  return pts.map(([x, y]) => [x + hw, y + hh]);
+}
+
 function createRoundedRectShape(
   wM: number,
   hM: number,
-  radiusM: number
+  radiusM: number,
+  cutouts?: FurniturePart['cutouts']
 ): THREE.Shape {
+  const hasEdgeCutouts = Boolean(
+    cutouts?.some((c) => c.openEdge && c.openEdge !== 'none')
+  );
+  if (hasEdgeCutouts) {
+    const hw = wM / 2;
+    const hh = hM / 2;
+    const polyMm = getPanelOuterPolygonWithCutoutsMm(
+      wM * M_TO_MM,
+      hM * M_TO_MM,
+      radiusM * M_TO_MM,
+      cutouts,
+      28
+    );
+    const shape = new THREE.Shape();
+    polyMm.forEach(([px, py], idx) => {
+      const mx = px * MM_TO_M - hw;
+      const my = py * MM_TO_M - hh;
+      if (idx === 0) shape.moveTo(mx, my);
+      else shape.lineTo(mx, my);
+    });
+    shape.closePath();
+    return shape;
+  }
+
   const hw = wM / 2;
   const hh = hM / 2;
   const r = Math.max(0, Math.min(radiusM, hw * 0.48, hh * 0.48));
@@ -271,29 +662,59 @@ function appendCutoutHoles(
   const maxHalfH = Math.max(0.005, faceHM / 2 - 0.008);
 
   for (const c of cutouts) {
+    // Open-edge cutouts are already carved into the outer contour
+    if (c.openEdge && c.openEdge !== 'none') continue;
+
     const cx = THREE.MathUtils.clamp(c.xMm * MM_TO_M, -maxHalfW + 0.005, maxHalfW - 0.005);
     const cy = THREE.MathUtils.clamp(c.yMm * MM_TO_M, -maxHalfH + 0.005, maxHalfH - 0.005);
     const hole = new THREE.Path();
     if (c.shape === 'circle') {
-      const rRaw = ((c.diameterMm ?? c.widthMm) * 0.5) * MM_TO_M;
+      const rRaw = (c.diameterMm ?? c.widthMm) * 0.5 * MM_TO_M;
       const r = Math.max(
         0.004,
-        Math.min(
-          rRaw,
-          maxHalfW - Math.abs(cx),
-          maxHalfH - Math.abs(cy)
-        )
+        Math.min(rRaw, maxHalfW - Math.abs(cx), maxHalfH - Math.abs(cy))
       );
       if (r < 0.004) continue;
       hole.absarc(cx, cy, r, 0, Math.PI * 2, true);
-    } else {
+    } else if (c.shape === 'oval') {
+      const rx = Math.max(
+        0.005,
+        Math.min(c.widthMm * 0.5 * MM_TO_M, maxHalfW - Math.abs(cx))
+      );
+      const ry = Math.max(
+        0.005,
+        Math.min(c.heightMm * 0.5 * MM_TO_M, maxHalfH - Math.abs(cy))
+      );
+      if (rx < 0.005 || ry < 0.005) continue;
+      hole.absellipse(cx, cy, rx, ry, 0, Math.PI * 2, true, 0);
+    } else if (c.shape === 'arch') {
       const hw = Math.max(
         0.005,
-        Math.min((c.widthMm * 0.5) * MM_TO_M, maxHalfW - Math.abs(cx))
+        Math.min(c.widthMm * 0.5 * MM_TO_M, maxHalfW - Math.abs(cx))
       );
       const hh = Math.max(
         0.005,
-        Math.min((c.heightMm * 0.5) * MM_TO_M, maxHalfH - Math.abs(cy))
+        Math.min(c.heightMm * 0.5 * MM_TO_M, maxHalfH - Math.abs(cy))
+      );
+      if (hw < 0.005 || hh < 0.005) continue;
+      const rise = Math.min(hh * 1.92, resolveArchRise(c, hw * 2, hh * 2, MM_TO_M));
+      const ySpring = cy + hh - rise;
+      const archPts = sampleArchCurve2D(cx, hw, ySpring, rise, c.archStyle ?? 'semicircle', 28);
+      // Clockwise for holes: bottom-left -> up left jamb -> arch left-to-right -> down right jamb -> bottom-left
+      hole.moveTo(cx - hw, cy - hh);
+      for (const [ax, ay] of archPts) {
+        hole.lineTo(ax, ay);
+      }
+      hole.lineTo(cx + hw, cy - hh);
+      hole.closePath();
+    } else {
+      const hw = Math.max(
+        0.005,
+        Math.min(c.widthMm * 0.5 * MM_TO_M, maxHalfW - Math.abs(cx))
+      );
+      const hh = Math.max(
+        0.005,
+        Math.min(c.heightMm * 0.5 * MM_TO_M, maxHalfH - Math.abs(cy))
       );
       if (hw < 0.005 || hh < 0.005) continue;
       // Clockwise for holes
@@ -360,7 +781,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     const innerW = Math.max(0.004, w - bevel * 2);
     const innerD = Math.max(0.004, d - bevel * 2);
     const innerH = Math.max(0.002, h - bevel * 2);
-    const shape = createRoundedRectShape(innerW, innerD, cornerR);
+    const shape = createRoundedRectShape(innerW, innerD, cornerR, part.cutouts);
     appendCutoutHoles(shape, part.cutouts, innerW, innerD);
     const geo = new THREE.ExtrudeGeometry(shape, {
       depth: innerH,
@@ -368,7 +789,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
       bevelThickness: bevel,
       bevelSize: bevel,
       bevelSegments: 2,
-      curveSegments: 16,
+      curveSegments: 24,
       steps: 1,
     });
     geo.translate(0, 0, -innerH / 2);
@@ -392,7 +813,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     const innerD = Math.max(0.004, d - bevel * 2);
     const innerH = Math.max(0.004, h - bevel * 2);
     const innerW = Math.max(0.002, w - bevel * 2);
-    const shape = createRoundedRectShape(innerD, innerH, cornerR);
+    const shape = createRoundedRectShape(innerD, innerH, cornerR, part.cutouts);
     appendCutoutHoles(shape, part.cutouts, innerD, innerH);
     const geo = new THREE.ExtrudeGeometry(shape, {
       depth: innerW,
@@ -400,7 +821,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
       bevelThickness: bevel,
       bevelSize: bevel,
       bevelSegments: 2,
-      curveSegments: 16,
+      curveSegments: 24,
       steps: 1,
     });
     geo.translate(0, 0, -innerW / 2);
@@ -593,9 +1014,17 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
 
   // Shrink slightly on Y for bevel so total outer bounding box matches exact mm dimensions
   const insetY = bevel;
+  const hasEdgeCutouts = Boolean(
+    part.cutouts?.some((c) => c.openEdge && c.openEdge !== 'none')
+  );
   let shape: THREE.Shape;
-  if (part.kind !== 'sloped' && cornerR > 0.0005) {
-    shape = createRoundedRectShape(innerW, Math.max(0.004, h - bevel * 2), cornerR);
+  if (part.kind !== 'sloped' && (cornerR > 0.0005 || hasEdgeCutouts)) {
+    shape = createRoundedRectShape(
+      innerW,
+      Math.max(0.004, h - bevel * 2),
+      cornerR,
+      part.cutouts
+    );
   } else {
     shape = new THREE.Shape();
     shape.moveTo(-innerW / 2, yBottomLeft + insetY);
@@ -614,7 +1043,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     bevelThickness: bevel,
     bevelSize: bevel,
     bevelSegments: 2,
-    curveSegments: 16,
+    curveSegments: 24,
     steps: 1,
   });
 

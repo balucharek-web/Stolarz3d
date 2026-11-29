@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import {
   ArrowDownToLine,
   Copy,
+  Crosshair,
   FlipHorizontal2,
   Focus,
   Group,
@@ -32,6 +33,8 @@ interface ContextMenuProps {
   onEditParametricCabinet?: (partId: string) => void;
   onEditShape2D: (partId: string) => void;
   onFitToSpace?: (partId: string) => void;
+  onFitToAdjacentSurface?: (partId: string) => void;
+  onStartFitTargetPick?: (partId: string) => void;
   onDuplicate: (partId: string) => void;
   onMirrorDuplicate: (partId: string) => void;
   onRotate90Y: (partId: string) => void;
@@ -60,6 +63,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onEditParametricCabinet,
   onEditShape2D,
   onFitToSpace,
+  onFitToAdjacentSurface,
+  onStartFitTargetPick,
   onDuplicate,
   onMirrorDuplicate,
   onRotate90Y,
@@ -226,20 +231,54 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               Postaw na podłodze (Y=0)
             </span>
           </button>
-          {!canEditParametricCabinet && onFitToSpace && selectedCount <= 1 && (
-            <button
-              type="button"
-              className={itemCls}
-              onClick={() => {
-                onFitToSpace(menu.partId);
-                onClose();
-              }}
-            >
-              <span className="flex items-center gap-2 text-emerald-300">
-                <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-                Dopasuj do przestrzeni / luki
-              </span>
-            </button>
+          {!canEditParametricCabinet && selectedCount <= 1 && (
+            <>
+              {onStartFitTargetPick && (
+                <button
+                  type="button"
+                  className={itemCls}
+                  onClick={() => {
+                    onStartFitTargetPick(menu.partId);
+                    onClose();
+                  }}
+                >
+                  <span className="flex items-center gap-2 text-emerald-300 font-medium">
+                    <Crosshair className="h-3.5 w-3.5 text-emerald-400" />
+                    Dopasuj do wybranego celu w 3D...
+                  </span>
+                </button>
+              )}
+              {onFitToAdjacentSurface && (
+                <button
+                  type="button"
+                  className={itemCls}
+                  onClick={() => {
+                    onFitToAdjacentSurface(menu.partId);
+                    onClose();
+                  }}
+                >
+                  <span className="flex items-center gap-2 text-emerald-300">
+                    <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+                    Dopasuj do całej ściany obok
+                  </span>
+                </button>
+              )}
+              {onFitToSpace && (
+                <button
+                  type="button"
+                  className={itemCls}
+                  onClick={() => {
+                    onFitToSpace(menu.partId);
+                    onClose();
+                  }}
+                >
+                  <span className="flex items-center gap-2 text-sky-300">
+                    <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                    Dopasuj do wewnętrznej luki
+                  </span>
+                </button>
+              )}
+            </>
           )}
           <div className="my-1 h-px bg-zinc-800" />
           <button

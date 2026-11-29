@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import {
   SCREW_MAP,
   type Fastener,
+  type FitTargetMode,
+  type FitTargetScope,
   type FurniturePart,
   type HandleSide,
   type MaterialId,
@@ -3438,14 +3440,23 @@ export function computePartWeightKg(part: FurniturePart): number {
     volMm3 = Math.abs(area2 * 0.5) * part.depth;
   }
 
-  // Subtract internal cutouts (sink, hob, cable grommet)
+  // Subtract internal and edge-open cutouts (arch doorway, sink, hob, oval, cable grommet)
   if (part.cutouts && part.cutouts.length > 0) {
     const thickness = Math.min(part.width, part.height, part.depth);
     for (const c of part.cutouts) {
-      const cutAreaMm2 =
-        c.shape === 'circle'
-          ? Math.PI * Math.pow((c.diameterMm ?? c.widthMm) / 2, 2)
-          : c.widthMm * c.heightMm;
+      let cutAreaMm2 = c.widthMm * c.heightMm;
+      if (c.shape === 'circle') {
+        const r = (c.diameterMm ?? c.widthMm) / 2;
+        cutAreaMm2 = Math.PI * r * r * (c.openEdge && c.openEdge !== 'none' ? 0.5 : 1);
+      } else if (c.shape === 'oval') {
+        cutAreaMm2 =
+          Math.PI * (c.widthMm / 2) * (c.heightMm / 2) * (c.openEdge && c.openEdge !== 'none' ? 0.5 : 1);
+      } else if (c.shape === 'arch') {
+        const rise = Math.min(c.heightMm, c.archRiseMm ?? c.widthMm / 2);
+        const rectPart = c.widthMm * Math.max(0, c.heightMm - rise);
+        const archPart = (Math.PI / 4) * c.widthMm * rise;
+        cutAreaMm2 = rectPart + archPart;
+      }
       volMm3 = Math.max(0, volMm3 - cutAreaMm2 * thickness);
     }
   }
@@ -4222,3 +4233,507 @@ export function buildTimberFrameAssembly(
 
   return parts;
 }
+
+export interface FitToTargetResult {
+  fitted: boolean;
+  patch?: Partial<FurniturePart>;
+  resolvedAxis?: AxisKey;
+  resolvedSign?: 1 | -1;
+  targetPartIds?: string[];
+  targetLabel?: string;
+  message: string;
+}
+
+/**
+ * Resolves the target part set when the user clicks a part in 3D or picks from a list:
+ * - scope === 'part': strictly that single part
+ * - scope === 'group': whole groupId if grouped, or auto-detected connected coplanar wall/frame
+ */
+export function resolveFitTargetParts(
+  targetPartId: string,
+  allParts: FurniturePart[],
+  excludePartId: string,
+  scope: FitTargetScope
+): { parts: FurniturePart[]; label: string } {
+  const anchor = allParts.find((p) => p.id === targetPartId && !p.hidden);
+  if (!anchor) return { parts: [], label: '' };
+
+  if (scope === 'part') {
+    return { parts: [anchor], label: anchor.name };
+  }
+
+  if (anchor.groupId) {
+    const members = allParts.filter(
+      (p) => !p.hidden && p.id !== excludePartId && p.groupId === anchor.groupId
+    );
+    if (members.length > 0) {
+      return {
+        parts: members,
+        label: members.length > 1 ? `Grupa (${members.length} elem.)` : anchor.name,
+      };
+    }
+  }
+
+  // Ungrouped anchor in 'group' scope: check if it belongs to a connected coplanar wall/frame
+  const anchorBox = getPartWorldBox(anchor);
+  const aSpanX = anchorBox.maxX - anchorBox.minX;
+  const aSpanY = anchorBox.maxY - anchorBox.minY;
+  const aSpanZ = anchorBox.maxZ - anchorBox.minZ;
+  const candidateThinAxes: AxisKey[] = [];
+  if (aSpanZ <= 120) candidateThinAxes.push('z');
+  if (aSpanX <= 120) candidateThinAxes.push('x');
+  if (aSpanY <= 120) candidateThinAxes.push('y');
+
+  let bestCluster: FurniturePart[] = [anchor];
+  for (const planeAxis of candidateThinAxes) {
+    const aSpan = getBoxSpan(anchorBox, planeAxis);
+    const samePlane = allParts.filter((p) => {
+      if (p.hidden || p.id === excludePartId || p.kind === 'appliance') return false;
+      const b = getPartWorldBox(p);
+      const sp = getBoxSpan(b, planeAxis);
+      return (
+        Math.abs(sp.center - aSpan.center) <= Math.max(18, aSpan.size * 0.45) &&
+        sp.size <= Math.max(aSpan.size * 1.6 + 15, 130)
+      );
+    });
+    const visited = new Set<string>([anchor.id]);
+    const queue: FurniturePart[] = [anchor];
+    const boxCache = new Map<string, WorldBox>();
+    for (const p of samePlane) boxCache.set(p.id, getPartWorldBox(p));
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      const cb = boxCache.get(curr.id) ?? getPartWorldBox(curr);
+      for (const other of samePlane) {
+        if (visited.has(other.id)) continue;
+        const ob = boxCache.get(other.id)!;
+        const gapX = Math.max(0, ob.minX - cb.maxX, cb.minX - ob.maxX);
+        const gapY = Math.max(0, ob.minY - cb.maxY, cb.minY - ob.maxY);
+        const gapZ = Math.max(0, ob.minZ - cb.maxZ, cb.minZ - ob.maxZ);
+        if (gapX <= 12 && gapY <= 12 && gapZ <= 12) {
+          visited.add(other.id);
+          queue.push(other);
+        }
+      }
+    }
+    if (visited.size > bestCluster.length) {
+      bestCluster = samePlane.filter((p) => visited.has(p.id));
+    }
+  }
+
+  return {
+    parts: bestCluster,
+    label:
+      bestCluster.length > 1
+        ? `Ściana / rama (${bestCluster.length} elem.)`
+        : anchor.name,
+  };
+}
+
+function getCombinedWorldBox(parts: FurniturePart[]): WorldBox {
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+  for (const p of parts) {
+    const b = getPartWorldBox(p);
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxY > maxY) maxY = b.maxY;
+    if (b.minZ < minZ) minZ = b.minZ;
+    if (b.maxZ > maxZ) maxZ = b.maxZ;
+  }
+  return { minX, maxX, minY, maxY, minZ, maxZ };
+}
+
+function resolveFaceAxisAndSign(
+  targetBox: WorldBox,
+  sourceBox: WorldBox,
+  faceNormal?: [number, number, number],
+  flipSide?: boolean
+): { axis: AxisKey; sign: 1 | -1 } {
+  let axis: AxisKey = 'z';
+  let sign: 1 | -1 = 1;
+
+  if (
+    faceNormal &&
+    (Math.abs(faceNormal[0]) > 0.1 ||
+      Math.abs(faceNormal[1]) > 0.1 ||
+      Math.abs(faceNormal[2]) > 0.1)
+  ) {
+    const ax = Math.abs(faceNormal[0]);
+    const ay = Math.abs(faceNormal[1]);
+    const az = Math.abs(faceNormal[2]);
+    if (ax >= ay && ax >= az) {
+      axis = 'x';
+      sign = faceNormal[0] >= 0 ? 1 : -1;
+    } else if (ay >= ax && ay >= az) {
+      axis = 'y';
+      sign = faceNormal[1] >= 0 ? 1 : -1;
+    } else {
+      axis = 'z';
+      sign = faceNormal[2] >= 0 ? 1 : -1;
+    }
+  } else {
+    // Pick the thinnest axis of the target wall/panel and orient toward the source part
+    const sx = targetBox.maxX - targetBox.minX;
+    const sy = targetBox.maxY - targetBox.minY;
+    const sz = targetBox.maxZ - targetBox.minZ;
+    if (sx <= sy && sx <= sz) axis = 'x';
+    else if (sy <= sx && sy <= sz) axis = 'y';
+    else axis = 'z';
+    const srcC = getBoxSpan(sourceBox, axis).center;
+    const tgtC = getBoxSpan(targetBox, axis).center;
+    sign = srcC >= tgtC ? 1 : -1;
+  }
+
+  if (flipSide) sign = (sign === 1 ? -1 : 1) as 1 | -1;
+  return { axis, sign };
+}
+
+function buildOrientedBoardDimsAndRot(
+  part: FurniturePart,
+  worldW: number,
+  worldH: number,
+  worldD: number,
+  thinAxis: AxisKey
+): { width: number; height: number; depth: number; rotation: [number, number, number] } {
+  const rw = Math.max(4, Math.round(worldW));
+  const rh = Math.max(4, Math.round(worldH));
+  const rd = Math.max(4, Math.round(worldD));
+
+  // Custom polygons & sloped boards are always extruded along local Z
+  if (part.kind === 'custom' || part.kind === 'sloped') {
+    if (thinAxis === 'x') {
+      return { width: rd, height: rh, depth: rw, rotation: [0, 90, 0] };
+    }
+    if (thinAxis === 'y') {
+      return { width: rw, height: rd, depth: rh, rotation: [90, 0, 0] };
+    }
+    return { width: rw, height: rh, depth: rd, rotation: [0, 0, 0] };
+  }
+
+  // Standard panels/doors/shelves/OSB/styrofoam handle X-thin, Y-thin, and Z-thin natively at [0,0,0]!
+  return { width: rw, height: rh, depth: rd, rotation: [0, 0, 0] };
+}
+
+/**
+ * Fits ANY selected part to ANY target part/group clicked in 3D or chosen from a list,
+ * regardless of where the selected part currently sits on screen:
+ * - 'surface_cover': matches the FULL outer surface of the target wall/frame and sits flush on the clicked face
+ * - 'inner_cavity': detects the inner opening of the target frame/group and fits neatly inside it
+ * - 'attach_only': keeps part dimensions and snaps it flush onto the clicked target face
+ */
+export function fitPartToTarget(
+  partId: string,
+  targetPartId: string,
+  allParts: FurniturePart[],
+  options: {
+    mode: FitTargetMode;
+    scope: FitTargetScope;
+    faceNormal?: [number, number, number];
+    flipSide?: boolean;
+    clearanceMm?: number;
+  }
+): FitToTargetResult {
+  const part = allParts.find((p) => p.id === partId);
+  if (!part) {
+    return { fitted: false, message: 'Nie znaleziono zaznaczonego elementu.' };
+  }
+  if (part.kind === 'appliance') {
+    return { fitted: false, message: 'Urządzenia AGD mają stałe wymiary katalogowe.' };
+  }
+
+  const { parts: targetParts, label: targetLabel } = resolveFitTargetParts(
+    targetPartId,
+    allParts,
+    partId,
+    options.scope
+  );
+  if (targetParts.length === 0) {
+    return { fitted: false, message: 'Nie znaleziono docelowego elementu ani grupy.' };
+  }
+
+  const clearance = Math.max(0, Math.min(30, options.clearanceMm ?? 0));
+  const targetBox = getCombinedWorldBox(targetParts);
+  const sourceBox = getPartWorldBox(part);
+  const boardThickness = Math.max(3, Math.round(Math.min(part.width, part.height, part.depth)));
+
+  if (options.mode === 'inner_cavity') {
+    const cavity = detectInnerCavityOfParts(targetParts);
+    if (cavity) {
+      const thinAxis: AxisKey =
+        cavity.plane === 'xy' ? 'z' : cavity.plane === 'zy' ? 'x' : 'y';
+      const innerThickness = Math.min(boardThickness, cavity.frameThicknessMm);
+      const worldW =
+        thinAxis === 'x'
+          ? innerThickness
+          : Math.max(12, cavity.width - clearance * 2);
+      const worldH =
+        thinAxis === 'y'
+          ? innerThickness
+          : Math.max(12, cavity.height - clearance * 2);
+      const worldD =
+        thinAxis === 'z'
+          ? innerThickness
+          : Math.max(12, cavity.depth - clearance * 2);
+
+      const oriented = buildOrientedBoardDimsAndRot(part, worldW, worldH, worldD, thinAxis);
+      const pos: [number, number, number] = [
+        cavity.position[0],
+        Math.max(Math.round((worldH / 2) * 10) / 10, cavity.position[1]),
+        cavity.position[2],
+      ];
+
+      return {
+        fitted: true,
+        resolvedAxis: thinAxis,
+        resolvedSign: 1,
+        targetPartIds: targetParts.map((p) => p.id),
+        targetLabel,
+        patch: {
+          width: oriented.width,
+          height: oriented.height,
+          depth: oriented.depth,
+          rotation: oriented.rotation,
+          position: pos,
+        },
+        message: `Wpasowano wewnątrz „${targetLabel}”: ${worldW} × ${worldH} × ${worldD} mm`,
+      };
+    }
+
+    // Fallback: if no enclosed cavity was detected on a single part, try surrounding space near target
+    const res = fitPartToSurroundingSpace(partId, allParts, {
+      axes: 'auto',
+      clearanceMm: clearance,
+    });
+    if (res.fitted && res.patch) {
+      return {
+        fitted: true,
+        patch: res.patch,
+        targetPartIds: targetParts.map((p) => p.id),
+        targetLabel,
+        message: res.message,
+      };
+    }
+    return {
+      fitted: false,
+      message: `Cel „${targetLabel}” nie ma zamkniętej luki wewnętrznej — użyj trybu „Cała powierzchnia” lub zaznacz całą ramę.`,
+    };
+  }
+
+  const { axis, sign } = resolveFaceAxisAndSign(
+    targetBox,
+    sourceBox,
+    options.faceNormal,
+    options.flipSide
+  );
+
+  if (options.mode === 'surface_cover') {
+    const tSpanX = Math.max(10, targetBox.maxX - targetBox.minX);
+    const tSpanY = Math.max(10, targetBox.maxY - targetBox.minY);
+    const tSpanZ = Math.max(10, targetBox.maxZ - targetBox.minZ);
+    const tCenterX = (targetBox.minX + targetBox.maxX) / 2;
+    const tCenterY = (targetBox.minY + targetBox.maxY) / 2;
+    const tCenterZ = (targetBox.minZ + targetBox.maxZ) / 2;
+
+    const worldW = axis === 'x' ? boardThickness : Math.max(12, Math.round(tSpanX - clearance * 2));
+    const worldH = axis === 'y' ? boardThickness : Math.max(12, Math.round(tSpanY - clearance * 2));
+    const worldD = axis === 'z' ? boardThickness : Math.max(12, Math.round(tSpanZ - clearance * 2));
+
+    let px = tCenterX;
+    let py = tCenterY;
+    let pz = tCenterZ;
+
+    if (axis === 'x') {
+      px = sign === 1 ? targetBox.maxX + worldW / 2 : targetBox.minX - worldW / 2;
+    } else if (axis === 'y') {
+      py = sign === 1 ? targetBox.maxY + worldH / 2 : targetBox.minY - worldH / 2;
+    } else {
+      pz = sign === 1 ? targetBox.maxZ + worldD / 2 : targetBox.minZ - worldD / 2;
+    }
+
+    py = Math.max(worldH / 2, py);
+    const oriented = buildOrientedBoardDimsAndRot(part, worldW, worldH, worldD, axis);
+
+    const sideName =
+      axis === 'z'
+        ? sign === 1
+          ? 'przód'
+          : 'tył'
+        : axis === 'x'
+          ? sign === 1
+            ? 'prawa strona'
+            : 'lewa strona'
+          : sign === 1
+            ? 'góra'
+            : 'spód';
+
+    return {
+      fitted: true,
+      resolvedAxis: axis,
+      resolvedSign: sign,
+      targetPartIds: targetParts.map((p) => p.id),
+      targetLabel,
+      patch: {
+        width: oriented.width,
+        height: oriented.height,
+        depth: oriented.depth,
+        rotation: oriented.rotation,
+        position: [
+          Math.round(px * 10) / 10,
+          Math.round(py * 10) / 10,
+          Math.round(pz * 10) / 10,
+        ],
+      },
+      message: `Dopasowano do całej powierzchni „${targetLabel}” (${sideName}): ${worldW} × ${worldH} × ${worldD} mm`,
+    };
+  }
+
+  // 'attach_only': keep size, orient flat panel parallel to clicked face, and snap flush to surface
+  const sDims = [
+    sourceBox.maxX - sourceBox.minX,
+    sourceBox.maxY - sourceBox.minY,
+    sourceBox.maxZ - sourceBox.minZ,
+  ].sort((a, b) => a - b);
+  const isFlatPanel = sDims[0] <= sDims[1] * 0.45;
+  let nextW = Math.round(sourceBox.maxX - sourceBox.minX);
+  let nextH = Math.round(sourceBox.maxY - sourceBox.minY);
+  let nextD = Math.round(sourceBox.maxZ - sourceBox.minZ);
+  let nextRot: [number, number, number] = [...part.rotation];
+
+  if (isFlatPanel) {
+    const major = Math.round(sDims[2]);
+    const mid = Math.round(sDims[1]);
+    const thin = Math.round(sDims[0]);
+    if (axis === 'x') {
+      nextW = thin;
+      nextH = targetBox.maxY - targetBox.minY >= targetBox.maxZ - targetBox.minZ ? major : mid;
+      nextD = nextH === major ? mid : major;
+    } else if (axis === 'y') {
+      nextH = thin;
+      nextW = targetBox.maxX - targetBox.minX >= targetBox.maxZ - targetBox.minZ ? major : mid;
+      nextD = nextW === major ? mid : major;
+    } else {
+      nextD = thin;
+      nextW = targetBox.maxX - targetBox.minX >= targetBox.maxY - targetBox.minY ? major : mid;
+      nextH = nextW === major ? mid : major;
+    }
+    const oriented = buildOrientedBoardDimsAndRot(part, nextW, nextH, nextD, axis);
+    nextW = oriented.width;
+    nextH = oriented.height;
+    nextD = oriented.depth;
+    nextRot = oriented.rotation;
+  }
+
+  const worldW = axis === 'x' && isFlatPanel ? sDims[0] : sourceBox.maxX - sourceBox.minX;
+  const worldH = axis === 'y' && isFlatPanel ? sDims[0] : sourceBox.maxY - sourceBox.minY;
+  const worldD = axis === 'z' && isFlatPanel ? sDims[0] : sourceBox.maxZ - sourceBox.minZ;
+
+  let px = (targetBox.minX + targetBox.maxX) / 2;
+  let py = (targetBox.minY + targetBox.maxY) / 2;
+  let pz = (targetBox.minZ + targetBox.maxZ) / 2;
+
+  if (axis === 'x') {
+    px = sign === 1 ? targetBox.maxX + worldW / 2 : targetBox.minX - worldW / 2;
+  } else if (axis === 'y') {
+    py = sign === 1 ? targetBox.maxY + worldH / 2 : targetBox.minY - worldH / 2;
+  } else {
+    pz = sign === 1 ? targetBox.maxZ + worldD / 2 : targetBox.minZ - worldD / 2;
+  }
+  py = Math.max(worldH / 2, py);
+
+  return {
+    fitted: true,
+    resolvedAxis: axis,
+    resolvedSign: sign,
+    targetPartIds: targetParts.map((p) => p.id),
+    targetLabel,
+    patch: {
+      width: nextW,
+      height: nextH,
+      depth: nextD,
+      rotation: nextRot,
+      position: [
+        Math.round(px * 10) / 10,
+        Math.round(py * 10) / 10,
+        Math.round(pz * 10) / 10,
+      ],
+    },
+    message: `Przyklejono do powierzchni „${targetLabel}” (bez zmiany rozmiaru).`,
+  };
+}
+
+/**
+ * 1-click "Cała powierzchnia (obok)": finds the closest wall/frame/part adjacent to the
+ * selected board and covers its full outer face flush with zero collision.
+ */
+export function fitPartToAdjacentSurface(
+  partId: string,
+  allParts: FurniturePart[],
+  clearanceMm = 0
+): FitToTargetResult {
+  const part = allParts.find((p) => p.id === partId);
+  if (!part) return { fitted: false, message: 'Nie znaleziono elementu.' };
+
+  const pBox = getPartWorldBox(part);
+  const pCenter = [
+    (pBox.minX + pBox.maxX) / 2,
+    (pBox.minY + pBox.maxY) / 2,
+    (pBox.minZ + pBox.maxZ) / 2,
+  ];
+  const pSpanX = pBox.maxX - pBox.minX;
+  const pSpanY = pBox.maxY - pBox.minY;
+  const pSpanZ = pBox.maxZ - pBox.minZ;
+  const thinAxis: AxisKey =
+    pSpanX <= pSpanY && pSpanX <= pSpanZ ? 'x' : pSpanY <= pSpanX && pSpanY <= pSpanZ ? 'y' : 'z';
+
+  let bestTarget: FurniturePart | null = null;
+  let bestScore = Infinity;
+
+  for (const other of allParts) {
+    if (other.id === partId || other.hidden || other.kind === 'appliance') continue;
+    const ob = getPartWorldBox(other);
+    const gapX = Math.max(0, ob.minX - pBox.maxX, pBox.minX - ob.maxX);
+    const gapY = Math.max(0, ob.minY - pBox.maxY, pBox.minY - ob.maxY);
+    const gapZ = Math.max(0, ob.minZ - pBox.maxZ, pBox.minZ - ob.maxZ);
+    const dist = Math.hypot(gapX, gapY, gapZ);
+    const oCenter = [(ob.minX + ob.maxX) / 2, (ob.minY + ob.maxY) / 2, (ob.minZ + ob.maxZ) / 2];
+    const centerDist = Math.hypot(
+      oCenter[0] - pCenter[0],
+      oCenter[1] - pCenter[1],
+      oCenter[2] - pCenter[2]
+    );
+    const score = dist * 3 + centerDist * 0.25;
+    if (score < bestScore) {
+      bestScore = score;
+      bestTarget = other;
+    }
+  }
+
+  if (!bestTarget) {
+    return {
+      fitted: false,
+      message: 'Brak innych elementów na scenie — dodaj najpierw ścianę lub ramę.',
+    };
+  }
+
+  const { parts: targetParts } = resolveFitTargetParts(bestTarget.id, allParts, partId, 'group');
+  const tBox = getCombinedWorldBox(targetParts.length > 0 ? targetParts : [bestTarget]);
+  const srcC = getBoxSpan(pBox, thinAxis).center;
+  const tgtC = getBoxSpan(tBox, thinAxis).center;
+  const sign: 1 | -1 = srcC >= tgtC ? 1 : -1;
+  const normal: [number, number, number] =
+    thinAxis === 'x' ? [sign, 0, 0] : thinAxis === 'y' ? [0, sign, 0] : [0, 0, sign];
+
+  return fitPartToTarget(partId, bestTarget.id, allParts, {
+    mode: 'surface_cover',
+    scope: 'group',
+    faceNormal: normal,
+    clearanceMm,
+  });
+}
+

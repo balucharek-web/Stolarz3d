@@ -382,7 +382,27 @@ function sanitizeCutouts(raw: unknown): PartCutout[] | undefined {
     const item = raw[i];
     if (!item || typeof item !== 'object') continue;
     const c = item as Record<string, unknown>;
-    const shape = c.shape === 'circle' ? 'circle' : 'rect';
+    const shape: PartCutout['shape'] =
+      c.shape === 'circle' || c.shape === 'arch' || c.shape === 'oval'
+        ? c.shape
+        : 'rect';
+    const archStyle: PartCutout['archStyle'] =
+      c.archStyle === 'segmental' ||
+      c.archStyle === 'gothic' ||
+      c.archStyle === 'elliptical' ||
+      c.archStyle === 'semicircle'
+        ? c.archStyle
+        : shape === 'arch'
+          ? 'semicircle'
+          : undefined;
+    const openEdge: PartCutout['openEdge'] =
+      c.openEdge === 'bottom' ||
+      c.openEdge === 'top' ||
+      c.openEdge === 'left' ||
+      c.openEdge === 'right' ||
+      c.openEdge === 'none'
+        ? c.openEdge
+        : undefined;
     out.push({
       id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `cut_${i}`,
       shape,
@@ -391,6 +411,12 @@ function sanitizeCutouts(raw: unknown): PartCutout[] | undefined {
       widthMm: toFiniteNumber(c.widthMm, 120, 10, 4000),
       heightMm: toFiniteNumber(c.heightMm, 120, 10, 4000),
       diameterMm: shape === 'circle' ? toFiniteNumber(c.diameterMm, 60, 10, 2000) : undefined,
+      archStyle,
+      archRiseMm:
+        shape === 'arch' && c.archRiseMm !== undefined
+          ? toFiniteNumber(c.archRiseMm, 120, 10, 2000)
+          : undefined,
+      openEdge,
       label: typeof c.label === 'string' ? c.label.slice(0, 40) : undefined,
     });
   }

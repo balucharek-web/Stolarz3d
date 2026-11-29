@@ -153,20 +153,34 @@ export interface EdgeBandingConfig {
   right?: boolean;
 }
 
-/** Internal cutout (sink, induction hob, cable grommet, pipe pass-through) relative to board face center */
+export type ArchCutoutStyle = 'semicircle' | 'segmental' | 'gothic' | 'elliptical';
+
+export type CutoutOpenEdge = 'none' | 'bottom' | 'top' | 'left' | 'right';
+
+export type FitTargetMode = 'surface_cover' | 'inner_cavity' | 'attach_only';
+
+export type FitTargetScope = 'group' | 'part';
+
+/** Internal or edge-open cutout (arch doorway, sink, hob, grommet, oval, window) relative to board face center */
 export interface PartCutout {
   id: string;
-  shape: 'rect' | 'circle';
+  shape: 'rect' | 'circle' | 'arch' | 'oval';
   /** Offset along the board's primary X/width span from center (mm) */
   xMm: number;
   /** Offset along the board's primary Y/depth span from center (mm) */
   yMm: number;
-  /** Width for rectangular cutout (mm) */
+  /** Width for rectangular/arch/oval cutout (mm) */
   widthMm: number;
-  /** Height for rectangular cutout (mm) */
+  /** Total height for rectangular/arch/oval cutout (mm) */
   heightMm: number;
   /** Diameter for circular cutout (mm) */
   diameterMm?: number;
+  /** Arch curve profile when shape === 'arch' */
+  archStyle?: ArchCutoutStyle;
+  /** Arch rise height (mm) from spring line to apex for segmental/gothic/elliptical arches */
+  archRiseMm?: number;
+  /** Whether the cutout opens out to a board edge (e.g. 'bottom' for arched doghouse doorway) */
+  openEdge?: CutoutOpenEdge;
   label?: string;
 }
 

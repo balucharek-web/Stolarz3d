@@ -9,6 +9,8 @@ import {
   ChevronRight,
   Cloud,
   CloudOff,
+  Crosshair,
+  FlipHorizontal2,
   Focus,
   Home,
   LayoutPanelTop,
@@ -48,6 +50,8 @@ import {
   DEFAULT_ROOM_CONFIG,
   EditorTool,
   Fastener,
+  FitTargetMode,
+  FitTargetScope,
   FurniturePart,
   FurnitureProject,
   getMaterialMeta,
@@ -90,7 +94,9 @@ import {
   detectInnerCavityOfParts,
   detectPartCollisions,
   distributeSelectedParts,
+  fitPartToAdjacentSurface,
   fitPartToSurroundingSpace,
+  fitPartToTarget,
   getPartWorldBox,
   groupSelectedParts,
   joinSelectedParts,
@@ -290,6 +296,20 @@ export default function App() {
   const [presentationMode, setPresentationMode] = useState<boolean>(false);
   const [presentationAutoOrbit, setPresentationAutoOrbit] = useState<boolean>(true);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [fitPickState, setFitPickState] = useState<{
+    sourcePartId: string;
+    mode: FitTargetMode;
+    scope: FitTargetScope;
+    clearanceMm: number;
+  } | null>(null);
+  const [lastFitAction, setLastFitAction] = useState<{
+    sourcePartId: string;
+    targetPartId: string;
+    mode: FitTargetMode;
+    scope: FitTargetScope;
+    faceNormal: [number, number, number];
+    clearanceMm: number;
+  } | null>(null);
 
   // Firebase Cloud Auth & Real-Time Sync State
   const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(false);
@@ -1751,6 +1771,180 @@ export default function App() {
     [commitProject, project.parts, project.room, showToast]
   );
 
+  const applyFitToTarget = useCallback(
+    (
+      sourcePartId: string,
+      targetPartId: string,
+      mode: FitTargetMode,
+      scope: FitTargetScope,
+      clearanceMm: number,
+      faceNormal?: [number, number, number],
+      flipSide = false
+    ) => {
+      const res = fitPartToTarget(sourcePartId, targetPartId, project.parts, {
+        mode,
+        scope,
+        clearanceMm,
+        faceNormal,
+        flipSide,
+      });
+      if (!res.fitted || !res.patch) {
+        showToast(res.message);
+        return;
+      }
+      commitProject((prev) => {
+        const nextParts = prev.parts.map((p) =>
+          p.id === sourcePartId ? { ...p, ...res.patch } : p
+        );
+        const synced = syncFastenersWithParts(
+          prev.parts,
+          nextParts,
+          prev.fasteners,
+          new Set([sourcePartId])
+        );
+        return {
+          ...prev,
+          parts: nextParts,
+          fasteners: synced.fasteners,
+        };
+      });
+      if (mode !== 'inner_cavity' && res.resolvedAxis && res.resolvedSign) {
+        const resolvedNormal: [number, number, number] = [
+          res.resolvedAxis === 'x' ? res.resolvedSign : 0,
+          res.resolvedAxis === 'y' ? res.resolvedSign : 0,
+          res.resolvedAxis === 'z' ? res.resolvedSign : 0,
+        ];
+        setLastFitAction({
+          sourcePartId,
+          targetPartId,
+          mode,
+          scope,
+          faceNormal: resolvedNormal,
+          clearanceMm,
+        });
+      } else {
+        setLastFitAction(null);
+      }
+      setFitPickState(null);
+      showToast(res.message);
+    },
+    [commitProject, project.parts, showToast]
+  );
+
+  const handleStartFitTargetPick = useCallback(
+    (
+      partId: string,
+      mode: FitTargetMode = 'surface_cover',
+      scope: FitTargetScope = 'group',
+      clearanceMm = 0
+    ) => {
+      const src = project.parts.find((p) => p.id === partId);
+      if (!src) return;
+      if (src.kind === 'appliance') {
+        showToast('Urządzenia AGD mają stałe wymiary katalogowe.');
+        return;
+      }
+      setViewMode('3d');
+      setRoomEditMode(false);
+      setContextMenu(null);
+      setInspectorOpen(false);
+      setLeftDrawerMode(null);
+      setFitPickState({ sourcePartId: partId, mode, scope, clearanceMm });
+      showToast('Kliknij ścianę, ramę lub element docelowy na ekranie 3D');
+    },
+    [project.parts, showToast]
+  );
+
+  const handlePickFitTarget = useCallback(
+    (targetPartId: string, faceNormal: [number, number, number]) => {
+      if (!fitPickState) return;
+      applyFitToTarget(
+        fitPickState.sourcePartId,
+        targetPartId,
+        fitPickState.mode,
+        fitPickState.scope,
+        fitPickState.clearanceMm,
+        faceNormal,
+        false
+      );
+    },
+    [applyFitToTarget, fitPickState]
+  );
+
+  const handleFitPartToTargetDirect = useCallback(
+    (
+      partId: string,
+      targetPartId: string,
+      mode: FitTargetMode,
+      scope: FitTargetScope,
+      clearanceMm: number
+    ) => {
+      applyFitToTarget(partId, targetPartId, mode, scope, clearanceMm);
+    },
+    [applyFitToTarget]
+  );
+
+  const handleFitPartToAdjacentSurface = useCallback(
+    (partId: string, clearanceMm = 0) => {
+      const res = fitPartToAdjacentSurface(partId, project.parts, clearanceMm);
+      if (!res.fitted || !res.patch) {
+        showToast(res.message);
+        return;
+      }
+      commitProject((prev) => {
+        const nextParts = prev.parts.map((p) =>
+          p.id === partId ? { ...p, ...res.patch } : p
+        );
+        const synced = syncFastenersWithParts(
+          prev.parts,
+          nextParts,
+          prev.fasteners,
+          new Set([partId])
+        );
+        return {
+          ...prev,
+          parts: nextParts,
+          fasteners: synced.fasteners,
+        };
+      });
+      if (res.targetPartIds?.[0] && res.resolvedAxis && res.resolvedSign) {
+        const resolvedNormal: [number, number, number] = [
+          res.resolvedAxis === 'x' ? res.resolvedSign : 0,
+          res.resolvedAxis === 'y' ? res.resolvedSign : 0,
+          res.resolvedAxis === 'z' ? res.resolvedSign : 0,
+        ];
+        setLastFitAction({
+          sourcePartId: partId,
+          targetPartId: res.targetPartIds[0],
+          mode: 'surface_cover',
+          scope: 'group',
+          faceNormal: resolvedNormal,
+          clearanceMm,
+        });
+      }
+      showToast(res.message);
+    },
+    [commitProject, project.parts, showToast]
+  );
+
+  const handleFlipLastFitSide = useCallback(() => {
+    if (!lastFitAction) return;
+    const flippedNormal: [number, number, number] = [
+      -lastFitAction.faceNormal[0],
+      -lastFitAction.faceNormal[1],
+      -lastFitAction.faceNormal[2],
+    ];
+    applyFitToTarget(
+      lastFitAction.sourcePartId,
+      lastFitAction.targetPartId,
+      lastFitAction.mode,
+      lastFitAction.scope,
+      lastFitAction.clearanceMm,
+      flippedNormal,
+      false
+    );
+  }, [applyFitToTarget, lastFitAction]);
+
   const handleFillSelectedCavity = useCallback(
     (materialId: MaterialId) => {
       const selParts = project.parts.filter((p) => selectedPartIds.includes(p.id));
@@ -2668,6 +2862,11 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
+        if (fitPickState) {
+          setFitPickState(null);
+          showToast('Anulowano wybór celu dopasowania');
+          return;
+        }
         if (commandPaletteOpen) {
           setCommandPaletteOpen(false);
           return;
@@ -2882,7 +3081,18 @@ export default function App() {
     selectedLegacySlope,
     handleDeletePart,
     handleDeleteFastener,
+    fitPickState,
+    showToast,
   ]);
+
+  useEffect(() => {
+    if (fitPickState && !project.parts.some((p) => p.id === fitPickState.sourcePartId)) {
+      setFitPickState(null);
+    }
+    if (lastFitAction && !project.parts.some((p) => p.id === lastFitAction.sourcePartId)) {
+      setLastFitAction(null);
+    }
+  }, [fitPickState, lastFitAction, project.parts]);
 
   const selectedPart = useMemo(
     () => project.parts.find((p) => p.id === selectedPartId) ?? null,
@@ -3659,11 +3869,128 @@ export default function App() {
       )}
 
       {/* Subtle Frosted Toast Notification */}
-      {toastMsg && (
+      {toastMsg && !fitPickState && (
         <div className="studio-glass animate-studio-pop pointer-events-none fixed top-[62px] left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-zinc-100 whitespace-nowrap max-w-[calc(100vw-24px)] truncate">
           {toastMsg}
         </div>
       )}
+
+      {/* Interactive 3D Target-Picking Banner (Fit to ANY Wall / Frame / Element on Screen) */}
+      {!presentationMode && viewMode === '3d' && fitPickState && (() => {
+        const srcPart = project.parts.find((p) => p.id === fitPickState.sourcePartId);
+        return (
+          <div className="studio-glass animate-studio-pop fixed top-[58px] left-1/2 z-40 -translate-x-1/2 w-[calc(100vw-24px)] max-w-[540px] rounded-2xl border border-amber-400/50 bg-zinc-950/92 p-2.5 text-zinc-100 shadow-2xl">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Crosshair className="h-4 w-4 text-amber-400 shrink-0" />
+                <span className="text-xs font-semibold text-amber-300 truncate">
+                  Wskaż cel w 3D dla: {srcPart?.name ?? 'elementu'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFitPickState(null)}
+                className="flex h-7 items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.06] px-2 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.14] cursor-pointer shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Anuluj</span>
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-1 min-w-[220px] rounded-xl bg-white/[0.05] p-0.5 border border-white/[0.08]">
+                {(
+                  [
+                    ['surface_cover', 'Cała ściana'],
+                    ['inner_cavity', 'Wewnątrz luki'],
+                    ['attach_only', 'Przyklej'],
+                  ] as const
+                ).map(([m, label]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() =>
+                      setFitPickState((prev) => (prev ? { ...prev, mode: m } : prev))
+                    }
+                    className={`flex-1 rounded-lg py-1.5 px-2 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      fitPickState.mode === m
+                        ? 'bg-amber-500 text-zinc-950'
+                        : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex rounded-xl bg-white/[0.05] p-0.5 border border-white/[0.08]">
+                {(
+                  [
+                    ['group', 'Cała ściana / grupa'],
+                    ['part', '1 elem.'],
+                  ] as const
+                ).map(([sc, label]) => (
+                  <button
+                    key={sc}
+                    type="button"
+                    onClick={() =>
+                      setFitPickState((prev) => (prev ? { ...prev, scope: sc } : prev))
+                    }
+                    className={`rounded-lg py-1.5 px-2 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      fitPickState.scope === sc
+                        ? 'bg-sky-500/25 text-sky-200 border border-sky-400/40'
+                        : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 1-Tap Post-Fit Quick Flip Bar (Swap Front/Back Wall Face without opening Inspector) */}
+      {!presentationMode &&
+        viewMode === '3d' &&
+        !fitPickState &&
+        !anyModalOpen &&
+        !inspectorOpen &&
+        lastFitAction &&
+        selectedPartId === lastFitAction.sourcePartId && (
+          <div className="studio-glass animate-studio-pop fixed top-[104px] left-1/2 z-30 -translate-x-1/2 flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-zinc-950/88 px-2 py-1 text-zinc-100 shadow-lg">
+            <button
+              type="button"
+              onClick={handleFlipLastFitSide}
+              className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 cursor-pointer whitespace-nowrap"
+            >
+              <FlipHorizontal2 className="h-3.5 w-3.5" />
+              <span>Druga strona ściany</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                handleStartFitTargetPick(
+                  lastFitAction.sourcePartId,
+                  lastFitAction.mode,
+                  lastFitAction.scope,
+                  lastFitAction.clearanceMm
+                )
+              }
+              className="flex items-center gap-1 rounded-lg bg-white/[0.06] border border-white/[0.1] px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.12] cursor-pointer whitespace-nowrap"
+            >
+              <Crosshair className="h-3.5 w-3.5 text-sky-300" />
+              <span>Inny cel</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastFitAction(null)}
+              aria-label="Zamknij pasek dopasowania"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
       {/* Mobile Always-Accessible Floating Quick Strip: Search, Undo, Focus, Multi-Select */}
       {!presentationMode && viewMode === '3d' && !anyModalOpen && !startModalOpen && (
@@ -3882,6 +4209,9 @@ export default function App() {
               setInspectorOpen(false);
             }
           }}
+          fitPickActive={Boolean(fitPickState)}
+          fitPickSourcePartId={fitPickState?.sourcePartId ?? null}
+          onPickFitTarget={handlePickFitTarget}
         />
 
         {/* Direct 3D Wall & Roof Slope Live Inspector Panel */}
@@ -4104,6 +4434,8 @@ export default function App() {
           }
         }}
         onFitToSpace={(id) => handleFitPartToSpace(id, 'auto', 0)}
+        onFitToAdjacentSurface={(id) => handleFitPartToAdjacentSurface(id, 0)}
+        onStartFitTargetPick={(id) => handleStartFitTargetPick(id, 'surface_cover', 'group', 0)}
         onDuplicate={handleDuplicatePart}
         onMirrorDuplicate={(id) => handleMirrorPart(id, true)}
         onRotate90Y={handleRotate90Y}
@@ -4245,6 +4577,12 @@ export default function App() {
         )}
         onFitToSpace={() => {
           if (selectedPartId) handleFitPartToSpace(selectedPartId, 'auto', 0);
+        }}
+        onFitToAdjacentSurface={() => {
+          if (selectedPartId) handleFitPartToAdjacentSurface(selectedPartId, 0);
+        }}
+        onStartFitTargetPick={(mode) => {
+          if (selectedPartId) handleStartFitTargetPick(selectedPartId, mode, 'group', 0);
         }}
         detectedCavityLabel={detectedCavityLabel}
         onFillSelectedCavity={handleFillSelectedCavity}
@@ -4422,6 +4760,13 @@ export default function App() {
         onMirrorPart={handleMirrorPart}
         onDistributeShelves={handleDistributeShelves}
         onFitPartToSpace={handleFitPartToSpace}
+        onFitPartToAdjacentSurface={handleFitPartToAdjacentSurface}
+        onStartFitTargetPick={handleStartFitTargetPick}
+        onFitPartToTarget={handleFitPartToTargetDirect}
+        onFlipLastFitSide={handleFlipLastFitSide}
+        canFlipLastFitSide={Boolean(
+          lastFitAction && selectedPart && lastFitAction.sourcePartId === selectedPart.id
+        )}
         onMergeCountertops={handleMergeCountertops}
         onSyncApplianceCutouts={handleSyncApplianceCutouts}
       />

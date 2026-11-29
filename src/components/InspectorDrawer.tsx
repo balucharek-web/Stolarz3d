@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Crosshair,
   Eye,
   EyeOff,
   FlipHorizontal2,
@@ -30,9 +31,13 @@ import {
 import { NumericInput } from './NumericInput';
 import { CabinetInspectorContent } from './CabinetInspectorContent';
 import {
+  ArchCutoutStyle,
+  CutoutOpenEdge,
   DrawerSlideType,
   EdgeBandingThickness,
   Fastener,
+  FitTargetMode,
+  FitTargetScope,
   FurniturePart,
   HandleSide,
   HandleStyle,
@@ -109,6 +114,22 @@ interface InspectorDrawerProps {
   onMirrorPart: (id: string, asDuplicate: boolean) => void;
   onDistributeShelves: (id: string, count: number, spanHeightMm: number) => void;
   onFitPartToSpace?: (id: string, axes: FitSpaceAxisMode, clearanceMm: number) => void;
+  onFitPartToAdjacentSurface?: (id: string, clearanceMm: number) => void;
+  onStartFitTargetPick?: (
+    partId: string,
+    mode: FitTargetMode,
+    scope: FitTargetScope,
+    clearanceMm: number
+  ) => void;
+  onFitPartToTarget?: (
+    partId: string,
+    targetPartId: string,
+    mode: FitTargetMode,
+    scope: FitTargetScope,
+    clearanceMm: number
+  ) => void;
+  onFlipLastFitSide?: () => void;
+  canFlipLastFitSide?: boolean;
   onMergeCountertops?: () => void;
   onSyncApplianceCutouts?: () => void;
 }
@@ -226,12 +247,19 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onMirrorPart,
   onDistributeShelves,
   onFitPartToSpace,
+  onFitPartToAdjacentSurface,
+  onStartFitTargetPick,
+  onFitPartToTarget,
+  onFlipLastFitSide,
+  canFlipLastFitSide,
   onMergeCountertops,
   onSyncApplianceCutouts,
 }) => {
   const textureFileRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>('dimensions');
   const [fitClearanceMm, setFitClearanceMm] = useState<number>(0);
+  const [fitMode, setFitMode] = useState<FitTargetMode>('surface_cover');
+  const [fitScope, setFitScope] = useState<FitTargetScope>('group');
   const [batchMode, setBatchMode] = useState<boolean>(true);
   const [editingClearanceDir, setEditingClearanceDir] = useState<
     ClearanceGuide['direction'] | null
@@ -240,9 +268,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
   const [shelfCopies, setShelfCopies] = useState(3);
   const [shelfSpanMm, setShelfSpanMm] = useState(1100);
-  const [newCutShape, setNewCutShape] = useState<'rect' | 'circle'>('rect');
-  const [newCutW, setNewCutW] = useState(560);
-  const [newCutH, setNewCutH] = useState(490);
+  const [newCutShape, setNewCutShape] = useState<PartCutout['shape']>('arch');
+  const [newCutArchStyle, setNewCutArchStyle] = useState<ArchCutoutStyle>('semicircle');
+  const [newCutOpenEdge, setNewCutOpenEdge] = useState<CutoutOpenEdge>('bottom');
+  const [newCutW, setNewCutW] = useState(320);
+  const [newCutH, setNewCutH] = useState(420);
+  const [newCutArchRise, setNewCutArchRise] = useState(160);
   const [newCutDia, setNewCutDia] = useState(60);
   const [newCutX, setNewCutX] = useState(0);
   const [newCutY, setNewCutY] = useState(0);
@@ -1018,13 +1049,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 </button>
               )}
 
-              {/* Universal Smart Fit-to-Space / Fill-Cavity Tool */}
-              {onFitPartToSpace && part.kind !== 'appliance' && (
+              {/* Universal Smart Fit-to-Target / Surface / Cavity Tool */}
+              {(onFitPartToSpace || onStartFitTargetPick) && part.kind !== 'appliance' && (
                 <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/25 px-3 py-2.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
                       <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                      <span>Dopasuj do przestrzeni / luki</span>
+                      <span>Dopasuj element do celu</span>
                     </span>
                     <div className="flex items-center gap-1">
                       <span className="text-[10px] text-zinc-400">Luz:</span>
@@ -1044,37 +1075,193 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       ))}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onFitPartToSpace(part.id, 'auto', fitClearanceMm)}
-                    className="flex w-full min-h-[36px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors cursor-pointer"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>Dopasuj automatycznie w ramę / wnękę</span>
-                  </button>
-                  <div className="grid grid-cols-3 gap-1">
-                    <button
-                      type="button"
-                      onClick={() => onFitPartToSpace(part.id, 'x', fitClearanceMm)}
-                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
-                    >
-                      Tylko oś X
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onFitPartToSpace(part.id, 'y', fitClearanceMm)}
-                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
-                    >
-                      Tylko oś Y
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onFitPartToSpace(part.id, 'z', fitClearanceMm)}
-                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
-                    >
-                      Tylko oś Z
-                    </button>
+
+                  {/* Mode selector: Whole Wall Surface vs Inside Cavity vs Attach Only */}
+                  <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-950/80 p-0.5 border border-zinc-800">
+                    {(
+                      [
+                        { id: 'surface_cover', label: 'Cała ściana' },
+                        { id: 'inner_cavity', label: 'Wewnątrz luki' },
+                        { id: 'attach_only', label: 'Przyklej' },
+                      ] as { id: FitTargetMode; label: string }[]
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setFitMode(m.id)}
+                        className={`rounded-md py-1 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          fitMode === m.id
+                            ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
                   </div>
+
+                  {/* Primary action: Pick ANY target on 3D screen regardless of position */}
+                  {onStartFitTargetPick && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onStartFitTargetPick(part.id, fitMode, fitScope, fitClearanceMm);
+                        onClose();
+                      }}
+                      className="flex w-full min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors cursor-pointer"
+                    >
+                      <Crosshair className="h-3.5 w-3.5 shrink-0" />
+                      <span>Wskaż cel na ekranie 3D</span>
+                    </button>
+                  )}
+
+                  {/* Quick Scope + Flip Side */}
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1 rounded-lg bg-zinc-950/70 p-0.5 border border-zinc-800">
+                      <button
+                        type="button"
+                        onClick={() => setFitScope('group')}
+                        className={`rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer ${
+                          fitScope === 'group'
+                            ? 'bg-sky-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        Cała grupa / ściana
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFitScope('part')}
+                        className={`rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer ${
+                          fitScope === 'part'
+                            ? 'bg-sky-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        1 elem.
+                      </button>
+                    </div>
+                    {canFlipLastFitSide && onFlipLastFitSide && (
+                      <button
+                        type="button"
+                        onClick={onFlipLastFitSide}
+                        className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap cursor-pointer"
+                      >
+                        Druga strona
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Direct pick from project list (works even for occluded/far parts) */}
+                  {onFitPartToTarget && allParts.length > 1 && (
+                    <select
+                      aria-label="Wybierz docelowy element lub grupę z listy"
+                      value=""
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!raw) return;
+                        const [scopeTag, targetId] = raw.split('::');
+                        onFitPartToTarget(
+                          part.id,
+                          targetId,
+                          fitMode,
+                          scopeTag === 'group' ? 'group' : 'part',
+                          fitClearanceMm
+                        );
+                      }}
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-200 focus:border-emerald-500 focus:outline-none cursor-pointer"
+                    >
+                      <option value="">Lub wybierz cel z listy elementów...</option>
+                      {(() => {
+                        const seenGroups = new Set<string>();
+                        const groupOpts: Array<{ id: string; label: string }> = [];
+                        for (const p of allParts) {
+                          if (p.hidden || p.id === part.id || !p.groupId) continue;
+                          if (seenGroups.has(p.groupId)) continue;
+                          seenGroups.add(p.groupId);
+                          const cnt = allParts.filter(
+                            (x) => !x.hidden && x.id !== part.id && x.groupId === p.groupId
+                          ).length;
+                          if (cnt >= 1) {
+                            groupOpts.push({
+                              id: p.id,
+                              label: `Grupa: ${p.name} (${cnt} elem.)`,
+                            });
+                          }
+                        }
+                        return (
+                          <>
+                            {groupOpts.length > 0 && (
+                              <optgroup label="Grupy / Ściany">
+                                {groupOpts.map((g) => (
+                                  <option key={`g_${g.id}`} value={`group::${g.id}`}>
+                                    {g.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            <optgroup label="Pojedyncze elementy">
+                              {allParts
+                                .filter((p) => !p.hidden && p.id !== part.id && p.kind !== 'appliance')
+                                .map((p) => (
+                                  <option key={`p_${p.id}`} value={`part::${p.id}`}>
+                                    {p.name} ({p.width}×{p.height}×{p.depth})
+                                  </option>
+                                ))}
+                            </optgroup>
+                          </>
+                        );
+                      })()}
+                    </select>
+                  )}
+
+                  {/* Instant auto-fit nearby buttons */}
+                  <div className="grid grid-cols-2 gap-1">
+                    {onFitPartToAdjacentSurface && (
+                      <button
+                        type="button"
+                        onClick={() => onFitPartToAdjacentSurface(part.id, fitClearanceMm)}
+                        className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                      >
+                        Auto: Cała ściana obok
+                      </button>
+                    )}
+                    {onFitPartToSpace && (
+                      <button
+                        type="button"
+                        onClick={() => onFitPartToSpace(part.id, 'auto', fitClearanceMm)}
+                        className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                      >
+                        Auto: Wewnątrz luki
+                      </button>
+                    )}
+                  </div>
+
+                  {onFitPartToSpace && (
+                    <div className="grid grid-cols-3 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onFitPartToSpace(part.id, 'x', fitClearanceMm)}
+                        className="rounded-lg border border-zinc-800 bg-zinc-900/90 py-1 text-[10px] font-medium text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-200 cursor-pointer"
+                      >
+                        Rozciągnij X
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onFitPartToSpace(part.id, 'y', fitClearanceMm)}
+                        className="rounded-lg border border-zinc-800 bg-zinc-900/90 py-1 text-[10px] font-medium text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-200 cursor-pointer"
+                      >
+                        Rozciągnij Y
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onFitPartToSpace(part.id, 'z', fitClearanceMm)}
+                        className="rounded-lg border border-zinc-800 bg-zinc-900/90 py-1 text-[10px] font-medium text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-200 cursor-pointer"
+                      >
+                        Rozciągnij Z
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2071,82 +2258,117 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   </div>
                 </div>
 
-                {/* Internal Cutouts */}
-                <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-2.5">
-                  <div className="flex items-center justify-between text-[11px]">
+                {/* Parametric Cutouts, Arches & Open-Edge Doorways */}
+                <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-medium text-zinc-200">
-                      Wycięcia wewnętrzne ({part.cutouts?.length ?? 0})
+                      Wycięcia i otwory łukowe ({part.cutouts?.length ?? 0})
                     </span>
-                    <div className="flex gap-1">
+                  </div>
+
+                  {/* Shape selector: Arch, Rect, Oval, Circle */}
+                  <div className="grid grid-cols-4 gap-1 rounded-lg bg-zinc-950 p-0.5 border border-zinc-800">
+                    {(
+                      [
+                        { id: 'arch', label: 'Łuk' },
+                        { id: 'rect', label: 'Prostokąt' },
+                        { id: 'oval', label: 'Owal' },
+                        { id: 'circle', label: 'Otwór Ø' },
+                      ] as { id: PartCutout['shape']; label: string }[]
+                    ).map((opt) => (
                       <button
+                        key={opt.id}
                         type="button"
-                        onClick={() => setNewCutShape('rect')}
-                        className={`rounded px-1.5 py-0.5 text-[10px] cursor-pointer ${
-                          newCutShape === 'rect'
+                        onClick={() => {
+                          setNewCutShape(opt.id);
+                          if (opt.id === 'arch') {
+                            setNewCutOpenEdge('bottom');
+                          } else {
+                            setNewCutOpenEdge('none');
+                          }
+                        }}
+                        className={`rounded-md py-1 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          newCutShape === opt.id
                             ? 'bg-amber-500 text-zinc-950 font-semibold'
-                            : 'bg-zinc-800 text-zinc-400'
+                            : 'text-zinc-400 hover:text-white'
                         }`}
                       >
-                        Prostokąt
+                        {opt.label}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setNewCutShape('circle')}
-                        className={`rounded px-1.5 py-0.5 text-[10px] cursor-pointer ${
-                          newCutShape === 'circle'
-                            ? 'bg-amber-500 text-zinc-950 font-semibold'
-                            : 'bg-zinc-800 text-zinc-400'
-                        }`}
-                      >
-                        Otwór Ø
-                      </button>
+                    ))}
+                  </div>
+
+                  {/* Arch curve style selector */}
+                  {newCutShape === 'arch' && (
+                    <div className="space-y-1.5">
+                      <span className="text-[10px] text-zinc-400">Rodzaj łuku</span>
+                      <div className="grid grid-cols-4 gap-1">
+                        {(
+                          [
+                            { id: 'semicircle', label: 'Półokrągły' },
+                            { id: 'segmental', label: 'Spłaszczony' },
+                            { id: 'gothic', label: 'Ostrołuk' },
+                            { id: 'elliptical', label: 'Eliptyczny' },
+                          ] as { id: ArchCutoutStyle; label: string }[]
+                        ).map((st) => (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() => {
+                              setNewCutArchStyle(st.id);
+                              const suggested =
+                                st.id === 'semicircle'
+                                  ? Math.round(newCutW / 2)
+                                  : st.id === 'segmental'
+                                    ? Math.round(newCutW * 0.24)
+                                    : st.id === 'gothic'
+                                      ? Math.round(newCutW * 0.58)
+                                      : Math.round(newCutW * 0.34);
+                              setNewCutArchRise(Math.min(newCutH, Math.max(20, suggested)));
+                            }}
+                            className={`rounded-md border py-1 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                              newCutArchStyle === st.id
+                                ? 'border-amber-400/70 bg-amber-500/20 text-amber-200 font-semibold'
+                                : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {st.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Edge attachment: open from bottom/top/left/right edge vs closed inside */}
+                  <div className="space-y-1">
+                    <span className="text-[10px] text-zinc-400">Położenie wycięcia</span>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(
+                        [
+                          { id: 'bottom', label: 'Od dołu' },
+                          { id: 'none', label: 'Środek' },
+                          { id: 'top', label: 'Od góry' },
+                          { id: 'left', label: 'Lewo' },
+                          { id: 'right', label: 'Prawo' },
+                        ] as { id: CutoutOpenEdge; label: string }[]
+                      ).map((ed) => (
+                        <button
+                          key={ed.id}
+                          type="button"
+                          onClick={() => setNewCutOpenEdge(ed.id)}
+                          className={`rounded-md border py-1 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                            newCutOpenEdge === ed.id
+                              ? 'border-sky-400/70 bg-sky-500/20 text-sky-200 font-semibold'
+                              : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {ed.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
 
-                  {newCutShape === 'rect' ? (
-                    <div className="grid grid-cols-4 gap-1.5">
-                      <label>
-                        <span className="text-[10px] text-zinc-500">Szer.</span>
-                        <NumericInput
-                          min={20}
-                          max={3000}
-                          step={10}
-                          value={newCutW}
-                          onChange={(val) => setNewCutW(val)}
-                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                        />
-                      </label>
-                      <label>
-                        <span className="text-[10px] text-zinc-500">Gł./Wys.</span>
-                        <NumericInput
-                          min={20}
-                          max={3000}
-                          step={10}
-                          value={newCutH}
-                          onChange={(val) => setNewCutH(val)}
-                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                        />
-                      </label>
-                      <label>
-                        <span className="text-[10px] text-zinc-500">Przes. X</span>
-                        <NumericInput
-                          step={10}
-                          value={newCutX}
-                          onChange={(val) => setNewCutX(val)}
-                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                        />
-                      </label>
-                      <label>
-                        <span className="text-[10px] text-zinc-500">Przes. Y</span>
-                        <NumericInput
-                          step={10}
-                          value={newCutY}
-                          onChange={(val) => setNewCutY(val)}
-                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                        />
-                      </label>
-                    </div>
-                  ) : (
+                  {newCutShape === 'circle' ? (
                     <div className="grid grid-cols-3 gap-1.5">
                       <label>
                         <span className="text-[10px] text-zinc-500">Średnica Ø</span>
@@ -2178,11 +2400,123 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         />
                       </label>
                     </div>
+                  ) : (
+                    <div className={`grid gap-1.5 ${newCutShape === 'arch' ? 'grid-cols-4' : 'grid-cols-4'}`}>
+                      <label>
+                        <span className="text-[10px] text-zinc-500">Szer.</span>
+                        <NumericInput
+                          min={20}
+                          max={3000}
+                          step={10}
+                          value={newCutW}
+                          onChange={(val) => {
+                            setNewCutW(val);
+                            if (newCutShape === 'arch' && newCutArchStyle === 'semicircle') {
+                              setNewCutArchRise(Math.round(val / 2));
+                            }
+                          }}
+                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                        />
+                      </label>
+                      <label>
+                        <span className="text-[10px] text-zinc-500">Wys.</span>
+                        <NumericInput
+                          min={20}
+                          max={3000}
+                          step={10}
+                          value={newCutH}
+                          onChange={(val) => setNewCutH(val)}
+                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                        />
+                      </label>
+                      {newCutShape === 'arch' ? (
+                        <label>
+                          <span className="text-[10px] text-zinc-500">Strzałka</span>
+                          <NumericInput
+                            min={15}
+                            max={1500}
+                            step={10}
+                            value={newCutArchRise}
+                            onChange={(val) => setNewCutArchRise(val)}
+                            className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                          />
+                        </label>
+                      ) : (
+                        <label>
+                          <span className="text-[10px] text-zinc-500">Przes. Y</span>
+                          <NumericInput
+                            step={10}
+                            value={newCutY}
+                            onChange={(val) => setNewCutY(val)}
+                            className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                          />
+                        </label>
+                      )}
+                      <label>
+                        <span className="text-[10px] text-zinc-500">
+                          {newCutOpenEdge === 'left' || newCutOpenEdge === 'right' ? 'Przes. Y' : 'Przes. X'}
+                        </span>
+                        <NumericInput
+                          step={10}
+                          value={newCutOpenEdge === 'left' || newCutOpenEdge === 'right' ? newCutY : newCutX}
+                          onChange={(val) =>
+                            newCutOpenEdge === 'left' || newCutOpenEdge === 'right'
+                              ? setNewCutY(val)
+                              : setNewCutX(val)
+                          }
+                          className="w-full rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-[11px] font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {/* Quick 1-click doghouse/portal arched entrance helper */}
+                  {newCutShape === 'arch' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const dims = [part.width, part.height, part.depth].sort((a, b) => a - b);
+                        const faceW = part.width <= part.height && part.width <= part.depth ? part.depth : part.width;
+                        const faceH = part.height <= part.width && part.height <= part.depth ? part.depth : part.height;
+                        const autoW = Math.max(80, Math.round((Math.max(dims[1], faceW) * 0.48) / 10) * 10);
+                        const autoH = Math.max(100, Math.round((Math.max(dims[1], faceH) * 0.68) / 10) * 10);
+                        const autoRise =
+                          newCutArchStyle === 'semicircle'
+                            ? Math.round(autoW / 2)
+                            : newCutArchStyle === 'segmental'
+                              ? Math.round(autoW * 0.24)
+                              : newCutArchStyle === 'gothic'
+                                ? Math.round(autoW * 0.58)
+                                : Math.round(autoW * 0.34);
+                        setNewCutW(autoW);
+                        setNewCutH(autoH);
+                        setNewCutArchRise(Math.min(autoH - 10, autoRise));
+                        setNewCutOpenEdge('bottom');
+                        setNewCutX(0);
+                        setNewCutY(0);
+                      }}
+                      className="w-full rounded-lg border border-sky-500/35 bg-sky-500/10 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/20 cursor-pointer"
+                    >
+                      Dobierz wymiary wejścia do tej płyty (środek, od dołu)
+                    </button>
                   )}
 
                   <button
                     type="button"
                     onClick={() => {
+                      const archNames: Record<ArchCutoutStyle, string> = {
+                        semicircle: 'Łuk półokrągły',
+                        segmental: 'Łuk spłaszczony',
+                        gothic: 'Ostrołuk',
+                        elliptical: 'Łuk eliptyczny',
+                      };
+                      const edgeLabels: Record<CutoutOpenEdge, string> = {
+                        none: '',
+                        bottom: ' (od dołu)',
+                        top: ' (od góry)',
+                        left: ' (lewo)',
+                        right: ' (prawo)',
+                      };
                       const nextCut: PartCutout = {
                         id: `cut_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
                         shape: newCutShape,
@@ -2191,47 +2525,69 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         widthMm: newCutShape === 'circle' ? newCutDia : Math.max(20, newCutW),
                         heightMm: newCutShape === 'circle' ? newCutDia : Math.max(20, newCutH),
                         diameterMm: newCutShape === 'circle' ? Math.max(12, newCutDia) : undefined,
+                        archStyle: newCutShape === 'arch' ? newCutArchStyle : undefined,
+                        archRiseMm: newCutShape === 'arch' ? Math.max(15, newCutArchRise) : undefined,
+                        openEdge: newCutOpenEdge !== 'none' ? newCutOpenEdge : undefined,
                         label:
                           newCutShape === 'circle'
-                            ? `Otwór Ø${newCutDia}`
-                            : `Wycięcie ${newCutW}×${newCutH}`,
+                            ? `Otwór Ø${newCutDia}${edgeLabels[newCutOpenEdge]}`
+                            : newCutShape === 'arch'
+                              ? `${archNames[newCutArchStyle]} ${newCutW}×${newCutH}${edgeLabels[newCutOpenEdge]}`
+                              : newCutShape === 'oval'
+                                ? `Owal ${newCutW}×${newCutH}${edgeLabels[newCutOpenEdge]}`
+                                : `Wycięcie ${newCutW}×${newCutH}${edgeLabels[newCutOpenEdge]}`,
                       };
                       onUpdatePart(part.id, {
                         cutouts: [...(part.cutouts ?? []), nextCut],
                       });
                     }}
-                    className="w-full rounded-lg border border-amber-500/40 bg-amber-500/15 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+                    className="w-full rounded-lg border border-amber-500/40 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/25 cursor-pointer"
                   >
-                    + Wytnij otwór w płycie 3D
+                    + Wytnij {newCutShape === 'arch' ? 'łuk' : newCutShape === 'oval' ? 'owal' : 'otwór'} w płycie 3D
                   </button>
 
                   {part.cutouts && part.cutouts.length > 0 && (
                     <div className="space-y-1 pt-1">
-                      {part.cutouts.map((c) => (
-                        <div
-                          key={c.id}
-                          className="flex items-center justify-between rounded-md bg-zinc-950 px-2 py-1 text-[11px]"
-                        >
-                          <span className="font-mono-num text-zinc-300 truncate">
-                            {c.shape === 'circle'
-                              ? `Ø${c.diameterMm ?? c.widthMm} mm`
-                              : `${c.widthMm}×${c.heightMm} mm`}{' '}
-                            ({c.xMm}, {c.yMm})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onUpdatePart(part.id, {
-                                cutouts: part.cutouts?.filter((x) => x.id !== c.id),
-                              })
-                            }
-                            className="text-zinc-500 hover:text-red-400 p-0.5 cursor-pointer"
-                            aria-label="Usuń wycięcie"
+                      {part.cutouts.map((c) => {
+                        const edgeTag =
+                          c.openEdge && c.openEdge !== 'none'
+                            ? c.openEdge === 'bottom'
+                              ? 'od dołu'
+                              : c.openEdge === 'top'
+                                ? 'od góry'
+                                : c.openEdge === 'left'
+                                  ? 'lewo'
+                                  : 'prawo'
+                            : `${c.xMm}, ${c.yMm}`;
+                        return (
+                          <div
+                            key={c.id}
+                            className="flex items-center justify-between gap-2 rounded-md bg-zinc-950 px-2 py-1 text-[11px]"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
+                            <span className="font-mono-num text-zinc-300 truncate">
+                              {c.label ||
+                                (c.shape === 'circle'
+                                  ? `Ø${c.diameterMm ?? c.widthMm} mm`
+                                  : c.shape === 'arch'
+                                    ? `Łuk ${c.widthMm}×${c.heightMm} mm`
+                                    : `${c.widthMm}×${c.heightMm} mm`)}{' '}
+                              <span className="text-zinc-500">({edgeTag})</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdatePart(part.id, {
+                                  cutouts: part.cutouts?.filter((x) => x.id !== c.id),
+                                })
+                              }
+                              className="text-zinc-500 hover:text-red-400 p-0.5 cursor-pointer shrink-0"
+                              aria-label="Usuń wycięcie"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

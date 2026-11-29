@@ -15,7 +15,11 @@ import {
   getPartQuaternion,
   getPartWorldBox,
 } from './carpentry';
-import { getProjectDimensionsMm } from './geometry';
+import {
+  getCutoutOutlinePointsMm,
+  getPanelOuterPolygonWithCutoutsMm,
+  getProjectDimensionsMm,
+} from './geometry';
 import {
   isMaterialGrainDirectional,
   nestLinearProfiles,
@@ -146,6 +150,18 @@ export function getBoardOutline2D(
       [faceW, tr],
       [0, tl],
     ];
+  }
+  const hasOpenEdge = Boolean(
+    part.cutouts?.some((c) => c.openEdge && c.openEdge !== 'none')
+  );
+  if (hasOpenEdge || (part.cornerRadiusMm ?? 0) > 0.5) {
+    return getPanelOuterPolygonWithCutoutsMm(
+      faceW,
+      faceH,
+      part.cornerRadiusMm ?? 0,
+      part.cutouts,
+      24
+    );
   }
   return [
     [0, 0],
@@ -794,12 +810,20 @@ export function generateProjectDxf(
       addLine('OUTLINE', ox + x1, oy + y1, ox + x2, oy + y2);
     }
 
-    // 2. Internal cutouts on layer CUTOUT
+    // 2. Internal cutouts on layer CUTOUT (open-edge cutouts are already carved in OUTLINE)
     for (const c of map.cutouts) {
+      if (c.openEdge && c.openEdge !== 'none') continue;
       const cx = ox + w / 2 + c.xMm;
       const cy = oy + h / 2 + c.yMm;
       if (c.shape === 'circle') {
         addCircle('CUTOUT', cx, cy, (c.diameterMm ?? c.widthMm) / 2);
+      } else if (c.shape === 'arch' || c.shape === 'oval') {
+        const cPts = getCutoutOutlinePointsMm(c, w, h, 24);
+        for (let i = 0; i < cPts.length; i++) {
+          const [x1, y1] = cPts[i];
+          const [x2, y2] = cPts[(i + 1) % cPts.length];
+          addLine('CUTOUT', ox + w / 2 + x1, oy + h / 2 + y1, ox + w / 2 + x2, oy + h / 2 + y2);
+        }
       } else {
         const hw = c.widthMm / 2;
         const hh = c.heightMm / 2;
@@ -1196,11 +1220,21 @@ export function printTechnicalDocumentation(params: {
         ? `<line x1="${(pad + led.x1).toFixed(1)}" y1="${(pad + map.faceHeightMm - led.y1).toFixed(1)}" x2="${(pad + led.x2).toFixed(1)}" y2="${(pad + map.faceHeightMm - led.y2).toFixed(1)}" stroke="#F59E0B" stroke-width="${Math.max(6, led.widthMm)}" stroke-linecap="butt" opacity="0.85" />`
         : '';
       const cutoutsSvg = map.cutouts
+        .filter((c) => !c.openEdge || c.openEdge === 'none')
         .map((c) => {
           const cx = pad + map.faceWidthMm / 2 + c.xMm;
           const cy = pad + map.faceHeightMm - (map.faceHeightMm / 2 + c.yMm);
           if (c.shape === 'circle') {
             return `<circle cx="${cx}" cy="${cy}" r="${(c.diameterMm ?? c.widthMm) / 2}" fill="#FEF2F2" stroke="#DC2626" stroke-width="3" stroke-dasharray="10 6" />`;
+          }
+          if (c.shape === 'arch' || c.shape === 'oval') {
+            const pts = getCutoutOutlinePointsMm(c, map.faceWidthMm, map.faceHeightMm, 24)
+              .map(
+                ([px, py]) =>
+                  `${(pad + map.faceWidthMm / 2 + px).toFixed(1)},${(pad + map.faceHeightMm - (map.faceHeightMm / 2 + py)).toFixed(1)}`
+              )
+              .join(' ');
+            return `<polygon points="${pts}" fill="#FEF2F2" stroke="#DC2626" stroke-width="3" stroke-dasharray="10 6" />`;
           }
           return `<rect x="${cx - c.widthMm / 2}" y="${cy - c.heightMm / 2}" width="${c.widthMm}" height="${c.heightMm}" fill="#FEF2F2" stroke="#DC2626" stroke-width="3" stroke-dasharray="10 6" />`;
         })

@@ -18,6 +18,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  ArchCutoutStyle,
   FurniturePart,
   MATERIAL_CATALOG,
   MaterialId,
@@ -26,6 +27,7 @@ import {
   computePolygonAreaM2,
   ensureCounterClockwise,
   partToEditablePolygon,
+  sampleArchCurve2D,
 } from '../engine/geometry';
 import { findSelfIntersectingEdges } from '../engine/carpentry';
 import { getMaterialSwatchDataUrl } from '../engine/materials';
@@ -126,7 +128,114 @@ const QUICK_SHAPES: QuickShapePreset[] = [
       [-500, 0],
     ],
   },
+  {
+    id: 'arch_doorway',
+    label: 'Wejście łukowe',
+    defaultName: 'Ściana z wejściem łukowym',
+    orientation: 'vertical',
+    points: buildArchSketchPolygon('doorway', 'semicircle', 680, 600, 320, 420, 160),
+  },
+  {
+    id: 'arch_top',
+    label: 'Góra w łuk',
+    defaultName: 'Płyta z łukiem u góry',
+    orientation: 'vertical',
+    points: buildArchSketchPolygon('top_arch', 'semicircle', 600, 700, 600, 700, 300),
+  },
+  {
+    id: 'arch_half',
+    label: 'Łuk / Półkole',
+    defaultName: 'Łuk konstrukcyjny',
+    orientation: 'vertical',
+    points: buildArchSketchPolygon('arch_only', 'semicircle', 600, 300, 600, 300, 300),
+  },
 ];
+
+type ArchSketchKind = 'doorway' | 'top_arch' | 'arch_only';
+
+function buildArchSketchPolygon(
+  kind: ArchSketchKind,
+  style: ArchCutoutStyle,
+  boardW: number,
+  boardH: number,
+  openW: number,
+  openH: number,
+  riseMm: number
+): [number, number][] {
+  const W = Math.max(120, Math.round(boardW));
+  const H = Math.max(100, Math.round(boardH));
+  const hw = W / 2;
+  const hh = H / 2;
+
+  if (kind === 'arch_only') {
+    const rise = Math.max(30, Math.min(H, riseMm > 0 ? riseMm : H));
+    const archPts = sampleArchCurve2D(0, hw, -rise / 2, rise, style, 24);
+    const pts: [number, number][] = [];
+    for (const [x, y] of archPts) {
+      pts.push([Math.round(x), Math.round(y)]);
+    }
+    return pts;
+  }
+
+  if (kind === 'top_arch') {
+    const maxRise = Math.max(20, H - 30);
+    const defaultRise =
+      style === 'semicircle'
+        ? Math.min(maxRise, hw)
+        : style === 'segmental'
+          ? Math.min(maxRise, Math.round(hw * 0.45))
+          : style === 'gothic'
+            ? Math.min(maxRise, Math.round(hw * 1.15))
+            : Math.min(maxRise, Math.round(hw * 0.65));
+    const rise = Math.max(20, Math.min(maxRise, riseMm > 0 ? riseMm : defaultRise));
+    const ySpring = hh - rise;
+    const archPts = sampleArchCurve2D(0, hw, ySpring, rise, style, 24);
+    const pts: [number, number][] = [
+      [-hw, -hh],
+      [hw, -hh],
+    ];
+    for (let i = archPts.length - 1; i >= 0; i--) {
+      pts.push([Math.round(archPts[i][0]), Math.round(archPts[i][1])]);
+    }
+    return pts;
+  }
+
+  // 'doorway': rectangular wall panel with smooth bottom-open arch entrance
+  const ow = Math.max(60, Math.min(W - 40, Math.round(openW)));
+  const oh = Math.max(60, Math.min(H - 30, Math.round(openH)));
+  const ohw = ow / 2;
+  const maxRise = Math.max(20, oh - 10);
+  const defaultRise =
+    style === 'semicircle'
+      ? Math.min(maxRise, ohw)
+      : style === 'segmental'
+        ? Math.min(maxRise, Math.round(ohw * 0.45))
+        : style === 'gothic'
+          ? Math.min(maxRise, Math.round(ohw * 1.15))
+          : Math.min(maxRise, Math.round(ohw * 0.65));
+  const rise = Math.max(20, Math.min(maxRise, riseMm > 0 ? riseMm : defaultRise));
+  const ySpring = -hh + (oh - rise);
+  const archPts = sampleArchCurve2D(0, ohw, ySpring, rise, style, 24);
+
+  const pts: [number, number][] = [
+    [-hw, -hh],
+    [-ohw, -hh],
+  ];
+  for (const [x, y] of archPts) {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(prev[0] - rx, prev[1] - ry) > 1) {
+      pts.push([rx, ry]);
+    }
+  }
+  const last = pts[pts.length - 1];
+  if (!last || Math.hypot(last[0] - ohw, last[1] - -hh) > 1) {
+    pts.push([ohw, -hh]);
+  }
+  pts.push([hw, -hh], [hw, hh], [-hw, hh]);
+  return pts;
+}
 
 const SNAP_OPTIONS = [10, 25, 50, 100, 0];
 const THICKNESS_PRESETS = [12, 18, 22, 38];
@@ -179,6 +288,16 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
   const [snapMm, setSnapMm] = useState(25);
   const [angleLock, setAngleLock] = useState<'off' | '90' | '45'>('off');
   const [stepLenMm, setStepLenMm] = useState(400);
+
+  // Parametric Arch Generator state
+  const [archGenOpen, setArchGenOpen] = useState(false);
+  const [archKind, setArchKind] = useState<ArchSketchKind>('doorway');
+  const [archStyle, setArchStyle] = useState<ArchCutoutStyle>('semicircle');
+  const [archBoardW, setArchBoardW] = useState(680);
+  const [archBoardH, setArchBoardH] = useState(600);
+  const [archOpenW, setArchOpenW] = useState(320);
+  const [archOpenH, setArchOpenH] = useState(420);
+  const [archRise, setArchRise] = useState(160);
 
   // 2D Canvas Camera (world mm -> SVG px)
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -883,6 +1002,17 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
             <span className="text-[11px] text-zinc-500 whitespace-nowrap shrink-0">
               Gotowe bazy:
             </span>
+            <button
+              type="button"
+              onClick={() => setArchGenOpen((o) => !o)}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                archGenOpen
+                  ? 'border-amber-400 bg-amber-500 text-zinc-950'
+                  : 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+              }`}
+            >
+              Generator łuku
+            </button>
             {QUICK_SHAPES.map((qs) => (
               <button
                 key={qs.id}
@@ -894,6 +1024,168 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
               </button>
             ))}
           </div>
+
+          {/* Parametric Arch Generator Panel */}
+          {archGenOpen && (
+            <div className="border-b border-amber-500/30 bg-[#171920] px-3 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5 border border-zinc-800">
+                  {(
+                    [
+                      { id: 'doorway', label: 'Wejście łukowe' },
+                      { id: 'top_arch', label: 'Góra w łuk' },
+                      { id: 'arch_only', label: 'Sam łuk' },
+                    ] as { id: ArchSketchKind; label: string }[]
+                  ).map((k) => (
+                    <button
+                      key={k.id}
+                      type="button"
+                      onClick={() => setArchKind(k.id)}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                        archKind === k.id
+                          ? 'bg-amber-500 text-zinc-950 font-semibold'
+                          : 'text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5 border border-zinc-800">
+                  {(
+                    [
+                      { id: 'semicircle', label: 'Półokrągły' },
+                      { id: 'segmental', label: 'Spłaszczony' },
+                      { id: 'gothic', label: 'Ostrołuk' },
+                      { id: 'elliptical', label: 'Eliptyczny' },
+                    ] as { id: ArchCutoutStyle; label: string }[]
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => {
+                        setArchStyle(st.id);
+                        const span = archKind === 'doorway' ? archOpenW : archBoardW;
+                        const suggested =
+                          st.id === 'semicircle'
+                            ? Math.round(span / 2)
+                            : st.id === 'segmental'
+                              ? Math.round(span * 0.24)
+                              : st.id === 'gothic'
+                                ? Math.round(span * 0.58)
+                                : Math.round(span * 0.34);
+                        setArchRise(suggested);
+                      }}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                        archStyle === st.id
+                          ? 'bg-sky-500 text-zinc-950 font-semibold'
+                          : 'text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5 items-end">
+                <label className="block">
+                  <span className="text-[10px] text-zinc-400">Szer. płyty</span>
+                  <NumericInput
+                    min={120}
+                    max={3000}
+                    step={10}
+                    value={archBoardW}
+                    onChange={setArchBoardW}
+                    className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                  />
+                </label>
+                {archKind !== 'arch_only' && (
+                  <label className="block">
+                    <span className="text-[10px] text-zinc-400">Wys. płyty</span>
+                    <NumericInput
+                      min={100}
+                      max={3000}
+                      step={10}
+                      value={archBoardH}
+                      onChange={setArchBoardH}
+                      className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </label>
+                )}
+                {archKind === 'doorway' && (
+                  <>
+                    <label className="block">
+                      <span className="text-[10px] text-zinc-400">Szer. wejścia</span>
+                      <NumericInput
+                        min={60}
+                        max={2500}
+                        step={10}
+                        value={archOpenW}
+                        onChange={setArchOpenW}
+                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-zinc-400">Wys. wejścia</span>
+                      <NumericInput
+                        min={60}
+                        max={2500}
+                        step={10}
+                        value={archOpenH}
+                        onChange={setArchOpenH}
+                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </label>
+                  </>
+                )}
+                <label className="block">
+                  <span className="text-[10px] text-zinc-400">Strzałka łuku</span>
+                  <NumericInput
+                    min={20}
+                    max={1500}
+                    step={10}
+                    value={archRise}
+                    onChange={setArchRise}
+                    className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const poly = buildArchSketchPolygon(
+                      archKind,
+                      archStyle,
+                      archBoardW,
+                      archBoardH,
+                      archOpenW,
+                      archOpenH,
+                      archRise
+                    );
+                    setPoints(poly);
+                    setIsClosed(true);
+                    setMode('edit');
+                    setSelectedIdx(null);
+                    setOrientation('vertical');
+                    if (!editingPart) {
+                      setPartName(
+                        archKind === 'doorway'
+                          ? 'Ściana z wejściem łukowym'
+                          : archKind === 'top_arch'
+                            ? 'Płyta z łukiem u góry'
+                            : 'Łuk konstrukcyjny'
+                      );
+                    }
+                    fitViewToPoints(poly);
+                    setArchGenOpen(false);
+                  }}
+                  className="min-h-[30px] rounded-lg bg-amber-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-amber-400 whitespace-nowrap cursor-pointer"
+                >
+                  Wstaw łuk
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Interactive SVG CAD Canvas */}
           <div className="relative flex-1 min-h-0 overflow-hidden select-none">

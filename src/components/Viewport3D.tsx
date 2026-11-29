@@ -141,6 +141,9 @@ interface Viewport3DProps {
   selectedLegacySlope?: boolean;
   onSelectRoomWall?: (wallIndex: number | null) => void;
   onSelectRoomSlope?: (wallIndex: number | null, isLegacy?: boolean) => void;
+  fitPickActive?: boolean;
+  fitPickSourcePartId?: string | null;
+  onPickFitTarget?: (targetPartId: string, faceNormal: [number, number, number]) => void;
 }
 
 const _vec3A = new THREE.Vector3();
@@ -2774,6 +2777,30 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           }
           return null;
         };
+
+        // Interactive 3D Fit-Target Pick Mode: click ANY part/wall anywhere on screen to fit selected part to it!
+        if (propsRef.current.fitPickActive && propsRef.current.onPickFitTarget) {
+          const targets = collectRaycastTargets();
+          const hits = raycaster.intersectObjects(targets, true);
+          for (const h of hits) {
+            const { partId } = resolveHitIds(h.object);
+            if (!partId || partId === propsRef.current.fitPickSourcePartId) continue;
+            let faceNormal: [number, number, number] = [0, 0, 1];
+            if (h.face) {
+              h.object.updateWorldMatrix(true, false);
+              _mat3A.getNormalMatrix(h.object.matrixWorld);
+              _vec3C.copy(h.face.normal).applyMatrix3(_mat3A).normalize();
+              faceNormal = [
+                Number(_vec3C.x.toFixed(3)),
+                Number(_vec3C.y.toFixed(3)),
+                Number(_vec3C.z.toFixed(3)),
+              ];
+            }
+            propsRef.current.onPickFitTarget(partId, faceNormal);
+            return;
+          }
+          return;
+        }
 
         // In dedicated 3D Wall/Slope Edit Mode, prioritize selecting room walls & roof slopes!
         if (propsRef.current.roomEditMode && propsRef.current.tool !== 'screw') {

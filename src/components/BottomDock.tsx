@@ -54,6 +54,7 @@ import {
   AlignMode,
   CameraPreset,
   EditorTool,
+  FitTargetMode,
   MaterialId,
   SceneBackdropTheme,
   SCREW_CATALOG,
@@ -127,6 +128,8 @@ interface BottomDockProps {
   pairGapLabel?: string | null;
   canFitToSpace?: boolean;
   onFitToSpace?: () => void;
+  onFitToAdjacentSurface?: () => void;
+  onStartFitTargetPick?: (mode: FitTargetMode) => void;
   detectedCavityLabel?: string | null;
   onFillSelectedCavity?: (materialId: MaterialId) => void;
   onSelectAllParts?: () => void;
@@ -283,10 +286,13 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onCycleSceneTheme,
   onEnterPresentation,
   onAddCornerBracket,
+  onFitToAdjacentSurface,
+  onStartFitTargetPick,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
   const [fillPickerOpen, setFillPickerOpen] = useState(false);
+  const [fitPickerOpen, setFitPickerOpen] = useState(false);
 
   const isExpert = uiMode === 'expert';
 
@@ -812,13 +818,17 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      {canFitToSpace && onFitToSpace && (
+                      {canFitToSpace && (onFitToSpace || onStartFitTargetPick) && (
                         <button
                           type="button"
-                          onClick={onFitToSpace}
-                          aria-label="Dopasuj do przestrzeni / luki"
-                          title="Dopasuj rozmiar i pozycję do otaczającej ramy lub wnęki"
-                          className="flex h-9 items-center gap-1 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-2.5 text-[11px] font-semibold text-emerald-200 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap"
+                          onClick={() => setFitPickerOpen((o) => !o)}
+                          aria-label="Dopasuj do ściany lub luki"
+                          title="Dopasuj element do całej ściany, wewnętrznej luki lub wskaż cel w 3D"
+                          className={`flex h-9 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold whitespace-nowrap ${
+                            fitPickerOpen
+                              ? 'border-emerald-300 bg-emerald-500 text-zinc-950'
+                              : 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 active:bg-emerald-500 active:text-zinc-950'
+                          }`}
                         >
                           <Sparkles className="h-3.5 w-3.5" />
                           <span>Dopasuj</span>
@@ -899,6 +909,47 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       </button>
                     </div>
                   </div>
+                  {fitPickerOpen && canFitToSpace && (
+                    <div className="flex items-center gap-1 overflow-x-auto cad-scroll pt-0.5">
+                      {onStartFitTargetPick && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onStartFitTargetPick('surface_cover');
+                            setFitPickerOpen(false);
+                          }}
+                          className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-zinc-950 active:bg-emerald-400 whitespace-nowrap shrink-0"
+                        >
+                          <Crosshair className="h-3 w-3" />
+                          <span>Wskaż cel w 3D</span>
+                        </button>
+                      )}
+                      {onFitToAdjacentSurface && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onFitToAdjacentSurface();
+                            setFitPickerOpen(false);
+                          }}
+                          className="rounded-lg border border-emerald-400/45 bg-emerald-950/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                        >
+                          Cała ściana obok
+                        </button>
+                      )}
+                      {onFitToSpace && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onFitToSpace();
+                            setFitPickerOpen(false);
+                          }}
+                          className="rounded-lg border border-sky-400/45 bg-sky-950/70 px-2.5 py-1.5 text-[11px] font-semibold text-sky-100 active:bg-sky-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                        >
+                          Wewnątrz luki
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {fillPickerOpen && selectedIsSingleWholeGroup && detectedCavityLabel && onFillSelectedCavity && (
                     <div className="flex items-center gap-1 overflow-x-auto cad-scroll pt-0.5">
                       <span className="text-[10px] text-emerald-300 font-mono-num whitespace-nowrap shrink-0 pl-1">
@@ -1931,15 +1982,36 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   </button>
                 ) : selectedPartName && tool !== 'screw' ? (
                   <>
+                    {canFitToSpace && onStartFitTargetPick && (
+                      <button
+                        type="button"
+                        onClick={() => onStartFitTargetPick('surface_cover')}
+                        title="Kliknij dowolną ścianę, ramę lub element w 3D, aby dopasować tam zaznaczony obiekt"
+                        className="flex h-7 items-center gap-1 rounded-lg bg-emerald-500 px-2.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                        <span>Dopasuj do...</span>
+                      </button>
+                    )}
+                    {canFitToSpace && onFitToAdjacentSurface && (
+                      <button
+                        type="button"
+                        onClick={onFitToAdjacentSurface}
+                        title="Dopasuj płytę do całej powierzchni sąsiedniej ściany / ramy"
+                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>Cała ściana</span>
+                      </button>
+                    )}
                     {canFitToSpace && onFitToSpace && (
                       <button
                         type="button"
                         onClick={onFitToSpace}
-                        title="Automatycznie dopasuj wymiary i pozycję elementu do otaczającej ramy, luki lub wnęki"
-                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
+                        title="Wpasuj element do wewnętrznej luki ramy lub wnęki"
+                        className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>Dopasuj do luki</span>
+                        <span>W lukę</span>
                       </button>
                     )}
                     {canGroupSelected && (
