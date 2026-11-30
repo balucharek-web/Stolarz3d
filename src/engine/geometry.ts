@@ -304,10 +304,10 @@ export function sampleArchCurve2D(
     return pts;
   }
 
-  // Classic semicircular arch (r = hw)
+  // Classic semicircular arch (exact crown at ySpring + h, vertical tangents at ±hw)
   for (let i = 0; i <= segs; i++) {
     const a = Math.PI * (1 - i / segs);
-    pts.push([cx + hw * Math.cos(a), ySpring + hw * Math.sin(a)]);
+    pts.push([cx + hw * Math.cos(a), ySpring + h * Math.sin(a)]);
   }
   return pts;
 }
@@ -322,39 +322,40 @@ export function buildArchBeamPolygon2D(
   riseMm: number,
   beamWidthMm: number,
   style: ArchCutoutStyle = 'semicircle',
-  segments = 28
+  segments = 32
 ): [number, number][] {
-  const W = Math.max(80, Math.round(spanMm));
+  const W = Math.max(40, spanMm);
   const hw = W / 2;
-  const rise = Math.max(30, Math.round(riseMm > 0 ? riseMm : hw));
-  const bw = Math.max(10, Math.min(Math.round(beamWidthMm), Math.round(hw - 12), Math.round(rise - 12)));
+  const rise = Math.max(25, riseMm > 0 ? riseMm : hw);
+  const bw = Math.max(8, Math.min(beamWidthMm, hw - 6, rise - 6));
   const yBase = -rise / 2;
 
   const outerPts = sampleArchCurve2D(0, hw, yBase, rise, style, segments);
-  const innerHw = Math.max(10, hw - bw);
-  const innerRise = Math.max(12, rise - bw);
+  const innerHw = Math.max(6, hw - bw);
+  const innerRise = Math.max(8, rise - bw);
   const innerPts = sampleArchCurve2D(0, innerHw, yBase, innerRise, style, segments);
 
+  const r1 = (v: number) => Math.round(v * 10) / 10;
   const pts: [number, number][] = [];
-  const pushUnique = (x: number, y: number) => {
-    const rx = Math.round(x);
-    const ry = Math.round(y);
+  const pushUnique = (x: number, y: number, force = false) => {
+    const rx = r1(x);
+    const ry = r1(y);
     const prev = pts[pts.length - 1];
-    if (!prev || Math.hypot(prev[0] - rx, prev[1] - ry) > 1) {
+    if (force || !prev || Math.hypot(prev[0] - rx, prev[1] - ry) > 0.25) {
       pts.push([rx, ry]);
     }
   };
 
-  for (const [x, y] of outerPts) {
-    pushUnique(x, y);
-  }
+  outerPts.forEach(([x, y], idx) => {
+    pushUnique(x, y, idx === 0 || idx === outerPts.length - 1);
+  });
   for (let i = innerPts.length - 1; i >= 0; i--) {
-    pushUnique(innerPts[i][0], innerPts[i][1]);
+    pushUnique(innerPts[i][0], innerPts[i][1], i === innerPts.length - 1 || i === 0);
   }
   if (pts.length > 2) {
     const first = pts[0];
     const last = pts[pts.length - 1];
-    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1) {
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.25) {
       pts.pop();
     }
   }
@@ -1075,21 +1076,64 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     return geo;
   }
 
-  // Custom 2D sketched polygon extruded along local Z (or live parametric curved arch beam)
+  // Parametric hollow curved timber arch beam ("kantówka w łuku"):
+  // Build directly in exact meters with exact inward/outward bevel compensation on BOTH
+  // the outer rim AND inner arch opening so feet match vertical posts with 0.00 mm step!
+  if (part.kind === 'custom' && part.archBeam) {
+    const bevel = Math.min(0.0012, w * 0.04, h * 0.04, d * 0.12);
+    const innerD = Math.max(0.002, d - bevel * 2);
+    const bwM = Math.max(
+      0.008,
+      Math.min(part.archBeam.beamWidthMm * MM_TO_M, w * 0.5 - 0.006, h - 0.006)
+    );
+
+    const yBase = -h * 0.5 + bevel;
+    // Outer contour shrinks inward by -bevel so ExtrudeGeometry bevel expands it to exact ±w/2, +h/2
+    const outerHw = Math.max(0.006, w * 0.5 - bevel);
+    const outerRise = Math.max(0.006, h - bevel * 2);
+    // Inner contour expands outward into the solid by +bevel (innerHw + bevel, innerCrown + bevel)
+    // so ExtrudeGeometry bevel pushing into the doorway lands at exact ±(w/2 - bwM) and +(h/2 - bwM)!
+    const innerHw = Math.max(0.003, Math.min(outerHw - 0.002, w * 0.5 - bwM + bevel));
+    const innerRise = Math.max(0.003, Math.min(outerRise - 0.002, h - bwM));
+
+    const outerPts = sampleArchCurve2D(0, outerHw, yBase, outerRise, part.archBeam.style, 40);
+    const innerPts = sampleArchCurve2D(0, innerHw, yBase, innerRise, part.archBeam.style, 40);
+
+    const rawRing: [number, number][] = [];
+    for (const pt of outerPts) rawRing.push(pt);
+    for (let i = innerPts.length - 1; i >= 0; i--) rawRing.push(innerPts[i]);
+    const ccwPts = ensureCounterClockwise(rawRing);
+
+    const shape = new THREE.Shape();
+    ccwPts.forEach(([mx, my], idx) => {
+      if (idx === 0) shape.moveTo(mx, my);
+      else shape.lineTo(mx, my);
+    });
+    shape.closePath();
+
+    const geo = new THREE.ExtrudeGeometry(shape, {
+      depth: innerD,
+      bevelEnabled: bevel > 0.0002,
+      bevelThickness: bevel,
+      bevelSize: bevel,
+      bevelSegments: 2,
+      steps: 1,
+    });
+
+    geo.translate(0, 0, -innerD / 2);
+    geo.computeVertexNormals();
+    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'z', part.id, true);
+    assignFaceEdgeGroups(geo, [w, h, d], 'z', true);
+    return geo;
+  }
+
+  // Custom 2D sketched polygon extruded along local Z
   if (
     part.kind === 'custom' &&
-    (part.archBeam || (part.customPolygon && part.customPolygon.length >= 3))
+    part.customPolygon &&
+    part.customPolygon.length >= 3
   ) {
-    const rawPoly = part.archBeam
-      ? buildArchBeamPolygon2D(
-          part.width,
-          part.height,
-          part.archBeam.beamWidthMm,
-          part.archBeam.style,
-          32
-        )
-      : part.customPolygon!;
-    const pts = ensureCounterClockwise(rawPoly);
+    const pts = ensureCounterClockwise(part.customPolygon);
     let minX = Infinity,
       maxX = -Infinity,
       minY = Infinity,

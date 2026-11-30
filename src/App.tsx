@@ -6088,6 +6088,8 @@ export default function App() {
 
       <TimberStructureModal
         open={timberModalOpen}
+        parts={project.parts}
+        selectedPartIds={selectedPartIds}
         onClose={() => setTimberModalOpen(false)}
         onInsertStructure={handleInsertTimberStructure}
       />

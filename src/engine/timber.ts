@@ -847,6 +847,467 @@ export function buildTimberStructure(
   return { parts, fasteners, groupId };
 }
 
+export type StandaloneRoofType = 'gable' | 'shed' | 'flat';
+export type RoofRidgeAxis = 'z' | 'x';
+export type ShedSlopeDirection = 'back' | 'front' | 'left' | 'right';
+
+export interface StandaloneRoofConfig {
+  roofType: StandaloneRoofType;
+  widthMm: number;
+  depthMm: number;
+  centerXMm: number;
+  centerZMm: number;
+  baseYMm: number;
+  pitchDeg: number;
+  overhangEaveMm: number;
+  overhangGableMm: number;
+  ridgeAxis: RoofRidgeAxis;
+  shedSlopeDir: ShedSlopeDirection;
+  includeRafters: boolean;
+  rafterWidthMm: number;
+  rafterHeightMm: number;
+  rafterSpacingMm: number;
+  rafterMaterial: MaterialId;
+  includeDeck: boolean;
+  deckThicknessMm: number;
+  deckMaterial: MaterialId;
+  includeGables: boolean;
+  gableThicknessMm: number;
+  gableMaterial: MaterialId;
+  groupRoof: boolean;
+}
+
+export interface RoofTargetFootprint {
+  widthMm: number;
+  depthMm: number;
+  baseYMm: number;
+  minYMm: number;
+  centerXMm: number;
+  centerZMm: number;
+  partCount: number;
+  dominantPanelMaterial: MaterialId;
+  dominantFrameMaterial: MaterialId;
+}
+
+/**
+ * Measures the exact world-space footprint & top elevation of an existing set of user-built parts
+ * so a standalone roof can be placed squarely on top with 0 mm guesswork.
+ */
+export function computeRoofTargetFootprint(
+  parts: FurniturePart[]
+): RoofTargetFootprint | null {
+  const structural = parts.filter(
+    (p) => !p.hidden && p.kind !== 'appliance' && p.hardwareTag !== 'timber_connector'
+  );
+  if (structural.length === 0) return null;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  const panelMatCounts = new Map<MaterialId, number>();
+  const frameMatCounts = new Map<MaterialId, number>();
+
+  for (const p of structural) {
+    const b = getPartWorldBox(p);
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxY > maxY) maxY = b.maxY;
+    if (b.minZ < minZ) minZ = b.minZ;
+    if (b.maxZ > maxZ) maxZ = b.maxZ;
+
+    if (p.materialId !== 'styrofoam_eps' && p.materialId !== 'mineral_wool') {
+      if (p.kind === 'profile') {
+        frameMatCounts.set(p.materialId, (frameMatCounts.get(p.materialId) ?? 0) + 1);
+      } else {
+        panelMatCounts.set(p.materialId, (panelMatCounts.get(p.materialId) ?? 0) + 1);
+      }
+    }
+  }
+
+  let dominantPanelMaterial: MaterialId = 'osb3';
+  let maxPanelCount = 0;
+  for (const [m, c] of panelMatCounts) {
+    if (c > maxPanelCount) {
+      maxPanelCount = c;
+      dominantPanelMaterial = m;
+    }
+  }
+
+  let dominantFrameMaterial: MaterialId = 'pine_timber';
+  let maxFrameCount = 0;
+  for (const [m, c] of frameMatCounts) {
+    if (c > maxFrameCount) {
+      maxFrameCount = c;
+      dominantFrameMaterial = m;
+    }
+  }
+
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  return {
+    widthMm: Math.max(100, r1(maxX - minX)),
+    depthMm: Math.max(100, r1(maxZ - minZ)),
+    baseYMm: r1(maxY),
+    minYMm: r1(minY),
+    centerXMm: r1((minX + maxX) / 2),
+    centerZMm: r1((minZ + maxZ) / 2),
+    partCount: structural.length,
+    dominantPanelMaterial,
+    dominantFrameMaterial,
+  };
+}
+
+/**
+ * Generates ONLY a custom standalone 3D roof (gable, shed, or flat — rafters, ridge beam,
+ * optional triangular gables, and roof sheathing/covering) resting cleanly at `cfg.baseYMm`
+ * centered over the user's existing structure at `(cfg.centerXMm, cfg.centerZMm)`.
+ */
+export function buildStandaloneRoof(
+  cfg: StandaloneRoofConfig
+): { parts: FurniturePart[]; fasteners: Fastener[]; groupId?: string } {
+  const parts: FurniturePart[] = [];
+  const stamp = Date.now().toString(36);
+  const groupId = cfg.groupRoof ? `Dach ${stamp.slice(-3).toUpperCase()}` : undefined;
+  let seq = 1;
+  const mkId = (prefix: string) => `${prefix}_${stamp}_${seq++}`;
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+
+  const W = Math.max(120, cfg.widthMm);
+  const D = Math.max(120, cfg.depthMm);
+  const baseY = cfg.baseYMm;
+  const pitchDegRaw = Math.max(5, Math.min(55, cfg.pitchDeg));
+  const pitchRad = THREE.MathUtils.degToRad(pitchDegRaw);
+  const overhangEave = Math.max(0, Math.min(800, cfg.overhangEaveMm));
+  const overhangGable = Math.max(0, Math.min(800, cfg.overhangGableMm));
+  const rafterW = Math.max(20, Math.min(160, Math.round(cfg.rafterWidthMm)));
+  const rafterH = Math.max(30, Math.min(260, Math.round(cfg.rafterHeightMm)));
+  const spacing = Math.max(150, Math.min(1200, Math.round(cfg.rafterSpacingMm)));
+  const deckT = Math.max(6, Math.min(60, Math.round(cfg.deckThicknessMm)));
+  const gableT = Math.max(8, Math.min(60, Math.round(cfg.gableThicknessMm)));
+
+  // Determine canonical orientation yaw so all geometry is built cleanly in local frame then rotated around Y
+  let yawDeg = 0;
+  let span = W;
+  let run = D;
+
+  if (cfg.roofType === 'gable') {
+    if (cfg.ridgeAxis === 'x') {
+      yawDeg = 90;
+      span = D;
+      run = W;
+    }
+  } else if (cfg.roofType === 'shed') {
+    if (cfg.shedSlopeDir === 'front') {
+      yawDeg = 180;
+    } else if (cfg.shedSlopeDir === 'left') {
+      yawDeg = 90;
+      span = D;
+      run = W;
+    } else if (cfg.shedSlopeDir === 'right') {
+      yawDeg = -90;
+      span = D;
+      run = W;
+    }
+  }
+
+  const yawRad = THREE.MathUtils.degToRad(yawDeg);
+  const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yawRad);
+
+  const transformPart = (
+    localPos: [number, number, number],
+    localRotDeg: [number, number, number]
+  ): { position: [number, number, number]; rotation: [number, number, number] } => {
+    const v = new THREE.Vector3(localPos[0], localPos[1], localPos[2]);
+    if (Math.abs(yawDeg) > 0.01) {
+      v.applyQuaternion(qYaw);
+    }
+    const qLocal = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(localRotDeg[0]),
+        THREE.MathUtils.degToRad(localRotDeg[1]),
+        THREE.MathUtils.degToRad(localRotDeg[2]),
+        'XYZ'
+      )
+    );
+    const qFinal = Math.abs(yawDeg) > 0.01 ? qYaw.clone().multiply(qLocal) : qLocal;
+    const eFinal = new THREE.Euler().setFromQuaternion(qFinal, 'XYZ');
+    return {
+      position: [r1(cfg.centerXMm + v.x), r1(v.y), r1(cfg.centerZMm + v.z)],
+      rotation: [
+        r1(THREE.MathUtils.radToDeg(eFinal.x)),
+        r1(THREE.MathUtils.radToDeg(eFinal.y)),
+        r1(THREE.MathUtils.radToDeg(eFinal.z)),
+      ],
+    };
+  };
+
+  const pushPart = (
+    prefix: string,
+    name: string,
+    kind: FurniturePart['kind'],
+    w: number,
+    h: number,
+    d: number,
+    localPos: [number, number, number],
+    localRotDeg: [number, number, number],
+    materialId: MaterialId,
+    extra?: Partial<FurniturePart>
+  ) => {
+    const { position, rotation } = transformPart(localPos, localRotDeg);
+    parts.push({
+      id: mkId(prefix),
+      name,
+      kind,
+      materialId,
+      width: Math.max(4, r1(w)),
+      height: Math.max(4, r1(h)),
+      depth: Math.max(4, r1(d)),
+      position,
+      rotation,
+      groupId,
+      ...extra,
+    });
+  };
+
+  if (cfg.roofType === 'gable') {
+    const halfSpan = span / 2;
+    const ridgeRise = Math.max(25, halfSpan * Math.tan(pitchRad));
+    const slopeHoriz = halfSpan + overhangEave;
+    const slopeLen = slopeHoriz / Math.cos(pitchRad);
+    const roofLenZ = run + 2 * overhangGable;
+    const pitchDeg = r1(pitchDegRaw);
+
+    // Midpoint of the underside plane from ridge (0, baseY + ridgeRise) to eave (-slopeHoriz, baseY - overhangEave*tan)
+    const uMidX = -slopeHoriz / 2;
+    const uMidY = baseY + ridgeRise - (slopeHoriz / 2) * Math.tan(pitchRad);
+
+    // 1. Optional triangular gable infills (front & back, flush with wall faces)
+    if (cfg.includeGables) {
+      const triPoly: [number, number][] = [
+        [r1(-halfSpan), r1(-ridgeRise / 2)],
+        [r1(halfSpan), r1(-ridgeRise / 2)],
+        [0, r1(ridgeRise / 2)],
+      ];
+      const gableZ = Math.max(0, run / 2 - gableT / 2);
+      pushPart(
+        'rg',
+        'Szczyt dachu #1',
+        'custom',
+        span,
+        ridgeRise,
+        gableT,
+        [0, baseY + ridgeRise / 2, gableZ],
+        [0, 0, 0],
+        cfg.gableMaterial,
+        { customPolygon: triPoly }
+      );
+      pushPart(
+        'rg',
+        'Szczyt dachu #2',
+        'custom',
+        span,
+        ridgeRise,
+        gableT,
+        [0, baseY + ridgeRise / 2, -gableZ],
+        [0, 0, 0],
+        cfg.gableMaterial,
+        { customPolygon: triPoly }
+      );
+    }
+
+    // 2. Optional rafters + ridge beam
+    if (cfg.includeRafters) {
+      // Ridge beam right under the peak
+      pushPart(
+        'rk',
+        'Belka kalenicowa',
+        'profile',
+        rafterW,
+        rafterH,
+        roofLenZ,
+        [0, baseY + ridgeRise - rafterH / 2, 0],
+        [0, 0, 0],
+        cfg.rafterMaterial
+      );
+
+      const leftRafterX = uMidX - (rafterH / 2) * Math.sin(pitchRad);
+      const leftRafterY = uMidY + (rafterH / 2) * Math.cos(pitchRad);
+      const rightRafterX = -leftRafterX;
+
+      const usableRun = Math.max(0, run - rafterW);
+      const rafterCount = Math.max(2, Math.ceil(usableRun / spacing) + 1);
+      for (let i = 0; i < rafterCount; i++) {
+        const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
+        const rz = -run / 2 + rafterW / 2 + t * usableRun;
+        pushPart(
+          'rr',
+          `Krokiew lewa #${i + 1}`,
+          'profile',
+          slopeLen,
+          rafterH,
+          rafterW,
+          [leftRafterX, leftRafterY, rz],
+          [0, 0, pitchDeg],
+          cfg.rafterMaterial,
+          { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg }
+        );
+        pushPart(
+          'rr',
+          `Krokiew prawa #${i + 1}`,
+          'profile',
+          slopeLen,
+          rafterH,
+          rafterW,
+          [rightRafterX, leftRafterY, rz],
+          [0, 0, -pitchDeg],
+          cfg.rafterMaterial,
+          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg }
+        );
+      }
+    }
+
+    // 3. Optional roof sheathing / covering panels
+    if (cfg.includeDeck) {
+      const normalDist = (cfg.includeRafters ? rafterH : 0) + deckT / 2;
+      // Extend slightly at the ridge so the two roof planes kiss cleanly at the peak without a V-notch
+      const ridgeKissExt = ((cfg.includeRafters ? rafterH : 0) + deckT) * Math.tan(pitchRad);
+      const deckLen = slopeLen + ridgeKissExt;
+      const shiftUpSlope = ridgeKissExt / 2;
+      const leftDeckX =
+        uMidX + shiftUpSlope * Math.cos(pitchRad) - normalDist * Math.sin(pitchRad);
+      const leftDeckY =
+        uMidY + shiftUpSlope * Math.sin(pitchRad) + normalDist * Math.cos(pitchRad);
+
+      pushPart(
+        'rp',
+        'Połać dachu lewa',
+        'panel',
+        deckLen,
+        deckT,
+        roofLenZ,
+        [leftDeckX, leftDeckY, 0],
+        [0, 0, pitchDeg],
+        cfg.deckMaterial
+      );
+      pushPart(
+        'rp',
+        'Połać dachu prawa',
+        'panel',
+        deckLen,
+        deckT,
+        roofLenZ,
+        [-leftDeckX, leftDeckY, 0],
+        [0, 0, -pitchDeg],
+        cfg.deckMaterial
+      );
+    }
+  } else if (cfg.roofType === 'shed') {
+    const pitchDeg = r1(pitchDegRaw);
+    const totalRunZ = run + 2 * overhangEave;
+    const slopeLenZ = totalRunZ / Math.cos(pitchRad);
+    const roofW = span + 2 * overhangGable;
+
+    // Low edge at z = -run/2 rests EXACTLY on baseY -> underside height at z = 0 is baseY + (run/2)*tan(p)
+    const underCenterY = baseY + (run / 2) * Math.tan(pitchRad);
+    const rafterCenterY = underCenterY + (rafterH / 2) / Math.cos(pitchRad);
+
+    if (cfg.includeRafters) {
+      const usableSpan = Math.max(0, span - rafterW);
+      const rafterCount = Math.max(2, Math.ceil(usableSpan / spacing) + 1);
+      for (let i = 0; i < rafterCount; i++) {
+        const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
+        const rx = -span / 2 + rafterW / 2 + t * usableSpan;
+        pushPart(
+          'rr',
+          `Krokiew dachowa #${i + 1}`,
+          'profile',
+          rafterW,
+          rafterH,
+          slopeLenZ,
+          [rx, rafterCenterY, 0],
+          [-pitchDeg, 0, 0],
+          cfg.rafterMaterial
+        );
+      }
+    }
+
+    if (cfg.includeDeck) {
+      if (cfg.includeRafters) {
+        const normalOff = rafterH / 2 + deckT / 2;
+        pushPart(
+          'rp',
+          'Połać dachu (jednospadowy)',
+          'panel',
+          roofW,
+          deckT,
+          slopeLenZ,
+          [0, rafterCenterY + normalOff * Math.cos(pitchRad), -normalOff * Math.sin(pitchRad)],
+          [-pitchDeg, 0, 0],
+          cfg.deckMaterial
+        );
+      } else {
+        const deckCenterY = underCenterY + (deckT / 2) / Math.cos(pitchRad);
+        pushPart(
+          'rp',
+          'Połać dachu (jednospadowy)',
+          'panel',
+          roofW,
+          deckT,
+          slopeLenZ,
+          [0, deckCenterY, 0],
+          [-pitchDeg, 0, 0],
+          cfg.deckMaterial
+        );
+      }
+    }
+  } else {
+    // Flat roof
+    const roofW = W + 2 * overhangEave;
+    const roofD = D + 2 * overhangGable;
+
+    if (cfg.includeRafters) {
+      const usableSpan = Math.max(0, W - rafterW);
+      const rafterCount = Math.max(2, Math.ceil(usableSpan / spacing) + 1);
+      for (let i = 0; i < rafterCount; i++) {
+        const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
+        const rx = -W / 2 + rafterW / 2 + t * usableSpan;
+        pushPart(
+          'rr',
+          `Belka dachowa #${i + 1}`,
+          'profile',
+          rafterW,
+          rafterH,
+          roofD,
+          [rx, baseY + rafterH / 2, 0],
+          [0, 0, 0],
+          cfg.rafterMaterial
+        );
+      }
+    }
+
+    if (cfg.includeDeck) {
+      const deckY = baseY + (cfg.includeRafters ? rafterH : 0) + deckT / 2;
+      pushPart(
+        'rp',
+        'Płyta dachu płaskiego',
+        'panel',
+        roofW,
+        deckT,
+        roofD,
+        [0, deckY, 0],
+        [0, 0, 0],
+        cfg.deckMaterial
+      );
+    }
+  }
+
+  return { parts, fasteners: [], groupId };
+}
+
 /**
  * Linear Array (Szyk liniowy): duplicates a single part or an entire selection N times
  * along X, Y, or Z using either fixed gap spacing (mm) or total span distribution (mm).

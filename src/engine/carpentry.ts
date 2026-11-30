@@ -5638,8 +5638,9 @@ export function buildArchBeamBetweenPosts(
     };
   }
 
+  const r1 = (v: number) => Math.round(v * 10) / 10;
   const alongX = dxCenter >= dzCenter;
-  const spanMm = Math.round(
+  const spanMm = r1(
     alongX
       ? Math.max(boxA.maxX, boxB.maxX) - Math.min(boxA.minX, boxB.minX)
       : Math.max(boxA.maxZ, boxB.maxZ) - Math.min(boxA.minZ, boxB.minZ)
@@ -5659,11 +5660,11 @@ export function buildArchBeamBetweenPosts(
 
   const beamWidthMm = Math.max(
     15,
-    Math.min(200, Math.round((postWidthA + postWidthB) / 2))
+    Math.min(200, r1((postWidthA + postWidthB) / 2))
   );
   const depthMm = Math.max(
     15,
-    Math.min(200, Math.round((postDepthA + postDepthB) / 2))
+    Math.min(200, r1((postDepthA + postDepthB) / 2))
   );
 
   // Sit squarely on top of the two posts (if top heights are close, use lower top so it never floats)
@@ -5674,7 +5675,7 @@ export function buildArchBeamBetweenPosts(
 
   const riseMm = Math.max(
     beamWidthMm + 25,
-    Math.round(
+    r1(
       style === 'semicircle'
         ? spanMm / 2
         : style === 'segmental'
@@ -5696,13 +5697,13 @@ export function buildArchBeamBetweenPosts(
 
   const archPart: FurniturePart = {
     id: `arch_posts_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-    name: `Kantówka w łuku ${beamWidthMm}×${depthMm} (${spanMm} mm)`,
+    name: `Kantówka w łuku ${Math.round(beamWidthMm)}×${Math.round(depthMm)} (${Math.round(spanMm)} mm)`,
     kind: 'custom',
     materialId: partA.materialId,
     width: spanMm,
     height: riseMm,
     depth: depthMm,
-    position: [Math.round(cx), Math.round(topY + riseMm / 2), Math.round(cz)],
+    position: [r1(cx), r1(topY + riseMm / 2), r1(cz)],
     rotation,
     archBeam: { beamWidthMm, style },
     customPolygon: buildArchBeamPolygon2D(spanMm, riseMm, beamWidthMm, style, 32),
@@ -5710,7 +5711,7 @@ export function buildArchBeamBetweenPosts(
 
   return {
     part: archPart,
-    message: `Wstawiono kantówkę w łuku ${beamWidthMm}×${depthMm} mm o rozpiętości ${spanMm} mm na słupkach.`,
+    message: `Wstawiono kantówkę w łuku ${Math.round(beamWidthMm)}×${Math.round(depthMm)} mm o rozpiętości ${Math.round(spanMm)} mm na słupkach.`,
   };
 }
 
