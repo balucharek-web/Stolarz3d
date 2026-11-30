@@ -24,6 +24,7 @@ import {
   getWallObstacleWorldBox,
   pointInPolygonXZ,
 } from './roomGeometry';
+import { buildArchBeamPolygon2D } from './geometry';
 
 export interface WorldBox {
   minX: number;
@@ -97,7 +98,19 @@ export function getPartQuaternion(part: FurniturePart): THREE.Quaternion {
 export function getNormalizedCustomPolygon(
   part: FurniturePart
 ): [number, number][] | null {
-  if (part.kind !== 'custom' || !part.customPolygon || part.customPolygon.length < 3) {
+  if (part.kind !== 'custom') {
+    return null;
+  }
+  if (part.archBeam) {
+    return buildArchBeamPolygon2D(
+      Math.max(40, part.width),
+      Math.max(30, part.height),
+      Math.max(10, part.archBeam.beamWidthMm),
+      part.archBeam.style,
+      28
+    );
+  }
+  if (!part.customPolygon || part.customPolygon.length < 3) {
     return null;
   }
   let minX = Infinity;
@@ -5503,6 +5516,9 @@ export function createPartForRegion3D(
     placement: Region3DPlacement;
     clearanceMm?: number;
     name?: string;
+    asArchBeam?: boolean;
+    archStyle?: ArchCutoutStyle;
+    archBeamWidthMm?: number;
   }
 ): FurniturePart {
   const labelPrefix =
@@ -5544,6 +5560,44 @@ export function createPartForRegion3D(
     options.clearanceMm ?? 0
   );
 
+  // Parametric hollow curved timber arch beam directly inside the selected 3D region
+  if (options.asArchBeam) {
+    const style: ArchCutoutStyle = options.archStyle ?? 'semicircle';
+    const bw = Math.max(15, Math.min(250, Math.round(options.archBeamWidthMm ?? options.thicknessMm ?? 40)));
+    const depth = Math.max(10, Math.round(options.thicknessMm || bw));
+
+    let spanMm = worldW;
+    let riseMm = worldH;
+    let rotation: [number, number, number] = [0, 0, 0];
+
+    if (region.planeAxis === 'x') {
+      spanMm = worldD;
+      riseMm = worldH;
+      rotation = [0, 90, 0];
+    } else if (region.planeAxis === 'y') {
+      spanMm = worldW;
+      riseMm = worldD;
+      rotation = [-90, 0, 0];
+    }
+
+    spanMm = Math.max(60, Math.round(spanMm));
+    riseMm = Math.max(40, Math.round(riseMm));
+
+    return {
+      id: `reg_arch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: options.name?.trim() || `Kantówka w łuku ${bw}×${depth} (${spanMm} mm)`,
+      kind: 'custom',
+      materialId: options.materialId,
+      width: spanMm,
+      height: riseMm,
+      depth,
+      position,
+      rotation,
+      archBeam: { beamWidthMm: bw, style },
+      customPolygon: buildArchBeamPolygon2D(spanMm, riseMm, bw, style, 32),
+    };
+  }
+
   return {
     id: `reg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: options.name?.trim() || `${labelPrefix} ${region.spanUMm}×${region.spanVMm}`,
@@ -5554,6 +5608,109 @@ export function createPartForRegion3D(
     depth: worldD,
     position,
     rotation: [0, 0, 0],
+  };
+}
+
+/**
+ * Builds a perfectly sized parametric curved timber arch beam sitting flush on top of 2 vertical posts,
+ * matching their exact outer span, cross-section thickness, depth, wall plane, and material.
+ */
+export function buildArchBeamBetweenPosts(
+  partA: FurniturePart,
+  partB: FurniturePart,
+  style: ArchCutoutStyle = 'semicircle'
+): { part: FurniturePart | null; message: string } {
+  const boxA = getPartWorldBox(partA);
+  const boxB = getPartWorldBox(partB);
+
+  const cAx = (boxA.minX + boxA.maxX) / 2;
+  const cAz = (boxA.minZ + boxA.maxZ) / 2;
+  const cBx = (boxB.minX + boxB.maxX) / 2;
+  const cBz = (boxB.minZ + boxB.maxZ) / 2;
+
+  const dxCenter = Math.abs(cBx - cAx);
+  const dzCenter = Math.abs(cBz - cAz);
+
+  if (dxCenter < 30 && dzCenter < 30) {
+    return {
+      part: null,
+      message: 'Zaznacz 2 oddzielone słupki (lewy i prawy), aby rozpiąć między nimi łuk.',
+    };
+  }
+
+  const alongX = dxCenter >= dzCenter;
+  const spanMm = Math.round(
+    alongX
+      ? Math.max(boxA.maxX, boxB.maxX) - Math.min(boxA.minX, boxB.minX)
+      : Math.max(boxA.maxZ, boxB.maxZ) - Math.min(boxA.minZ, boxB.minZ)
+  );
+
+  if (spanMm < 80) {
+    return {
+      part: null,
+      message: 'Rozpiętość między słupkami jest zbyt mała (< 80 mm) na łuk z kantówki.',
+    };
+  }
+
+  const postWidthA = alongX ? boxA.maxX - boxA.minX : boxA.maxZ - boxA.minZ;
+  const postWidthB = alongX ? boxB.maxX - boxB.minX : boxB.maxZ - boxB.minZ;
+  const postDepthA = alongX ? boxA.maxZ - boxA.minZ : boxA.maxX - boxA.minX;
+  const postDepthB = alongX ? boxB.maxZ - boxB.minZ : boxB.maxX - boxB.minX;
+
+  const beamWidthMm = Math.max(
+    15,
+    Math.min(200, Math.round((postWidthA + postWidthB) / 2))
+  );
+  const depthMm = Math.max(
+    15,
+    Math.min(200, Math.round((postDepthA + postDepthB) / 2))
+  );
+
+  // Sit squarely on top of the two posts (if top heights are close, use lower top so it never floats)
+  const topY =
+    Math.abs(boxA.maxY - boxB.maxY) <= 120
+      ? Math.min(boxA.maxY, boxB.maxY)
+      : Math.max(boxA.maxY, boxB.maxY);
+
+  const riseMm = Math.max(
+    beamWidthMm + 25,
+    Math.round(
+      style === 'semicircle'
+        ? spanMm / 2
+        : style === 'segmental'
+          ? spanMm * 0.28
+          : style === 'gothic'
+            ? spanMm * 0.58
+            : spanMm * 0.36
+    )
+  );
+
+  const cx = alongX
+    ? (Math.min(boxA.minX, boxB.minX) + Math.max(boxA.maxX, boxB.maxX)) / 2
+    : (cAx + cBx) / 2;
+  const cz = alongX
+    ? (cAz + cBz) / 2
+    : (Math.min(boxA.minZ, boxB.minZ) + Math.max(boxA.maxZ, boxB.maxZ)) / 2;
+
+  const rotation: [number, number, number] = alongX ? [0, 0, 0] : [0, 90, 0];
+
+  const archPart: FurniturePart = {
+    id: `arch_posts_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: `Kantówka w łuku ${beamWidthMm}×${depthMm} (${spanMm} mm)`,
+    kind: 'custom',
+    materialId: partA.materialId,
+    width: spanMm,
+    height: riseMm,
+    depth: depthMm,
+    position: [Math.round(cx), Math.round(topY + riseMm / 2), Math.round(cz)],
+    rotation,
+    archBeam: { beamWidthMm, style },
+    customPolygon: buildArchBeamPolygon2D(spanMm, riseMm, beamWidthMm, style, 32),
+  };
+
+  return {
+    part: archPart,
+    message: `Wstawiono kantówkę w łuku ${beamWidthMm}×${depthMm} mm o rozpiętości ${spanMm} mm na słupkach.`,
   };
 }
 
@@ -5571,7 +5728,10 @@ export function fitExistingPartToRegion3D(
     clearanceMm?: number;
   }
 ): { patch: Partial<FurniturePart>; message: string } {
-  const ownThin = Math.max(4, Math.round(Math.min(part.width, part.height, part.depth)));
+  const ownThin =
+    part.kind === 'custom' && part.archBeam
+      ? Math.max(10, Math.round(part.depth))
+      : Math.max(4, Math.round(Math.min(part.width, part.height, part.depth)));
   const resolvedThickness = options.keepOwnThickness
     ? ownThin
     : Math.max(4, Math.round(options.thicknessMm ?? ownThin));
@@ -5587,6 +5747,7 @@ export function fitExistingPartToRegion3D(
       patch: {
         kind: 'custom',
         customPolygon: layout.customPolygon,
+        archBeam: undefined,
         cutouts: undefined,
         width: layout.width,
         height: layout.height,
@@ -5605,6 +5766,26 @@ export function fitExistingPartToRegion3D(
     options.clearanceMm ?? 0
   );
   const oriented = buildOrientedBoardDimsAndRot(part, worldW, worldH, worldD, region.planeAxis);
+
+  if (part.kind === 'custom' && part.archBeam) {
+    return {
+      patch: {
+        width: oriented.width,
+        height: oriented.height,
+        depth: oriented.depth,
+        rotation: oriented.rotation,
+        position,
+        customPolygon: buildArchBeamPolygon2D(
+          oriented.width,
+          oriented.height,
+          part.archBeam.beamWidthMm,
+          part.archBeam.style,
+          32
+        ),
+      },
+      message: `Dopasowano łuk „${part.name}” (${oriented.width} × ${oriented.height} mm, przekrój ${part.archBeam.beamWidthMm}×${oriented.depth} mm).`,
+    };
+  }
 
   return {
     patch: {

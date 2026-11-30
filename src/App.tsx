@@ -93,6 +93,7 @@ import {
   applyCarpentryJoinery,
   auditRoomClearances,
   bindFastenerToJoint,
+  buildArchBeamBetweenPosts,
   buildCornerBracketForPair,
   buildRegion3DFromCorners,
   buildRegion3DFromPolygon,
@@ -3242,12 +3243,43 @@ export default function App() {
     });
   }, [showToast]);
 
+  const handleAddArchBetweenPosts = useCallback(() => {
+    const activeIds =
+      selectedPartIds.length >= 2
+        ? selectedPartIds.slice(0, 2)
+        : [];
+    if (activeIds.length < 2) {
+      showToast('Zaznacz 2 słupki (lewy i prawy), aby wstawić między nimi łuk z kantówki.');
+      return;
+    }
+    const partA = project.parts.find((p) => p.id === activeIds[0]);
+    const partB = project.parts.find((p) => p.id === activeIds[1]);
+    if (!partA || !partB) return;
+
+    const { part: archPart, message } = buildArchBeamBetweenPosts(partA, partB, 'semicircle');
+    if (!archPart) {
+      showToast(message);
+      return;
+    }
+    commitProject((prev) => ({
+      ...prev,
+      parts: [...prev.parts, archPart],
+    }));
+    setSelectedFastenerId(null);
+    setSelectedPartId(archPart.id);
+    setSelectedPartIds([archPart.id]);
+    showToast(message);
+  }, [commitProject, project.parts, selectedPartIds, showToast]);
+
   const handleFillRegionWithMaterial = useCallback(
     (options: {
       materialId: MaterialId;
       thicknessMm: number;
       placement: Region3DPlacement;
       clearanceMm: number;
+      asArchBeam?: boolean;
+      archStyle?: ArchCutoutStyle;
+      archBeamWidthMm?: number;
     }) => {
       if (!regionState.region) return;
       const newPart = createPartForRegion3D(regionState.region, options);
@@ -3260,7 +3292,9 @@ export default function App() {
       setSelectedPartIds([newPart.id]);
       handleCloseRegionSelect();
       showToast(
-        `Wstawiono „${newPart.name}” (${regionState.region.spanUMm} × ${regionState.region.spanVMm} × ${options.thicknessMm} mm)`
+        options.asArchBeam
+          ? `Wstawiono „${newPart.name}” (${newPart.width} × ${newPart.height} mm, przekrój ${newPart.archBeam?.beamWidthMm ?? options.thicknessMm}×${newPart.depth} mm)`
+          : `Wstawiono „${newPart.name}” (${regionState.region.spanUMm} × ${regionState.region.spanVMm} × ${options.thicknessMm} mm)`
       );
     },
     [commitProject, handleCloseRegionSelect, regionState.region, showToast]
@@ -5624,6 +5658,7 @@ export default function App() {
           showToast('Tryb Prezentacji Klienta — naciśnij Esc, aby wrócić');
         }}
         onAddCornerBracket={handleAddCornerBracket}
+        onAddArchBetweenPosts={handleAddArchBetweenPosts}
         sectionPlaneEnabled={sectionPlane.enabled}
         onToggleSectionPlane={handleToggleSectionPlane}
         p2pMoveActive={Boolean(p2pMoveState)}

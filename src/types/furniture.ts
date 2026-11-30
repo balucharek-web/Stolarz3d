@@ -335,6 +335,11 @@ export interface FurniturePart {
   grainRotated?: boolean;
   /** Custom 2D polygon vertices [xMm, yMm] centered around (0, 0) for kind === 'custom' */
   customPolygon?: [number, number][];
+  /** Parametric hollow curved timber arch beam (keeps constant beamWidthMm cross-section when resized) */
+  archBeam?: {
+    beamWidthMm: number;
+    style: ArchCutoutStyle;
+  };
   /** Optional edge banding (okleina ABS/PCV) for cut list & sizing */
   edgeBanding?: EdgeBandingConfig;
   /** Optional group name/id so grouped parts move & smart-resize together */

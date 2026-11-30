@@ -50,6 +50,9 @@ interface Region3DActionPanelProps {
     thicknessMm: number;
     placement: Region3DPlacement;
     clearanceMm: number;
+    asArchBeam?: boolean;
+    archStyle?: ArchCutoutStyle;
+    archBeamWidthMm?: number;
   }) => void;
   onFitExistingPart: (
     partId: string,
@@ -119,6 +122,9 @@ export const Region3DActionPanel: React.FC<Region3DActionPanelProps> = ({
   const [cutoutShape, setCutoutShape] = useState<'rect' | 'arch'>('rect');
   const [cutoutArchStyle, setCutoutArchStyle] = useState<ArchCutoutStyle>('semicircle');
   const [selectedCutTargetId, setSelectedCutTargetId] = useState<string>('');
+  const [fillKind, setFillKind] = useState<'panel' | 'arch_beam'>('panel');
+  const [fillArchStyle, setFillArchStyle] = useState<ArchCutoutStyle>('semicircle');
+  const [fillArchBeamWidthMm, setFillArchBeamWidthMm] = useState<number>(40);
 
   const availableBoards = useMemo(
     () =>
@@ -149,13 +155,15 @@ export const Region3DActionPanel: React.FC<Region3DActionPanelProps> = ({
       setSelectedExistingId(availableBoards[0]?.id ?? '');
       setActiveTab('fill');
     }
-    // If corners spanned the thickness of a timber frame (>= 24 mm), default placement to 'inside' with exact depth!
+    setFillKind('panel');
     if (region.depthSpanMm >= 24 && region.depthSpanMm <= 160) {
       setPlacement('inside');
       setThicknessMm(region.depthSpanMm);
+      setFillArchBeamWidthMm(Math.max(20, Math.min(120, Math.round(region.depthSpanMm))));
     } else {
       setPlacement('front');
       setThicknessMm(18);
+      setFillArchBeamWidthMm(40);
     }
     setSelectedCutTargetId(overlappingBoards[0]?.id ?? availableBoards[0]?.id ?? '');
   }, [phase, region, preselectedPartId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -420,9 +428,99 @@ export const Region3DActionPanel: React.FC<Region3DActionPanelProps> = ({
         </button>
       </div>
 
-      {/* TAB 1: FILL WITH NEW MATERIAL */}
+      {/* TAB 1: FILL WITH NEW MATERIAL OR CURVED ARCH BEAM */}
       {activeTab === 'fill' && (
         <div className="mt-3 space-y-2.5">
+          {/* Quick Panel vs Curved Arch Beam switcher (for 2-corner rectangular regions) */}
+          {region.mode !== 'polygon' && (
+            <div className="grid grid-cols-2 gap-1 rounded-xl bg-zinc-900 p-0.5 border border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setFillKind('panel')}
+                className={`min-h-[34px] rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fillKind === 'panel'
+                    ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/45'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Płyta pełna
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFillKind('arch_beam');
+                  setMaterialId('pine_timber');
+                  const beamCross =
+                    region.depthSpanMm >= 24 && region.depthSpanMm <= 120
+                      ? Math.round(region.depthSpanMm)
+                      : 40;
+                  setFillArchBeamWidthMm(beamCross);
+                  setThicknessMm(beamCross);
+                }}
+                className={`min-h-[34px] rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
+                  fillKind === 'arch_beam'
+                    ? 'bg-sky-500/25 text-sky-200 border border-sky-400/45'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Kantówka w łuku
+              </button>
+            </div>
+          )}
+
+          {fillKind === 'arch_beam' && region.mode !== 'polygon' && (
+            <div className="rounded-xl border border-sky-500/35 bg-sky-500/8 p-2 space-y-2">
+              <div className="grid grid-cols-4 gap-1">
+                {ARCH_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setFillArchStyle(opt.id)}
+                    className={`min-h-[30px] rounded-md border text-[11px] font-medium cursor-pointer ${
+                      fillArchStyle === opt.id
+                        ? 'border-sky-400 bg-sky-500/25 text-sky-100 font-semibold'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-zinc-300 whitespace-nowrap">
+                  Szer. kantówki (mm)
+                </span>
+                <div className="flex items-center gap-1">
+                  {[40, 50, 60, 80].map((bw) => (
+                    <button
+                      key={bw}
+                      type="button"
+                      onClick={() => {
+                        setFillArchBeamWidthMm(bw);
+                        setThicknessMm(bw);
+                      }}
+                      className={`min-h-[28px] rounded-md px-2 text-[11px] font-mono-num cursor-pointer ${
+                        fillArchBeamWidthMm === bw
+                          ? 'bg-sky-400 text-zinc-950 font-semibold'
+                          : 'bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-white'
+                      }`}
+                    >
+                      {bw}
+                    </button>
+                  ))}
+                  <NumericInput
+                    min={15}
+                    max={200}
+                    step={5}
+                    value={fillArchBeamWidthMm}
+                    onChange={(v) => setFillArchBeamWidthMm(v)}
+                    className="w-14 min-h-[28px] rounded-md border border-zinc-700 bg-zinc-900 px-1.5 text-xs font-mono-num text-white"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Quick popular materials */}
           <div className="flex items-center gap-1 overflow-x-auto pb-0.5 cad-scroll">
             {QUICK_MATERIALS.map((m) => (
@@ -535,15 +633,24 @@ export const Region3DActionPanel: React.FC<Region3DActionPanelProps> = ({
                 thicknessMm,
                 placement,
                 clearanceMm,
+                asArchBeam: fillKind === 'arch_beam' && region.mode !== 'polygon',
+                archStyle: fillArchStyle,
+                archBeamWidthMm: fillArchBeamWidthMm,
               })
             }
-            className="flex w-full min-h-[42px] items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-zinc-950 hover:bg-emerald-400 active:bg-emerald-400 cursor-pointer"
+            className={`flex w-full min-h-[42px] items-center justify-center gap-2 rounded-xl px-4 text-xs font-bold text-zinc-950 cursor-pointer ${
+              fillKind === 'arch_beam' && region.mode !== 'polygon'
+                ? 'bg-sky-400 hover:bg-sky-300 active:bg-sky-300'
+                : 'bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-400'
+            }`}
           >
             <Check className="h-4 w-4" />
             <span>
               {region.mode === 'polygon'
                 ? `Wstaw płytę po obrysie (${region.spanUMm} × ${region.spanVMm} × ${thicknessMm} mm)`
-                : `Wstaw formatkę (${region.spanUMm} × ${region.spanVMm} × ${thicknessMm} mm)`}
+                : fillKind === 'arch_beam'
+                  ? `Wstaw kantówkę w łuku ${fillArchBeamWidthMm}×${thicknessMm} (${region.spanUMm} × ${region.spanVMm} mm)`
+                  : `Wstaw formatkę (${region.spanUMm} × ${region.spanVMm} × ${thicknessMm} mm)`}
             </span>
           </button>
         </div>

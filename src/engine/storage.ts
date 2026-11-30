@@ -528,8 +528,22 @@ export function sanitizeImportedProject(
 
     const rawKind = typeof p.kind === 'string' ? (p.kind as PartKind) : 'panel';
     const customPolygon = sanitizePolygon(p.customPolygon);
+    const rawArchBeam =
+      p.archBeam && typeof p.archBeam === 'object'
+        ? (p.archBeam as { beamWidthMm?: unknown; style?: unknown })
+        : null;
+    const validArchStyles = new Set(['semicircle', 'segmental', 'gothic', 'elliptical']);
+    const archBeam =
+      rawArchBeam && typeof rawArchBeam.beamWidthMm === 'number'
+        ? {
+            beamWidthMm: toFiniteNumber(rawArchBeam.beamWidthMm, 40, 12, 300),
+            style: (typeof rawArchBeam.style === 'string' && validArchStyles.has(rawArchBeam.style)
+              ? rawArchBeam.style
+              : 'semicircle') as 'semicircle' | 'segmental' | 'gothic' | 'elliptical',
+          }
+        : undefined;
     const kind: PartKind = VALID_KINDS.has(rawKind)
-      ? rawKind === 'custom' && !customPolygon
+      ? rawKind === 'custom' && !customPolygon && !archBeam
         ? 'panel'
         : rawKind
       : 'panel';
@@ -581,6 +595,7 @@ export function sanitizeImportedProject(
           ? toFiniteNumber(p.slidingTravelMm, 400, 40, 3000)
           : undefined,
       customPolygon: kind === 'custom' ? customPolygon : undefined,
+      archBeam: kind === 'custom' ? archBeam : undefined,
       edgeBanding: sanitizeEdgeBanding(p.edgeBanding),
       groupId:
         typeof p.groupId === 'string' && p.groupId.trim()

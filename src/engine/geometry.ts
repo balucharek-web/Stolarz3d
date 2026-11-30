@@ -1075,13 +1075,21 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     return geo;
   }
 
-  // Custom 2D sketched polygon extruded along local Z
+  // Custom 2D sketched polygon extruded along local Z (or live parametric curved arch beam)
   if (
     part.kind === 'custom' &&
-    part.customPolygon &&
-    part.customPolygon.length >= 3
+    (part.archBeam || (part.customPolygon && part.customPolygon.length >= 3))
   ) {
-    const pts = ensureCounterClockwise(part.customPolygon);
+    const rawPoly = part.archBeam
+      ? buildArchBeamPolygon2D(
+          part.width,
+          part.height,
+          part.archBeam.beamWidthMm,
+          part.archBeam.style,
+          32
+        )
+      : part.customPolygon!;
+    const pts = ensureCounterClockwise(rawPoly);
     let minX = Infinity,
       maxX = -Infinity,
       minY = Infinity,
@@ -1353,6 +1361,21 @@ export function partToEditablePolygon(part: FurniturePart): {
   thicknessMm: number;
   orientation: 'vertical' | 'horizontal';
 } {
+  if (part.kind === 'custom' && part.archBeam) {
+    const isHoriz = Math.abs(Math.abs(part.rotation[0]) - 90) < 15;
+    return {
+      polygon: buildArchBeamPolygon2D(
+        part.width,
+        part.height,
+        part.archBeam.beamWidthMm,
+        part.archBeam.style,
+        28
+      ),
+      thicknessMm: part.depth,
+      orientation: isHoriz ? 'horizontal' : 'vertical',
+    };
+  }
+
   if (part.kind === 'custom' && part.customPolygon && part.customPolygon.length >= 3) {
     // Re-scale stored polygon to current part.width × part.height so edits stay 1:1
     let minX = Infinity,

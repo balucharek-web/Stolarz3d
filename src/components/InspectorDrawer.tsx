@@ -52,7 +52,11 @@ import {
   SurfaceFinish,
 } from '../types/furniture';
 import { getMaterialSwatchDataUrl } from '../engine/materials';
-import { computePolygonAreaM2, getPartWorldBoundsMm } from '../engine/geometry';
+import {
+  buildArchBeamPolygon2D,
+  computePolygonAreaM2,
+  getPartWorldBoundsMm,
+} from '../engine/geometry';
 import {
   computePartWeightKg,
   computeProjectWeightSummary,
@@ -1646,6 +1650,125 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         : 'Przerób kształt w szkicowniku 2D'}
                     </span>
                   </button>
+                )}
+
+                {part.kind === 'custom' && part.archBeam && (
+                  <div className="rounded-xl border border-sky-500/35 bg-sky-500/8 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-sky-300">
+                        Kantówka w łuku (stały przekrój)
+                      </span>
+                      <span className="text-[11px] font-mono-num text-sky-200/90">
+                        {Math.round(part.archBeam.beamWidthMm)} × {Math.round(part.depth)} mm
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1">
+                      {(
+                        [
+                          { id: 'semicircle', label: 'Półokrągły' },
+                          { id: 'segmental', label: 'Spłaszczony' },
+                          { id: 'gothic', label: 'Ostrołuk' },
+                          { id: 'elliptical', label: 'Eliptyczny' },
+                        ] as { id: ArchCutoutStyle; label: string }[]
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => {
+                            const nextStyle = st.id;
+                            const bw = part.archBeam!.beamWidthMm;
+                            onUpdatePart(part.id, {
+                              archBeam: { beamWidthMm: bw, style: nextStyle },
+                              customPolygon: buildArchBeamPolygon2D(
+                                part.width,
+                                part.height,
+                                bw,
+                                nextStyle,
+                                32
+                              ),
+                            });
+                          }}
+                          className={`min-h-[30px] rounded-md border text-[10px] font-medium cursor-pointer transition-colors ${
+                            part.archBeam!.style === st.id
+                              ? 'border-sky-400 bg-sky-500/25 text-sky-100 font-semibold'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-zinc-300">Szer. kantówki (mm)</span>
+                        <div className="flex items-center gap-1">
+                          {[40, 50, 60, 80].map((bw) => (
+                            <button
+                              key={bw}
+                              type="button"
+                              onClick={() => {
+                                const style = part.archBeam!.style;
+                                onUpdatePart(part.id, {
+                                  depth: bw,
+                                  archBeam: { beamWidthMm: bw, style },
+                                  customPolygon: buildArchBeamPolygon2D(
+                                    part.width,
+                                    part.height,
+                                    bw,
+                                    style,
+                                    32
+                                  ),
+                                });
+                              }}
+                              className={`min-h-[26px] rounded-md px-1.5 text-[11px] font-mono-num cursor-pointer ${
+                                Math.round(part.archBeam!.beamWidthMm) === bw
+                                  ? 'bg-sky-400 text-zinc-950 font-semibold'
+                                  : 'bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-white'
+                              }`}
+                            >
+                              {bw}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <NumericInput
+                          min={15}
+                          max={250}
+                          step={5}
+                          value={part.archBeam.beamWidthMm}
+                          onChange={(nextBw) => {
+                            const bw = Math.max(15, Math.min(250, Math.round(nextBw)));
+                            const style = part.archBeam!.style;
+                            onUpdatePart(part.id, {
+                              archBeam: { beamWidthMm: bw, style },
+                              customPolygon: buildArchBeamPolygon2D(
+                                part.width,
+                                part.height,
+                                bw,
+                                style,
+                                32
+                              ),
+                            });
+                          }}
+                          className="w-20 min-h-[32px] rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-xs font-mono-num text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const bw = Math.max(15, Math.min(250, Math.round(part.archBeam!.beamWidthMm)));
+                            onUpdatePart(part.id, { depth: bw });
+                          }}
+                          className="flex-1 min-h-[32px] rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] font-medium text-zinc-200 hover:border-sky-400/60 hover:text-sky-200 cursor-pointer whitespace-nowrap"
+                          title="Ustaw głębokość (Z) taką samą jak szerokość kantówki"
+                        >
+                          Wyrównaj głęb. = {Math.round(part.archBeam.beamWidthMm)} mm
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </div>
 

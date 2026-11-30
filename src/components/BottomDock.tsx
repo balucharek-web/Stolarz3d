@@ -167,6 +167,7 @@ interface BottomDockProps {
   onCycleSceneTheme?: () => void;
   onEnterPresentation?: () => void;
   onAddCornerBracket?: () => void;
+  onAddArchBetweenPosts?: () => void;
   sectionPlaneEnabled?: boolean;
   onToggleSectionPlane?: () => void;
   p2pMoveActive?: boolean;
@@ -298,6 +299,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onCycleSceneTheme,
   onEnterPresentation,
   onAddCornerBracket,
+  onAddArchBetweenPosts,
   onFitToAdjacentSurface,
   onStartFitTargetPick,
   sectionPlaneEnabled = false,
@@ -749,6 +751,15 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         className="flex min-h-[36px] items-center justify-center rounded-xl border border-emerald-400/45 bg-emerald-500/18 px-2.5 text-[11px] font-semibold text-emerald-200 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
                       >
                         + Kątownik
+                      </button>
+                    )}
+                    {selectedCount === 2 && onAddArchBetweenPosts && (
+                      <button
+                        type="button"
+                        onClick={onAddArchBetweenPosts}
+                        className="flex min-h-[36px] items-center justify-center rounded-xl border border-sky-400/50 bg-sky-500/20 px-2.5 text-[11px] font-semibold text-sky-200 active:bg-sky-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                      >
+                        + Łuk na słupkach
                       </button>
                     )}
                     {selectedCount === 2 && onApplyCarpentryJoinery && (
@@ -1900,6 +1911,16 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           className="h-7 rounded-lg border border-emerald-400/45 bg-emerald-500/18 px-2 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 cursor-pointer whitespace-nowrap transition-colors"
                         >
                           + Kątownik
+                        </button>
+                      )}
+                      {selectedCount === 2 && onAddArchBetweenPosts && (
+                        <button
+                          type="button"
+                          onClick={onAddArchBetweenPosts}
+                          title="Wstaw idealnie dopasowaną kantówkę w łuku na szczycie 2 zaznaczonych słupków (z ich grubością!)"
+                          className="h-7 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/35 cursor-pointer whitespace-nowrap transition-colors"
+                        >
+                          + Łuk na słupkach
                         </button>
                       )}
                       {selectedCount === 2 && onApplyCarpentryJoinery && (

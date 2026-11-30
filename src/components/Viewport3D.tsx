@@ -223,31 +223,31 @@ function createContactShadowTexture(): THREE.CanvasTexture {
 
 function createClearanceSprite(label: string, editable = false): THREE.Sprite {
   const canvas = document.createElement('canvas');
-  canvas.width = editable ? 284 : 256;
-  canvas.height = 72;
+  canvas.width = editable ? 248 : 216;
+  canvas.height = 52;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
   ctx.beginPath();
-  ctx.roundRect(6, 6, canvas.width - 12, 60, 14);
+  ctx.roundRect(4, 4, canvas.width - 8, 44, 11);
   ctx.fill();
-  ctx.strokeStyle = editable ? '#38BDF8' : '#0EA5E9';
-  ctx.lineWidth = 3;
+  ctx.strokeStyle = editable ? 'rgba(56, 189, 248, 0.9)' : 'rgba(14, 165, 233, 0.85)';
+  ctx.lineWidth = 2.5;
   ctx.stroke();
 
   ctx.fillStyle = '#F0F9FF';
-  ctx.font = 'bold 27px "JetBrains Mono", monospace';
+  ctx.font = 'bold 21px "JetBrains Mono", monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, editable ? 124 : 128, 37);
+  ctx.fillText(label, editable ? 105 : 108, 27);
 
   if (editable) {
     ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
     ctx.beginPath();
-    ctx.roundRect(canvas.width - 52, 16, 36, 40, 8);
+    ctx.roundRect(canvas.width - 42, 11, 30, 30, 7);
     ctx.fill();
     ctx.fillStyle = '#7DD3FC';
-    ctx.font = 'bold 22px sans-serif';
-    ctx.fillText('✎', canvas.width - 34, 37);
+    ctx.font = 'bold 17px sans-serif';
+    ctx.fillText('✎', canvas.width - 27, 27);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -258,7 +258,7 @@ function createClearanceSprite(label: string, editable = false): THREE.Sprite {
     transparent: true,
   });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(editable ? 0.245 : 0.22, 0.062, 1);
+  sprite.scale.set(editable ? 0.14 : 0.12, 0.032, 1);
   sprite.renderOrder = 998;
   sprite.userData.disposeMaterial = true;
   sprite.userData.disposeTexture = tex;
@@ -493,7 +493,7 @@ function buildRegion3DPreviewGroup(
   if (region.planeAxis === 'z') sprite.position.z += 0.016 * region.outwardSign;
   else if (region.planeAxis === 'x') sprite.position.x += 0.016 * region.outwardSign;
   else sprite.position.y += 0.026;
-  sprite.scale.set(region.mode === 'polygon' ? 0.28 : 0.24, 0.068, 1);
+  sprite.scale.set(region.mode === 'polygon' ? 0.19 : 0.165, 0.044, 1);
   sprite.renderOrder = 1001;
   g.add(sprite);
 
@@ -584,7 +584,7 @@ function buildRegion3DPolyDraftGroup(
           ((lastPt[1] + activeHoverMm[1]) / 2) * MM_TO_M + 0.02,
           ((lastPt[2] + activeHoverMm[2]) / 2) * MM_TO_M
         );
-        badge.scale.set(snappedClose ? 0.22 : 0.17, 0.052, 1);
+        badge.scale.set(snappedClose ? 0.16 : 0.125, 0.036, 1);
         badge.renderOrder = 1001;
         g.add(badge);
       }
@@ -2970,7 +2970,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             requestRender();
           }
           // Subtle pointer cursor when hovering a clickable 3D clearance dimension sprite
+          const isPrecisionPickHover =
+            Boolean(propsRef.current.p2pMoveActive) ||
+            Boolean(propsRef.current.fitPickActive) ||
+            Boolean(propsRef.current.roofTrimPickActive) ||
+            Boolean(propsRef.current.regionSelectPhase && propsRef.current.regionSelectPhase !== 'idle');
           if (
+            !isPrecisionPickHover &&
             propsRef.current.showDimensions &&
             propsRef.current.onSetClearanceDistance &&
             propsRef.current.selectedPartId &&
@@ -3209,8 +3215,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         raycaster.setFromCamera(_pointerNdc, camera);
 
         // Priority hit test: Clickable 3D Clearance Dimension Sprites (inline distance editor)
+        const isPrecisionPickClick =
+          propsRef.current.tool === 'screw' ||
+          Boolean(propsRef.current.p2pMoveActive) ||
+          Boolean(propsRef.current.fitPickActive) ||
+          Boolean(propsRef.current.roofTrimPickActive) ||
+          Boolean(propsRef.current.regionSelectPhase && propsRef.current.regionSelectPhase !== 'idle');
         if (
-          propsRef.current.tool !== 'screw' &&
+          !isPrecisionPickClick &&
           propsRef.current.showDimensions &&
           propsRef.current.selectedPartId &&
           propsRef.current.onSetClearanceDistance &&
@@ -4272,7 +4284,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           rt.guidesRoot.add(marker);
         }
       }
-      if (props.showDimensions && props.explodedAmount < 0.01 && props.clearances.length > 0) {
+      const hideClearancesForPrecisionTool =
+        props.tool === 'measure' ||
+        props.tool === 'screw' ||
+        Boolean(props.p2pMoveActive) ||
+        Boolean(props.fitPickActive) ||
+        Boolean(props.roofTrimPickActive) ||
+        Boolean(props.regionSelectPhase && props.regionSelectPhase !== 'idle');
+      if (
+        !hideClearancesForPrecisionTool &&
+        props.showDimensions &&
+        props.explodedAmount < 0.01 &&
+        props.clearances.length > 0
+      ) {
         const lineMat = new THREE.LineBasicMaterial({
           color: '#0EA5E9',
           depthTest: false,
@@ -4659,6 +4683,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       props.jointZones,
       props.isParametricCabinetSelected,
       props.presentationMode,
+      props.p2pMoveActive,
+      props.fitPickActive,
+      props.roofTrimPickActive,
+      props.regionSelectPhase,
     ]);
 
     // Sync Perspective vs Orthographic CAD camera projection

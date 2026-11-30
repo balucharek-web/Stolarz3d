@@ -317,6 +317,10 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
   const [archOpenH, setArchOpenH] = useState(420);
   const [archRise, setArchRise] = useState(160);
   const [archBeamWidth, setArchBeamWidth] = useState(50);
+  const [activeArchBeam, setActiveArchBeam] = useState<{
+    beamWidthMm: number;
+    style: ArchCutoutStyle;
+  } | null>(null);
 
   // 2D Canvas Camera (world mm -> SVG px)
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -402,6 +406,14 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
       setMaterialId(editingPart.materialId);
       setThicknessMm(Math.max(4, Math.round(extracted.thicknessMm)));
       setOrientation(extracted.orientation);
+      setActiveArchBeam(editingPart.archBeam ?? null);
+      if (editingPart.archBeam) {
+        setArchKind('arch_beam');
+        setArchStyle(editingPart.archBeam.style);
+        setArchBeamWidth(editingPart.archBeam.beamWidthMm);
+        setArchBoardW(Math.round(editingPart.width));
+        setArchRise(Math.round(editingPart.height));
+      }
       requestAnimationFrame(() => {
         fitViewToPoints(extracted.polygon);
       });
@@ -415,6 +427,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
       setMaterialId('osb3');
       setThicknessMm(18);
       setOrientation('vertical');
+      setActiveArchBeam(null);
       requestAnimationFrame(() => {
         fitViewToPoints([]);
       });
@@ -547,6 +560,11 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
     setIsClosed(true);
     setMode('edit');
     setSelectedIdx(null);
+    setActiveArchBeam(
+      preset.id === 'arch_beam'
+        ? { beamWidthMm: preset.defaultThicknessMm ?? 50, style: 'semicircle' }
+        : null
+    );
     if (!editingPart) {
       setPartName(preset.defaultName);
       setOrientation(preset.orientation);
@@ -562,6 +580,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
     setMode('draw');
     setSelectedIdx(null);
     setHoverWorld(null);
+    setActiveArchBeam(null);
   };
 
   const handleUndoPoint = () => {
@@ -705,6 +724,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
     if (dragRef.current.type === 'vertex') {
       const [wx, wy] = screenToWorld(e.clientX, e.clientY, true);
       const idx = dragRef.current.vertexIdx;
+      setActiveArchBeam(null);
       setPoints((prev) => {
         if (idx < 0 || idx >= prev.length) return prev;
         const copy = [...prev];
@@ -788,6 +808,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
         depth,
         rotation: nextRot,
         customPolygon: centered,
+        archBeam: activeArchBeam ?? undefined,
       });
     } else {
       const rotation: [number, number, number] =
@@ -807,6 +828,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
         position: [0, posY, 0],
         rotation,
         customPolygon: centered,
+        archBeam: activeArchBeam ?? undefined,
       });
     }
     onClose();
@@ -1220,10 +1242,14 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
                     setSelectedIdx(null);
                     setOrientation('vertical');
                     if (archKind === 'arch_beam') {
-                      setThicknessMm(Math.max(10, Math.min(120, Math.round(archBeamWidth))));
+                      const bw = Math.max(15, Math.min(300, Math.round(archBeamWidth)));
+                      setActiveArchBeam({ beamWidthMm: bw, style: archStyle });
+                      setThicknessMm(Math.max(10, Math.min(120, bw)));
                       if (!editingPart) {
                         setMaterialId('pine_timber');
                       }
+                    } else {
+                      setActiveArchBeam(null);
                     }
                     if (!editingPart) {
                       setPartName(
