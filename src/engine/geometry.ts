@@ -1164,6 +1164,28 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
       else shape.lineTo(mx, my);
     });
     shape.closePath();
+    if (part.customHoles && part.customHoles.length > 0) {
+      for (const rawHole of part.customHoles) {
+        if (!rawHole || rawHole.length < 3) continue;
+        // Three.js requires CW winding for holes inside a CCW outer shape
+        let signed2 = 0;
+        for (let i = 0; i < rawHole.length; i++) {
+          const [x1, y1] = rawHole[i];
+          const [x2, y2] = rawHole[(i + 1) % rawHole.length];
+          signed2 += x1 * y2 - x2 * y1;
+        }
+        const cwHole = signed2 > 0 ? [...rawHole].reverse() : rawHole;
+        const holePath = new THREE.Path();
+        cwHole.forEach(([px, py], idx) => {
+          const mx = (px - cx) * scaleX;
+          const my = (py - cy) * scaleY;
+          if (idx === 0) holePath.moveTo(mx, my);
+          else holePath.lineTo(mx, my);
+        });
+        holePath.closePath();
+        shape.holes.push(holePath);
+      }
+    }
     if (hasCutouts) {
       appendCutoutHoles(shape, part.cutouts, Math.max(0.01, w - bevel * 2), Math.max(0.01, h - bevel * 2));
     }

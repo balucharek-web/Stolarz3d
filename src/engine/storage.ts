@@ -528,6 +528,12 @@ export function sanitizeImportedProject(
 
     const rawKind = typeof p.kind === 'string' ? (p.kind as PartKind) : 'panel';
     const customPolygon = sanitizePolygon(p.customPolygon);
+    const customHoles = Array.isArray(p.customHoles)
+      ? p.customHoles
+          .slice(0, 16)
+          .map((h) => sanitizePolygon(h))
+          .filter((h): h is [number, number][] => Boolean(h && h.length >= 3))
+      : undefined;
     const rawArchBeam =
       p.archBeam && typeof p.archBeam === 'object'
         ? (p.archBeam as { beamWidthMm?: unknown; style?: unknown })
@@ -595,6 +601,8 @@ export function sanitizeImportedProject(
           ? toFiniteNumber(p.slidingTravelMm, 400, 40, 3000)
           : undefined,
       customPolygon: kind === 'custom' ? customPolygon : undefined,
+      customHoles:
+        kind === 'custom' && customHoles && customHoles.length > 0 ? customHoles : undefined,
       archBeam: kind === 'custom' ? archBeam : undefined,
       edgeBanding: sanitizeEdgeBanding(p.edgeBanding),
       groupId:

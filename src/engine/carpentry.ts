@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import polygonClipping from 'polygon-clipping';
 import {
   SCREW_MAP,
   type ArchCutoutStyle,
@@ -271,7 +272,39 @@ export function isWorldPointInsidePart(
 
   const normalizedPoly = getNormalizedCustomPolygon(part);
   if (normalizedPoly) {
-    return isPointInPolygon2D(local.x, local.y, normalizedPoly, toleranceMm);
+    if (!isPointInPolygon2D(local.x, local.y, normalizedPoly, toleranceMm)) {
+      return false;
+    }
+    if (part.customHoles && part.customHoles.length > 0 && part.customPolygon && part.customPolygon.length >= 3) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const [px, py] of part.customPolygon) {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      const rawW = Math.max(10, maxX - minX);
+      const rawH = Math.max(10, maxY - minY);
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const scaleX = Math.max(6, part.width) / rawW;
+      const scaleY = Math.max(6, part.height) / rawH;
+      for (const rawHole of part.customHoles) {
+        if (!rawHole || rawHole.length < 3) continue;
+        const normHole: [number, number][] = rawHole.map(([px, py]) => [
+          (px - cx) * scaleX,
+          (py - cy) * scaleY,
+        ]);
+        // Point inside a hole is empty air (shrink check slightly so edge contact doesn't false-trigger)
+        if (isPointInPolygon2D(local.x, local.y, normHole, -Math.min(0.4, toleranceMm))) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   const hw = part.width / 2;
@@ -3671,12 +3704,19 @@ export function computePairGapSummary(a: FurniturePart, b: FurniturePart): PairG
 
 export type FitSpaceAxisMode = 'auto' | 'x' | 'y' | 'z' | 'all';
 
+export interface CavityAlternative {
+  label: string;
+  patch: Partial<FurniturePart>;
+  worldSize: { width: number; height: number; depth: number };
+}
+
 export interface FitToSpaceResult {
   fitted: boolean;
   patch?: Partial<FurniturePart>;
   fittedAxes: Array<'x' | 'y' | 'z'>;
   alignedThinAxis?: 'x' | 'y' | 'z';
   newWorldSize?: { width: number; height: number; depth: number };
+  cavityAlternatives?: CavityAlternative[];
   message: string;
 }
 
@@ -3724,540 +3764,852 @@ function resolveLocalDimMapForRotation(
   return out as Record<'x' | 'y' | 'z', 'width' | 'height' | 'depth'>;
 }
 
+// ============================================================================
+// UNIVERSAL 2D CSG WALL / FRAME CAVITY SOLVER
+// Exact 2D Boolean subtraction (BigBox \ AllCoplanarObstacles) using
+// Martinez-Rueda-Feito polygon clipping. Works for ANY construction:
+// arched doorways, rectangular doorways, floating windows (holes),
+// diagonal braces (zastrzały), sloped gable roofs (krokwie), multi-stud walls,
+// horizontal floor joist frames, and arbitrary user-sketched polygons.
+// ============================================================================
+
+function polygonSignedArea2D(ring: [number, number][]): number {
+  let sum = 0;
+  const n = ring.length;
+  for (let i = 0; i < n; i++) {
+    const [x1, y1] = ring[i];
+    const [x2, y2] = ring[(i + 1) % n];
+    sum += x1 * y2 - x2 * y1;
+  }
+  return sum * 0.5;
+}
+
+function convexHull2D(points: [number, number][]): [number, number][] {
+  if (points.length <= 3) return ensurePolygonCCW(points);
+  const pts = [...points].sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const cross = (o: [number, number], a: [number, number], b: [number, number]) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+  const lower: [number, number][] = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 1e-6) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: [number, number][] = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 1e-6) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+function cleanAndSimplifyRing2D(
+  rawRing: [number, number][],
+  minStepMm = 0.25,
+  collinearTolMm = 0.2
+): [number, number][] {
+  // Remove closing duplicate if present
+  const dedup: [number, number][] = [];
+  for (const [x, y] of rawRing) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const prev = dedup[dedup.length - 1];
+    if (!prev || Math.hypot(prev[0] - x, prev[1] - y) > minStepMm) {
+      dedup.push([x, y]);
+    }
+  }
+  while (
+    dedup.length > 2 &&
+    Math.hypot(dedup[0][0] - dedup[dedup.length - 1][0], dedup[0][1] - dedup[dedup.length - 1][1]) <=
+      minStepMm
+  ) {
+    dedup.pop();
+  }
+  if (dedup.length < 3) return [];
+
+  // Remove collinear redundant mid-points along straight edges (preserving curves)
+  const out: [number, number][] = [];
+  const n = dedup.length;
+  for (let i = 0; i < n; i++) {
+    const prev = dedup[(i - 1 + n) % n];
+    const curr = dedup[i];
+    const next = dedup[(i + 1) % n];
+    const dx = next[0] - prev[0];
+    const dy = next[1] - prev[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-5) continue;
+    const perpDist = Math.abs((curr[0] - prev[0]) * dy - (curr[1] - prev[1]) * dx) / len;
+    if (perpDist > collinearTolMm) {
+      out.push(curr);
+    }
+  }
+  return out.length >= 3 ? out : dedup;
+}
+
+function toClosedClipRing(pts: [number, number][]): [number, number][] {
+  if (pts.length < 3) return [];
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  const ring: [number, number][] = pts.map(([x, y]) => [r2(x), r2(y)]);
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    ring.push([first[0], first[1]]);
+  }
+  return ring;
+}
+
 /**
- * Contour-aware smart wall-cavity infill:
- * When fitting a board/insulation panel (e.g. styrofoam, mineral wool, OSB) inside a vertical
- * wall frame that contains an interior arched doorway (`archBeam` + jamb posts) or rectangular
- * doorway frame (2 jamb posts + lintel), automatically shapes the panel into an exact,
- * collision-free custom polygon wrapping cleanly around the doorway posts and arch curve!
+ * Offsets a simple CCW 2D polygon outward by `offsetMm` (or inward if negative),
+ * with miter clamping so acute corners never spike.
  */
-function tryFitWallInfillAroundOpening(
+function offsetPolygonOutward2D(
+  ring: [number, number][],
+  offsetMm: number
+): [number, number][] {
+  const cleaned = cleanAndSimplifyRing2D(ring, 0.2, 0.08);
+  if (cleaned.length < 3) return [];
+  const ccw = ensurePolygonCCW(cleaned);
+  if (Math.abs(offsetMm) <= 0.05) return ccw;
+
+  const n = ccw.length;
+  const edges: Array<{ ax: number; ay: number; dx: number; dy: number; nx: number; ny: number }> =
+    [];
+  for (let i = 0; i < n; i++) {
+    const a = ccw[i];
+    const b = ccw[(i + 1) % n];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-5) continue;
+    const ux = dx / len;
+    const uy = dy / len;
+    // Outward normal for CCW winding is (uy, -ux)
+    const nx = uy;
+    const ny = -ux;
+    edges.push({
+      ax: a[0] + nx * offsetMm,
+      ay: a[1] + ny * offsetMm,
+      dx: ux,
+      dy: uy,
+      nx,
+      ny,
+    });
+  }
+  const m = edges.length;
+  if (m < 3) return ccw;
+
+  const maxMiter = Math.abs(offsetMm) * 2.4;
+  const result: [number, number][] = [];
+  for (let i = 0; i < m; i++) {
+    const e1 = edges[(i - 1 + m) % m];
+    const e2 = edges[i];
+    const orig = ccw[i];
+    const denom = e1.dx * e2.dy - e1.dy * e2.dx;
+    if (Math.abs(denom) < 1e-4) {
+      const mx = e1.nx + e2.nx;
+      const my = e1.ny + e2.ny;
+      const ml = Math.hypot(mx, my) || 1;
+      result.push([orig[0] + (mx / ml) * offsetMm, orig[1] + (my / ml) * offsetMm]);
+    } else {
+      const t = ((e2.ax - e1.ax) * e2.dy - (e2.ay - e1.ay) * e2.dx) / denom;
+      let ix = e1.ax + t * e1.dx;
+      let iy = e1.ay + t * e1.dy;
+      const dist = Math.hypot(ix - orig[0], iy - orig[1]);
+      if (dist > maxMiter) {
+        const s = maxMiter / dist;
+        ix = orig[0] + (ix - orig[0]) * s;
+        iy = orig[1] + (iy - orig[1]) * s;
+      }
+      result.push([ix, iy]);
+    }
+  }
+  return result;
+}
+
+function getWorldUVAxes(thinAxis: AxisKey): {
+  uAxis: AxisKey;
+  vAxis: AxisKey;
+  uSign: 1 | -1;
+  vSign: 1 | -1;
+  rotation: [number, number, number];
+} {
+  if (thinAxis === 'z') {
+    return { uAxis: 'x', vAxis: 'y', uSign: 1, vSign: 1, rotation: [0, 0, 0] };
+  }
+  if (thinAxis === 'x') {
+    return { uAxis: 'z', vAxis: 'y', uSign: -1, vSign: 1, rotation: [0, 90, 0] };
+  }
+  return { uAxis: 'x', vAxis: 'z', uSign: 1, vSign: -1, rotation: [-90, 0, 0] };
+}
+
+/**
+ * Projects any FurniturePart (rectangular beam, rotated diagonal brace, sloped gable panel,
+ * curved parametric archBeam, or custom polygon) into exact 2D obstacle polygon(s) in the
+ * wall's (uAxis, vAxis) plane, expanded outward by `offsetMm` to seal micro-gaps and guarantee
+ * collision-free clearance against ExtrudeGeometry bevels.
+ */
+function projectPartToObstacleClipPolys2D(
+  part: FurniturePart,
+  uAxis: AxisKey,
+  vAxis: AxisKey,
+  offsetMm: number
+): [number, number][][][] {
+  const quat = getPartQuaternion(part);
+  const pos = part.position;
+  const tmp = new THREE.Vector3();
+
+  const toUV = (lx: number, ly: number, lz: number): [number, number] => {
+    tmp.set(lx, ly, lz).applyQuaternion(quat);
+    const wx = tmp.x + pos[0];
+    const wy = tmp.y + pos[1];
+    const wz = tmp.z + pos[2];
+    const u = uAxis === 'x' ? wx : uAxis === 'y' ? wy : wz;
+    const v = vAxis === 'x' ? wx : vAxis === 'y' ? wy : wz;
+    return [u, v];
+  };
+
+  // 1. Parametric curved arch beam: build directly with exact +offset outer & -offset inner curves
+  //    and extend bottom feet down by -offset so the arch seals watertight onto doorway jamb posts!
+  if (part.kind === 'custom' && part.archBeam) {
+    const w = Math.max(40, part.width);
+    const h = Math.max(30, part.height);
+    const bw = Math.max(10, Math.min(part.archBeam.beamWidthMm, w * 0.5 - 6, h - 6));
+    const style = part.archBeam.style ?? 'semicircle';
+    const yBase = -h * 0.5 - offsetMm;
+    const outerPts = sampleArchCurve2D(0, w * 0.5 + offsetMm, yBase, h + offsetMm * 2, style, 36);
+    const innerHw = Math.max(4, w * 0.5 - bw - offsetMm);
+    const innerRise = Math.max(6, h - bw);
+    const innerPts = sampleArchCurve2D(0, innerHw, yBase, innerRise, style, 36);
+
+    const localRing: [number, number][] = [];
+    for (const pt of outerPts) localRing.push(pt);
+    for (let i = innerPts.length - 1; i >= 0; i--) localRing.push(innerPts[i]);
+
+    const worldRing = cleanAndSimplifyRing2D(
+      localRing.map(([lx, ly]) => toUV(lx, ly, 0)),
+      0.2,
+      0.05
+    );
+    const closed = toClosedClipRing(ensurePolygonCCW(worldRing));
+    return closed.length >= 4 ? [[closed]] : [];
+  }
+
+  // 2. Arbitrary user-sketched custom polygon (with optional customHoles)
+  const normPoly = getNormalizedCustomPolygon(part);
+  if (normPoly && normPoly.length >= 3) {
+    const worldOuter = normPoly.map(([lx, ly]) => toUV(lx, ly, 0));
+    const expandedOuter = offsetPolygonOutward2D(worldOuter, offsetMm);
+    const closedOuter = toClosedClipRing(expandedOuter);
+    if (closedOuter.length < 4) return [];
+
+    const polyRings: [number, number][][] = [closedOuter];
+    if (part.customHoles && part.customHoles.length > 0 && part.customPolygon && part.customPolygon.length >= 3) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const [px, py] of part.customPolygon) {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      const rawW = Math.max(10, maxX - minX);
+      const rawH = Math.max(10, maxY - minY);
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const scaleX = Math.max(6, part.width) / rawW;
+      const scaleY = Math.max(6, part.height) / rawH;
+      for (const rawHole of part.customHoles) {
+        if (!rawHole || rawHole.length < 3) continue;
+        const wHole = rawHole.map(([px, py]) => toUV((px - cx) * scaleX, (py - cy) * scaleY, 0));
+        // Shrink obstacle's interior hole inward by -offsetMm so cavity clears the hole edge
+        const shrunkHole = offsetPolygonOutward2D(wHole, -offsetMm);
+        if (shrunkHole.length >= 3 && Math.abs(polygonSignedArea2D(shrunkHole)) > 100) {
+          const closedHole = toClosedClipRing(shrunkHole.reverse());
+          if (closedHole.length >= 4) polyRings.push(closedHole);
+        }
+      }
+    }
+    return [polyRings];
+  }
+
+  // 3. Sloped trapezoid / gable panel
+  if (part.kind === 'sloped') {
+    const hw = part.width / 2;
+    const hh = part.height / 2;
+    const tl = Math.min(part.height - 20, Math.max(0, part.slopeTopLeft ?? 0));
+    const tr = Math.min(part.height - 20, Math.max(0, part.slopeTopRight ?? 0));
+    const bl = Math.min(part.height - 20, Math.max(0, part.slopeBottomLeft ?? 0));
+    const br = Math.min(part.height - 20, Math.max(0, part.slopeBottomRight ?? 0));
+    const corners: [number, number][] = [
+      toUV(-hw, -hh + bl, 0),
+      toUV(hw, -hh + br, 0),
+      toUV(hw, hh - tr, 0),
+      toUV(-hw, hh - tl, 0),
+    ];
+    const expanded = offsetPolygonOutward2D(corners, offsetMm);
+    const closed = toClosedClipRing(expanded);
+    return closed.length >= 4 ? [[closed]] : [];
+  }
+
+  // 4. Standard box / beam / post / rotated diagonal brace / sloped roof rafter:
+  //    Project all 8 local corners onto (u, v) and take exact 2D convex hull!
+  const hw = part.width / 2;
+  const hh = part.height / 2;
+  const hd = part.depth / 2;
+  const projected: [number, number][] = [];
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        projected.push(toUV(sx * hw, sy * hh, sz * hd));
+      }
+    }
+  }
+  const hull = convexHull2D(projected);
+  const expanded = offsetPolygonOutward2D(hull, offsetMm);
+  const closed = toClosedClipRing(expanded);
+  return closed.length >= 4 ? [[closed]] : [];
+}
+
+function isAxisAlignedRectangle2D(ring: [number, number][], tolMm = 0.6): boolean {
+  if (ring.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % 4];
+    const dx = Math.abs(b[0] - a[0]);
+    const dy = Math.abs(b[1] - a[1]);
+    if (dx > tolMm && dy > tolMm) return false;
+  }
+  return true;
+}
+
+/**
+ * Runs exact 2D CSG boolean subtraction on a single coplanar wall/frame cluster
+ * to extract ALL genuine enclosed interior cavities, ranks them intelligently,
+ * and returns a FitToSpaceResult with full 1-click cycle alternatives.
+ */
+function solveWallCavitiesInPlaneCSG(
   part: FurniturePart,
   boxP: WorldBox,
   centerP: Record<AxisKey, number>,
   thinAxis: AxisKey,
   thinSpan: number,
-  candidates: Array<{ part: FurniturePart; box: WorldBox }>,
+  clusterParts: Array<{ part: FurniturePart; box: WorldBox }>,
+  frameCenterThin: number,
+  frameThickMm: number,
   clearance: number,
   alignThinAxis: boolean
 ): FitToSpaceResult | null {
-  if (thinAxis !== 'z' && thinAxis !== 'x') return null;
+  if (clusterParts.length < 3) return null;
   if (part.archBeam || part.connectorKind || part.kind === 'appliance') return null;
 
-  const uAxis: AxisKey = thinAxis === 'z' ? 'x' : 'z';
-  const vAxis: AxisKey = 'y';
-  const uSign = thinAxis === 'z' ? 1 : -1;
+  const { uAxis, vAxis, uSign, vSign, rotation } = getWorldUVAxes(thinAxis);
   const pU = getBoxSpan(boxP, uAxis);
   const pV = getBoxSpan(boxP, vAxis);
-  const pThin = getBoxSpan(boxP, thinAxis);
 
-  // Build final customPolygon FitToSpaceResult from world (u, v) vertices
-  const buildSurroundResult = (
-    worldPtsUV: [number, number][],
-    frameParts: Array<{ part: FurniturePart; box: WorldBox }>,
-    label: string
-  ): FitToSpaceResult | null => {
-    if (worldPtsUV.length < 3) return null;
+  // Offset obstacles outward by >= 1.4 mm so ExtrudeGeometry bevels (1.2 mm) never collide
+  // and microscopic joint seams between touching beams/arches/rafters seal watertight!
+  const offsetMm = Math.max(clearance, 1.4);
+
+  let envMinU = Infinity;
+  let envMaxU = -Infinity;
+  let envMinV = Infinity;
+  let envMaxV = -Infinity;
+
+  const archGuides: Array<{
+    minU: number;
+    maxU: number;
+    minV: number;
+    maxV: number;
+    bw: number;
+    innerMinU: number;
+    innerMaxU: number;
+    innerCrownV: number;
+  }> = [];
+
+  const obstaclePolys: [number, number][][][] = [];
+  for (const item of clusterParts) {
+    const bU = getBoxSpan(item.box, uAxis);
+    const bV = getBoxSpan(item.box, vAxis);
+    if (bU.min < envMinU) envMinU = bU.min;
+    if (bU.max > envMaxU) envMaxU = bU.max;
+    if (bV.min < envMinV) envMinV = bV.min;
+    if (bV.max > envMaxV) envMaxV = bV.max;
+
+    if (item.part.archBeam) {
+      const bw = item.part.archBeam.beamWidthMm;
+      archGuides.push({
+        minU: bU.min,
+        maxU: bU.max,
+        minV: bV.min,
+        maxV: bV.max,
+        bw,
+        innerMinU: bU.min + bw,
+        innerMaxU: bU.max - bw,
+        innerCrownV: bV.max - bw,
+      });
+    }
+
+    const polys = projectPartToObstacleClipPolys2D(item.part, uAxis, vAxis, offsetMm);
+    for (const poly of polys) {
+      obstaclePolys.push(poly);
+    }
+  }
+
+  if (obstaclePolys.length < 3) return null;
+  if (envMaxU - envMinU < 60 || envMaxV - envMinV < 60) return null;
+
+  const M = 45;
+  const bigMinU = envMinU - M;
+  const bigMaxU = envMaxU + M;
+  const bigMinV = envMinV - M;
+  const bigMaxV = envMaxV + M;
+  const bigBox: [number, number][][] = [
+    toClosedClipRing([
+      [bigMinU, bigMinV],
+      [bigMaxU, bigMinV],
+      [bigMaxU, bigMaxV],
+      [bigMinU, bigMaxV],
+    ]),
+  ];
+
+  // If vertical wall sits on floor (Y ≈ 0), add a virtual floor bar below Y = 0 so doorways
+  // without a bottom sill are still cleanly closed at the floor line!
+  if (vAxis === 'y' && envMinV <= 25) {
+    const floorTopV = Math.max(0, envMinV) + Math.max(clearance, 0.4);
+    obstaclePolys.push([
+      toClosedClipRing([
+        [bigMinU, bigMinV],
+        [bigMaxU, bigMinV],
+        [bigMaxU, floorTopV],
+        [bigMinU, floorTopV],
+      ]),
+    ]);
+  }
+
+  let diffResult: [number, number][][][];
+  try {
+    diffResult = polygonClipping.difference(bigBox, ...obstaclePolys);
+  } catch {
+    return null;
+  }
+
+  if (!diffResult || diffResult.length === 0) return null;
+
+  interface CandidateCavity {
+    outerRing: [number, number][];
+    holeRings: [number, number][][];
+    minU: number;
+    maxU: number;
+    minV: number;
+    maxV: number;
+    spanU: number;
+    spanV: number;
+    area: number;
+    isRect: boolean;
+    isArchDoorwayInterior: boolean;
+    containsBoardCenter: boolean;
+    overlapScore: number;
+    distToCenter: number;
+  }
+
+  const cavities: CandidateCavity[] = [];
+  for (const poly of diffResult) {
+    if (!poly || poly.length === 0) continue;
+    const rawOuter = poly[0];
+    if (!rawOuter || rawOuter.length < 4) continue;
+
+    // Discard exterior air polygons touching BigBox's outer perimeter
+    let touchesExterior = false;
+    for (const [u, v] of rawOuter) {
+      if (
+        u <= bigMinU + 2.5 ||
+        u >= bigMaxU - 2.5 ||
+        v <= bigMinV + 2.5 ||
+        v >= bigMaxV - 2.5
+      ) {
+        touchesExterior = true;
+        break;
+      }
+    }
+    if (touchesExterior) continue;
+
+    const outerRing = ensurePolygonCCW(cleanAndSimplifyRing2D(rawOuter, 0.3, 0.2));
+    if (outerRing.length < 3) continue;
 
     let minU = Infinity;
     let maxU = -Infinity;
     let minV = Infinity;
     let maxV = -Infinity;
-    for (const [u, v] of worldPtsUV) {
+    for (const [u, v] of outerRing) {
       if (u < minU) minU = u;
       if (u > maxU) maxU = u;
       if (v < minV) minV = v;
       if (v > maxV) maxV = v;
     }
+    const spanU = maxU - minU;
+    const spanV = maxV - minV;
+    if (spanU < 18 || spanV < 18) continue;
 
-    const cavW = Math.round((maxU - minU) * 10) / 10;
-    const cavH = Math.round((maxV - minV) * 10) / 10;
-    if (cavW < 20 || cavH < 20) return null;
-
-    const cU = (minU + maxU) / 2;
-    const cV = (minV + maxV) / 2;
-
-    const r1 = (n: number) => Math.round(n * 10) / 10;
-    const localRaw: [number, number][] = [];
-    for (const [u, v] of worldPtsUV) {
-      const lx = r1((u - cU) * uSign);
-      const ly = r1(v - cV);
-      const prev = localRaw[localRaw.length - 1];
-      if (!prev || Math.hypot(prev[0] - lx, prev[1] - ly) > 0.35) {
-        localRaw.push([lx, ly]);
+    let area = Math.abs(polygonSignedArea2D(outerRing));
+    const holeRings: [number, number][][] = [];
+    for (let hIdx = 1; hIdx < poly.length; hIdx++) {
+      const cleanedHole = cleanAndSimplifyRing2D(poly[hIdx], 0.3, 0.2);
+      if (cleanedHole.length >= 3) {
+        const hArea = Math.abs(polygonSignedArea2D(cleanedHole));
+        if (hArea >= 250) {
+          holeRings.push(cleanedHole);
+          area -= hArea;
+        }
       }
     }
-    if (localRaw.length > 2) {
-      const first = localRaw[0];
-      const last = localRaw[localRaw.length - 1];
-      if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.35) {
-        localRaw.pop();
-      }
-    }
-    if (localRaw.length < 3) return null;
+    if (area < 500) continue;
 
-    const customPolygon = ensurePolygonCCW(localRaw);
-
-    let targetThinCenter = pThin.center;
-    let alignedThinAxis: AxisKey | undefined;
-    if (alignThinAxis && frameParts.length >= 2) {
-      let sumC = 0;
-      let maxT = 0;
-      let minT = Infinity;
-      for (const fp of frameParts) {
-        const sp = getBoxSpan(fp.box, thinAxis);
-        sumC += sp.center;
-        maxT = Math.max(maxT, sp.size);
-        minT = Math.min(minT, sp.size);
-      }
-      if (maxT <= Math.max(thinSpan * 2.8 + 40, 160) && minT >= 10) {
-        targetThinCenter = sumC / frameParts.length;
-        alignedThinAxis = thinAxis;
+    // Detect if this cavity is the hollow doorway opening directly underneath an archBeam
+    let isArchDoorwayInterior = false;
+    for (const ag of archGuides) {
+      const cU = (minU + maxU) / 2;
+      if (
+        cU >= ag.innerMinU - 10 &&
+        cU <= ag.innerMaxU + 10 &&
+        spanU <= ag.maxU - ag.minU - ag.bw * 1.2 + 20 &&
+        maxV <= ag.innerCrownV + 24 &&
+        maxV >= ag.minV - 10
+      ) {
+        isArchDoorwayInterior = true;
+        break;
       }
     }
 
-    const thickness = Math.max(4, Math.round(thinSpan * 10) / 10);
-    const rot: [number, number, number] = thinAxis === 'z' ? [0, 0, 0] : [0, 90, 0];
+    const insideOuter = isPointInPolygon2D(centerP[uAxis], centerP[vAxis], outerRing, 2);
+    const insideHole = holeRings.some((hr) =>
+      isPointInPolygon2D(centerP[uAxis], centerP[vAxis], hr, -1)
+    );
+    const containsBoardCenter = insideOuter && !insideHole;
+
+    // Bounding-box overlap ratio between board's current footprint and this cavity
+    const ovU = Math.max(0, Math.min(pU.max, maxU) - Math.max(pU.min, minU));
+    const ovV = Math.max(0, Math.min(pV.max, maxV) - Math.max(pV.min, minV));
+    const overlapScore = ovU * ovV;
+    const distToCenter = Math.hypot(
+      (minU + maxU) / 2 - centerP[uAxis],
+      (minV + maxV) / 2 - centerP[vAxis]
+    );
+
+    const isRect = holeRings.length === 0 && isAxisAlignedRectangle2D(outerRing, 0.65);
+
+    cavities.push({
+      outerRing,
+      holeRings,
+      minU,
+      maxU,
+      minV,
+      maxV,
+      spanU,
+      spanV,
+      area,
+      isRect,
+      isArchDoorwayInterior,
+      containsBoardCenter,
+      overlapScore,
+      distToCenter,
+    });
+  }
+
+  if (cavities.length === 0) return null;
+
+  const isInsulationMat =
+    part.materialId === 'styrofoam_eps' || part.materialId === 'mineral_wool';
+  const isDoorPart = part.kind === 'door';
+  const hasNonDoorwayCavity = cavities.some((c) => !c.isArchDoorwayInterior);
+
+  // Intelligent cavity ranking:
+  // 1. Unless the part is a door (or a small panel tucked strictly inside a doorway),
+  //    never plug an arched doorway when a surrounding wall cavity exists!
+  // 2. If user positioned the board cleanly inside a specific non-doorway bay, pick that bay first.
+  // 3. Otherwise prefer the cavity with the largest overlap / surrounding area.
+  const boardArea = Math.max(1, pU.size * pV.size);
+  const scoreCavity = (c: CandidateCavity): number => {
+    let score = 0;
+    const isSmallForThisCavity = pU.size <= c.spanU + 25 && pV.size <= c.spanV + 25;
+    if (c.isArchDoorwayInterior && hasNonDoorwayCavity && !isDoorPart) {
+      if (isInsulationMat || !isSmallForThisCavity) {
+        score -= 1e9;
+      } else {
+        score -= 2e6;
+      }
+    }
+    if (c.containsBoardCenter && boardArea <= c.area * 2.2) {
+      score += 5e7;
+    }
+    score += c.overlapScore * 10;
+    score += c.area * 2;
+    score -= c.distToCenter * 40;
+    return score;
+  };
+
+  cavities.sort((a, b) => scoreCavity(b) - scoreCavity(a));
+
+  const targetThinCenter = alignThinAxis ? frameCenterThin : getBoxSpan(boxP, thinAxis).center;
+  // Keep board thickness; if it was wildly thicker than the frame (rare), keep as-is unless user changes it
+  const thickness = Math.max(4, Math.round(thinSpan * 10) / 10);
+  void frameThickMm;
+
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+
+  const buildAlternativeForCavity = (cav: CandidateCavity, idx: number): CavityAlternative => {
+    const cavW = Math.max(12, Math.round(cav.spanU * 10) / 10);
+    const cavH = Math.max(12, Math.round(cav.spanV * 10) / 10);
+    const cU = (cav.minU + cav.maxU) / 2;
+    const cV = (cav.minV + cav.maxV) / 2;
+
     const pos: [number, number, number] =
       thinAxis === 'z'
         ? [r1(cU), Math.max(r1(cavH / 2), r1(cV)), r1(targetThinCenter)]
-        : [r1(targetThinCenter), Math.max(r1(cavH / 2), r1(cV)), r1(cU)];
+        : thinAxis === 'x'
+          ? [r1(targetThinCenter), Math.max(r1(cavH / 2), r1(cV)), r1(cU)]
+          : [r1(cU), Math.max(r1(thickness / 2), r1(targetThinCenter)), r1(cV)];
 
-    const worldW = thinAxis === 'z' ? Math.round(cavW) : Math.round(thickness);
-    const worldH = Math.round(cavH);
-    const worldD = thinAxis === 'z' ? Math.round(thickness) : Math.round(cavW);
+    const worldW =
+      thinAxis === 'x' ? Math.round(thickness) : Math.round(cavW);
+    const worldH =
+      thinAxis === 'y' ? Math.round(thickness) : Math.round(cavH);
+    const worldD =
+      thinAxis === 'z'
+        ? Math.round(thickness)
+        : thinAxis === 'x'
+          ? Math.round(cavW)
+          : Math.round(cavH);
+
+    const shapeLabel = cav.isArchDoorwayInterior
+      ? 'Otwór wejściowy (łuk)'
+      : cav.holeRings.length > 0
+        ? `Wypełnienie z otworem #${idx + 1}`
+        : cav.isRect
+          ? `Luka prostokątna #${idx + 1}`
+          : `Wypełnienie konturowe #${idx + 1}`;
+
+    if (cav.isRect && cav.holeRings.length === 0) {
+      const oriented = buildOrientedBoardDimsAndRot(
+        { ...part, kind: 'panel' },
+        worldW,
+        worldH,
+        worldD,
+        thinAxis
+      );
+      return {
+        label: shapeLabel,
+        worldSize: { width: worldW, height: worldH, depth: worldD },
+        patch: {
+          kind: 'panel',
+          width: oriented.width,
+          height: oriented.height,
+          depth: oriented.depth,
+          rotation: oriented.rotation,
+          position: pos,
+          customPolygon: undefined,
+          customHoles: undefined,
+          archBeam: undefined,
+          cutouts: undefined,
+        },
+      };
+    }
+
+    const toLocalRing = (worldRing: [number, number][]): [number, number][] =>
+      worldRing.map(([u, v]) => [r1((u - cU) * uSign), r1((v - cV) * vSign)]);
+
+    const customPolygon = ensurePolygonCCW(toLocalRing(cav.outerRing));
+    const customHoles =
+      cav.holeRings.length > 0
+        ? cav.holeRings.map((hr) => toLocalRing(hr))
+        : undefined;
 
     return {
-      fitted: true,
-      fittedAxes: [uAxis, vAxis],
-      alignedThinAxis,
-      newWorldSize: { width: worldW, height: worldH, depth: worldD },
+      label: shapeLabel,
+      worldSize: { width: worldW, height: worldH, depth: worldD },
       patch: {
         kind: 'custom',
         width: Math.round(cavW),
         height: Math.round(cavH),
         depth: Math.round(thickness),
-        rotation: rot,
+        rotation,
         position: pos,
         customPolygon,
+        customHoles,
         archBeam: undefined,
         cutouts: undefined,
       },
-      message: `${label}: ${Math.round(cavW)} × ${Math.round(cavH)} × ${Math.round(thickness)} mm${
-        clearance > 0 ? ` (luz ${clearance} mm)` : ''
-      }`,
     };
   };
 
-  // Helper: find enclosing outer wall frame bounds around an interior opening [openMinU..openMaxU, openBaseV..openTopV]
-  const findEnclosingOuterWall = (
-    wallCands: Array<{ part: FurniturePart; box: WorldBox }>,
-    excludedIds: Set<string>,
-    openMinU: number,
-    openMaxU: number,
-    openBaseV: number,
-    openTopV: number,
-    jambBottomV: number | null
-  ) => {
-    const outerPool = wallCands.filter((c) => !excludedIds.has(c.part.id));
+  const alternatives = cavities.slice(0, 12).map((cav, idx) => buildAlternativeForCavity(cav, idx));
+  const best = alternatives[0];
+  const bestCav = cavities[0];
+  const multiHint =
+    alternatives.length > 1 ? ` (wykryto ${alternatives.length} luk — użyj „Następna luka”)` : '';
 
-    let outerMinU: number | null = null;
-    let outerLeftItem: { part: FurniturePart; box: WorldBox } | null = null;
-    let outerMaxU: number | null = null;
-    let outerRightItem: { part: FurniturePart; box: WorldBox } | null = null;
+  const desc = bestCav.isRect
+    ? 'Dopasowano do luki między kantówkami'
+    : bestCav.holeRings.length > 0
+      ? 'Wycięto płytę z otworem wewnętrznym między kantówkami'
+      : 'Wycięto płytę dokładnie po konturze między kantówkami';
 
-    // Prefer tall vertical posts/side walls spanning above openBaseV
-    for (const c of outerPool) {
-      const cU = getBoxSpan(c.box, uAxis);
-      const cV = getBoxSpan(c.box, vAxis);
-      if (cV.max <= openBaseV + 10 || cV.min >= openTopV + 80) continue;
-      if (cV.size < Math.max(80, cU.size * 0.9)) continue;
-
-      if (cU.max <= openMinU + 6) {
-        if (outerMinU === null || cU.max > outerMinU) {
-          outerMinU = cU.max;
-          outerLeftItem = c;
-        }
-      }
-      if (cU.min >= openMaxU - 6) {
-        if (outerMaxU === null || cU.min < outerMaxU) {
-          outerMaxU = cU.min;
-          outerRightItem = c;
-        }
-      }
-    }
-
-    if (outerMinU === null || outerMaxU === null || outerMaxU - outerMinU < 80) {
-      return null;
-    }
-
-    let outerMaxV: number | null = null;
-    let outerTopItem: { part: FurniturePart; box: WorldBox } | null = null;
-    for (const c of outerPool) {
-      const cU = getBoxSpan(c.box, uAxis);
-      const cV = getBoxSpan(c.box, vAxis);
-      if (cU.max <= outerMinU + 15 || cU.min >= outerMaxU - 15) continue;
-      if (cV.min >= openTopV - 6) {
-        if (outerMaxV === null || cV.min < outerMaxV) {
-          outerMaxV = cV.min;
-          outerTopItem = c;
-        }
-      }
-    }
-
-    if (outerMaxV === null) return null;
-
-    let outerMinV: number | null = null;
-    let outerBottomItem: { part: FurniturePart; box: WorldBox } | null = null;
-    const sillCeilingV =
-      jambBottomV !== null ? Math.min(openBaseV - 10, jambBottomV + 14) : openBaseV - 20;
-
-    for (const c of outerPool) {
-      const cU = getBoxSpan(c.box, uAxis);
-      const cV = getBoxSpan(c.box, vAxis);
-      if (cU.max <= outerMinU + 15 || cU.min >= outerMaxU - 15) continue;
-      if (cV.size >= cU.size * 0.65) continue; // horizontal sill beam
-      if (cV.max <= sillCeilingV) {
-        if (outerMinV === null || cV.max > outerMinV) {
-          outerMinV = cV.max;
-          outerBottomItem = c;
-        }
-      }
-    }
-    if (outerMinV === null) {
-      outerMinV = jambBottomV !== null && jambBottomV <= 25 ? jambBottomV : 0;
-    }
-
-    if (outerMaxV - outerMinV < 80) return null;
-
-    const frameParts: Array<{ part: FurniturePart; box: WorldBox }> = [];
-    if (outerLeftItem) frameParts.push(outerLeftItem);
-    if (outerRightItem) frameParts.push(outerRightItem);
-    if (outerTopItem) frameParts.push(outerTopItem);
-    if (outerBottomItem) frameParts.push(outerBottomItem);
-
-    return { outerMinU, outerMaxU, outerMinV, outerMaxV, frameParts };
+  return {
+    fitted: true,
+    fittedAxes: [uAxis, vAxis],
+    alignedThinAxis: alignThinAxis ? thinAxis : undefined,
+    newWorldSize: best.worldSize,
+    patch: best.patch,
+    cavityAlternatives: alternatives,
+    message: `${desc}: ${Math.round(bestCav.spanU)} × ${Math.round(bestCav.spanV)} × ${Math.round(thickness)} mm${
+      clearance > 0 ? ` (luz ${clearance} mm)` : ''
+    }${multiHint}`,
   };
+}
 
-  // =========================================================================
-  // PRIORITY 1: Coplanar arched doorway (`archBeam`) inside a wall frame
-  // =========================================================================
-  const archCands = candidates
-    .filter((c) => {
-      if (!c.part.archBeam) return false;
-      const aThin = getBoxSpan(c.box, thinAxis);
-      const aU = getBoxSpan(c.box, uAxis);
-      return aThin.size <= Math.max(160, thinSpan * 3.5) && aU.size >= 60;
-    })
-    .sort((a, b) => {
-      const da = Math.hypot(
-        getBoxSpan(a.box, uAxis).center - centerP[uAxis],
-        getBoxSpan(a.box, vAxis).center - centerP.y
-      );
-      const db = Math.hypot(
-        getBoxSpan(b.box, uAxis).center - centerP[uAxis],
-        getBoxSpan(b.box, vAxis).center - centerP.y
-      );
-      return da - db;
-    });
+/**
+ * Discovers the nearest coplanar wall/frame cluster parallel to `thinAxis` (even if the board
+ * is currently floating up to 500 mm in front of or behind the wall!) and runs exact 2D CSG
+ * cavity detection on it.
+ */
+function findAndSolveNearestWallCavitiesCSG(
+  part: FurniturePart,
+  allParts: FurniturePart[],
+  boxP: WorldBox,
+  centerP: Record<AxisKey, number>,
+  thinAxis: AxisKey,
+  thinSpan: number,
+  clearance: number,
+  alignThinAxis: boolean
+): FitToSpaceResult | null {
+  if (part.archBeam || part.connectorKind || part.kind === 'appliance') return null;
 
-  for (const archCand of archCands) {
-    const archU = getBoxSpan(archCand.box, uAxis);
-    const archV = getBoxSpan(archCand.box, vAxis);
-    const archThin = getBoxSpan(archCand.box, thinAxis);
-    const wallPlaneTol = Math.max(85, archThin.size * 1.4 + 20);
+  const { uAxis, vAxis } = getWorldUVAxes(thinAxis);
+  const pU = getBoxSpan(boxP, uAxis);
+  const pV = getBoxSpan(boxP, vAxis);
+  const pThin = getBoxSpan(boxP, thinAxis);
 
-    const wallCands = candidates.filter(
-      (c) =>
-        c.part.id !== archCand.part.id &&
-        Math.abs(getBoxSpan(c.box, thinAxis).center - archThin.center) <= wallPlaneTol
-    );
-
-    // Detect doorway jamb posts supporting the left & right feet of the arch
-    let leftJamb: { part: FurniturePart; box: WorldBox } | null = null;
-    let rightJamb: { part: FurniturePart; box: WorldBox } | null = null;
-    for (const c of wallCands) {
-      const cU = getBoxSpan(c.box, uAxis);
-      const cV = getBoxSpan(c.box, vAxis);
-      if (cV.size < 45 || cV.size <= cU.size * 0.9) continue;
-      if (cV.max < archV.min - 60 || cV.max > archV.min + 45) continue;
-
-      if (cU.min <= archU.min + 45 && cU.max >= archU.min - 15 && cU.center < archU.center) {
-        if (!leftJamb || Math.abs(cU.min - archU.min) < Math.abs(getBoxSpan(leftJamb.box, uAxis).min - archU.min)) {
-          leftJamb = c;
-        }
-      }
-      if (cU.max >= archU.max - 45 && cU.min <= archU.max + 15 && cU.center > archU.center) {
-        if (!rightJamb || Math.abs(cU.max - archU.max) < Math.abs(getBoxSpan(rightJamb.box, uAxis).max - archU.max)) {
-          rightJamb = c;
-        }
-      }
+  // Collect potential structural/framing members parallel to thinAxis within ±500 mm
+  const nearParts: Array<{ part: FurniturePart; box: WorldBox; tSpan: ReturnType<typeof getBoxSpan> }> = [];
+  for (const other of allParts) {
+    if (other.id === part.id || other.hidden || other.kind === 'appliance' || other.connectorKind) {
+      continue;
     }
+    const ob = getPartWorldBox(other);
+    const oThin = getBoxSpan(ob, thinAxis);
+    if (oThin.size > 240) continue; // exclude perpendicular walls/rails running long along thinAxis
+    if (Math.abs(oThin.center - pThin.center) > 500) continue;
 
-    const excludedIds = new Set<string>([archCand.part.id]);
-    if (leftJamb) excludedIds.add(leftJamb.part.id);
-    if (rightJamb) excludedIds.add(rightJamb.part.id);
-
-    const jambMinVs: number[] = [];
-    if (leftJamb) jambMinVs.push(getBoxSpan(leftJamb.box, vAxis).min);
-    if (rightJamb) jambMinVs.push(getBoxSpan(rightJamb.box, vAxis).min);
-    const jambBottomV = jambMinVs.length > 0 ? Math.min(...jambMinVs) : null;
-
-    const cutBaseMinU = leftJamb ? Math.min(archU.min, getBoxSpan(leftJamb.box, uAxis).min) : archU.min;
-    const cutBaseMaxU = rightJamb ? Math.max(archU.max, getBoxSpan(rightJamb.box, uAxis).max) : archU.max;
-
-    const outer = findEnclosingOuterWall(
-      wallCands,
-      excludedIds,
-      cutBaseMinU,
-      cutBaseMaxU,
-      archV.min,
-      archV.max,
-      jambBottomV
-    );
-    if (!outer) continue;
-
-    // Ensure the part the user is fitting belongs to this wall cavity
+    const oU = getBoxSpan(ob, uAxis);
+    const oV = getBoxSpan(ob, vAxis);
     if (
-      centerP[uAxis] < outer.outerMinU - 180 ||
-      centerP[uAxis] > outer.outerMaxU + 180 ||
-      centerP.y < outer.outerMinV - 180 ||
-      centerP.y > outer.outerMaxV + 180
+      oU.max < pU.min - 420 ||
+      oU.min > pU.max + 420 ||
+      oV.max < pV.min - 420 ||
+      oV.min > pV.max + 420
     ) {
       continue;
     }
+    nearParts.push({ part: other, box: ob, tSpan: oThin });
+  }
 
-    // Preserve single-bay fill ONLY if user deliberately tucked a narrow panel cleanly inside one side strip
-    const tuckedLeftBay =
-      pU.max <= cutBaseMinU + 12 &&
-      centerP[uAxis] < cutBaseMinU - 12 &&
-      pV.max <= archV.min + 35 &&
-      cutBaseMinU - outer.outerMinU >= 30;
-    const tuckedRightBay =
-      pU.min >= cutBaseMaxU - 12 &&
-      centerP[uAxis] > cutBaseMaxU + 12 &&
-      pV.max <= archV.min + 35 &&
-      outer.outerMaxU - cutBaseMaxU >= 30;
-    if (tuckedLeftBay || tuckedRightBay) {
-      return null;
+  if (nearParts.length < 3) return null;
+
+  // Cluster by thinAxis center into distinct parallel wall planes (tolerance 32 mm)
+  const planes: Array<{
+    centerSum: number;
+    weightSum: number;
+    members: typeof nearParts;
+  }> = [];
+
+  const sortedByThick = [...nearParts].sort((a, b) => b.tSpan.size - a.tSpan.size);
+  for (const item of sortedByThick) {
+    let bestPlane: (typeof planes)[number] | null = null;
+    let bestDiff = Infinity;
+    for (const pl of planes) {
+      const plCenter = pl.centerSum / pl.weightSum;
+      const diff = Math.abs(item.tSpan.center - plCenter);
+      if (diff <= 32 && diff < bestDiff) {
+        bestDiff = diff;
+        bestPlane = pl;
+      }
     }
-
-    const cavMinU = outer.outerMinU + clearance;
-    const cavMaxU = outer.outerMaxU - clearance;
-    const cavMinV = outer.outerMinV + clearance;
-    const cavMaxV = outer.outerMaxV - clearance;
-    if (cavMaxU - cavMinU < 30 || cavMaxV - cavMinV < 30) continue;
-
-    // Relief around concave cutout prevents ExtrudeGeometry bevel (1.2 mm) from overlapping wooden arch/jambs
-    const relief = Math.max(clearance, 1.5);
-    const cutMinU = Math.max(cavMinU, cutBaseMinU - relief);
-    const cutMaxU = Math.min(cavMaxU, cutBaseMaxU + relief);
-    const archSpringV = Math.max(cavMinV, archV.min);
-    const archHalfW = Math.max(10, archU.size / 2 + relief);
-    const archRise = Math.max(10, archV.size + relief);
-    const archStyle: ArchCutoutStyle = archCand.part.archBeam!.style ?? 'semicircle';
-    const crownV = archSpringV + archRise;
-
-    const frameParts = [...outer.frameParts, archCand];
-    if (leftJamb) frameParts.push(leftJamb);
-    if (rightJamb) frameParts.push(rightJamb);
-
-    // Case A: Arch crown leaves space below top plate -> single continuous surround polygon!
-    if (cavMaxV - crownV >= 3) {
-      const archCurve = sampleArchCurve2D(archU.center, archHalfW, archSpringV, archRise, archStyle, 36);
-      const pts: [number, number][] = [];
-      const hasLeftLeg = cutMinU > cavMinU + 6;
-      const hasRightLeg = cutMaxU < cavMaxU - 6;
-
-      if (hasLeftLeg) {
-        pts.push([cavMinU, cavMinV]);
-        pts.push([cutMinU, cavMinV]);
-        if (archSpringV > cavMinV + 2) {
-          pts.push([cutMinU, archSpringV]);
-        }
-      } else {
-        pts.push([cavMinU, archSpringV]);
-      }
-
-      for (const [au, av] of archCurve) {
-        const cu = Math.max(cavMinU, Math.min(cavMaxU, au));
-        const cv = Math.max(cavMinV, Math.min(cavMaxV - 1.5, av));
-        pts.push([cu, cv]);
-      }
-
-      if (hasRightLeg) {
-        if (archSpringV > cavMinV + 2) {
-          pts.push([cutMaxU, archSpringV]);
-        }
-        pts.push([cutMaxU, cavMinV]);
-        pts.push([cavMaxU, cavMinV]);
-      } else {
-        pts.push([cavMaxU, archSpringV]);
-      }
-
-      pts.push([cavMaxU, cavMaxV]);
-      pts.push([cavMinU, cavMaxV]);
-
-      const result = buildSurroundResult(pts, frameParts, 'Dopasowano płytę wokół łuku i wejścia');
-      if (result) return result;
+    const w = Math.max(10, item.tSpan.size);
+    if (bestPlane) {
+      bestPlane.members.push(item);
+      bestPlane.centerSum += item.tSpan.center * w;
+      bestPlane.weightSum += w;
     } else {
-      // Case B: Arch crown touches top plate -> fill the side spandrel closest to the panel center
-      const archCurve = sampleArchCurve2D(archU.center, archHalfW, archSpringV, Math.min(archRise, cavMaxV - archSpringV), archStyle, 36);
-      const midIdx = Math.floor(archCurve.length / 2);
-      const goLeft = centerP[uAxis] <= archU.center;
-      const pts: [number, number][] = [];
-
-      if (goLeft && cutMinU > cavMinU + 6) {
-        pts.push([cavMinU, cavMinV]);
-        pts.push([cutMinU, cavMinV]);
-        if (archSpringV > cavMinV + 2) pts.push([cutMinU, archSpringV]);
-        for (let i = 0; i <= midIdx; i++) {
-          const [au, av] = archCurve[i];
-          pts.push([Math.max(cavMinU, Math.min(cavMaxU, au)), Math.max(cavMinV, Math.min(cavMaxV, av))]);
-        }
-        pts.push([cavMinU, cavMaxV]);
-        const result = buildSurroundResult(pts, frameParts, 'Dopasowano płytę po lewej stronie łuku');
-        if (result) return result;
-      } else if (cutMaxU < cavMaxU - 6) {
-        pts.push([cutMaxU, cavMinV]);
-        pts.push([cavMaxU, cavMinV]);
-        pts.push([cavMaxU, cavMaxV]);
-        for (let i = midIdx; i < archCurve.length; i++) {
-          const [au, av] = archCurve[i];
-          pts.push([Math.max(cavMinU, Math.min(cavMaxU, au)), Math.max(cavMinV, Math.min(cavMaxV, av))]);
-        }
-        if (archSpringV > cavMinV + 2) pts.push([cutMaxU, archSpringV]);
-        const result = buildSurroundResult(pts, frameParts, 'Dopasowano płytę po prawej stronie łuku');
-        if (result) return result;
-      }
+      planes.push({
+        centerSum: item.tSpan.center * w,
+        weightSum: w,
+        members: [item],
+      });
     }
   }
 
-  // =========================================================================
-  // PRIORITY 2: Rectangular doorway frame (2 jamb posts + header) inside wall
-  // =========================================================================
-  const wallPlaneTolRect = Math.max(85, thinSpan * 1.8 + 20);
-  const coplanarCands = candidates.filter(
-    (c) =>
-      !c.part.archBeam &&
-      Math.abs(getBoxSpan(c.box, thinAxis).center - pThin.center) <= wallPlaneTolRect
+  // Sort candidate wall planes closest-first along thinAxis to the board being fitted
+  planes.sort(
+    (a, b) =>
+      Math.abs(a.centerSum / a.weightSum - pThin.center) -
+      Math.abs(b.centerSum / b.weightSum - pThin.center)
   );
 
-  // Find horizontal lintel/header beams sitting between two vertical jamb posts
-  const horizontalBeams = coplanarCands.filter((c) => {
-    const cU = getBoxSpan(c.box, uAxis);
-    const cV = getBoxSpan(c.box, vAxis);
-    return cU.size >= 120 && cV.size >= 12 && cV.size <= 160 && cU.size > cV.size * 1.5;
-  });
+  for (const pl of planes) {
+    if (pl.members.length < 3) continue;
+    const planeCenter = pl.centerSum / pl.weightSum;
+    // Estimate core structural frame thickness (ignore thin cladding skins touching outside)
+    const thicknesses = pl.members.map((m) => m.tSpan.size).sort((a, b) => a - b);
+    const frameThick = thicknesses[Math.floor(thicknesses.length * 0.65)] ?? 40;
+    const coreMin = planeCenter - frameThick * 0.5;
+    const coreMax = planeCenter + frameThick * 0.5;
 
-  for (const header of horizontalBeams) {
-    const hU = getBoxSpan(header.box, uAxis);
-    const hV = getBoxSpan(header.box, vAxis);
-
-    // Find left & right vertical jamb posts meeting this header
-    let leftJamb: { part: FurniturePart; box: WorldBox } | null = null;
-    let rightJamb: { part: FurniturePart; box: WorldBox } | null = null;
-    for (const c of coplanarCands) {
-      if (c.part.id === header.part.id) continue;
-      const cU = getBoxSpan(c.box, uAxis);
-      const cV = getBoxSpan(c.box, vAxis);
-      if (cV.size < 120 || cV.size <= cU.size * 1.4) continue;
-      // Jamb either supports the header from below (cV.max ≈ hV.min) or runs alongside it (cV.max ≈ hV.max)
-      const meetsHeaderTop =
-        (cV.max >= hV.min - 25 && cV.max <= hV.max + 25) && cV.min < hV.min - 80;
-      if (!meetsHeaderTop) continue;
-
-      if (Math.abs(cU.min - hU.min) <= 65 || Math.abs(cU.max - hU.min) <= 25) {
-        if (cU.center < hU.center) leftJamb = c;
+    // Include ALL non-hidden parts in the project that strictly overlap this wall's core band
+    // (excludes outer OSB sheathing glued to the outer face with 0 mm core overlap!)
+    const coreCluster: Array<{ part: FurniturePart; box: WorldBox }> = [];
+    for (const other of allParts) {
+      if (other.id === part.id || other.hidden || other.kind === 'appliance' || other.connectorKind) {
+        continue;
       }
-      if (Math.abs(cU.max - hU.max) <= 65 || Math.abs(cU.min - hU.max) <= 25) {
-        if (cU.center > hU.center) rightJamb = c;
+      const ob = getPartWorldBox(other);
+      const oThin = getBoxSpan(ob, thinAxis);
+      if (oThin.size > Math.max(frameThick * 2.3 + 30, 240)) continue;
+      const overlapThin = Math.min(coreMax, oThin.max) - Math.max(coreMin, oThin.min);
+      if (overlapThin < Math.min(4, oThin.size * 0.45)) continue;
+
+      const oU = getBoxSpan(ob, uAxis);
+      const oV = getBoxSpan(ob, vAxis);
+      if (
+        oU.max < pU.min - 600 ||
+        oU.min > pU.max + 600 ||
+        oV.max < pV.min - 600 ||
+        oV.min > pV.max + 600
+      ) {
+        continue;
       }
+      coreCluster.push({ part: other, box: ob });
     }
 
-    if (!leftJamb || !rightJamb) continue;
-
-    const lU = getBoxSpan(leftJamb.box, uAxis);
-    const rU = getBoxSpan(rightJamb.box, uAxis);
-    const lV = getBoxSpan(leftJamb.box, vAxis);
-    const rV = getBoxSpan(rightJamb.box, vAxis);
-    const doorMinU = Math.min(hU.min, lU.min);
-    const doorMaxU = Math.max(hU.max, rU.max);
-    const doorTopV = Math.max(hV.max, Math.min(lV.max, rV.max));
-    const jambBottomV = Math.min(lV.min, rV.min);
-
-    const excludedIds = new Set<string>([header.part.id, leftJamb.part.id, rightJamb.part.id]);
-    const outer = findEnclosingOuterWall(
-      coplanarCands,
-      excludedIds,
-      doorMinU,
-      doorMaxU,
-      hV.min,
-      doorTopV,
-      jambBottomV
+    const solved = solveWallCavitiesInPlaneCSG(
+      part,
+      boxP,
+      centerP,
+      thinAxis,
+      thinSpan,
+      coreCluster,
+      planeCenter,
+      frameThick,
+      clearance,
+      alignThinAxis
     );
-    if (!outer) continue;
-
-    // Must have real wall space above header and on at least one side
-    if (outer.outerMaxV - doorTopV < 18) continue;
-    if (doorMinU - outer.outerMinU < 20 && outer.outerMaxU - doorMaxU < 20) continue;
-
-    // Verify part is inside/near this wall cavity
-    if (
-      centerP[uAxis] < outer.outerMinU - 160 ||
-      centerP[uAxis] > outer.outerMaxU + 160 ||
-      centerP.y < outer.outerMinV - 160 ||
-      centerP.y > outer.outerMaxV + 160
-    ) {
-      continue;
-    }
-
-    // Preserve single-bay fill if user cleanly placed the panel inside one side bay or above the header
-    const tuckedLeft = pU.max <= doorMinU + 12 && centerP[uAxis] < doorMinU - 12;
-    const tuckedRight = pU.min >= doorMaxU - 12 && centerP[uAxis] > doorMaxU + 12;
-    const tuckedTop = pV.min >= doorTopV - 12 && centerP.y > doorTopV + 12;
-    if (tuckedLeft || tuckedRight || tuckedTop) {
-      return null;
-    }
-
-    const cavMinU = outer.outerMinU + clearance;
-    const cavMaxU = outer.outerMaxU - clearance;
-    const cavMinV = outer.outerMinV + clearance;
-    const cavMaxV = outer.outerMaxV - clearance;
-    const relief = Math.max(clearance, 1.5);
-    const cutMinU = Math.max(cavMinU, doorMinU - relief);
-    const cutMaxU = Math.min(cavMaxU, doorMaxU + relief);
-    const cutTopV = Math.min(cavMaxV - 3, doorTopV + relief);
-
-    const hasLeftLeg = cutMinU > cavMinU + 6;
-    const hasRightLeg = cutMaxU < cavMaxU - 6;
-    const pts: [number, number][] = [];
-
-    if (hasLeftLeg) {
-      pts.push([cavMinU, cavMinV]);
-      pts.push([cutMinU, cavMinV]);
-      pts.push([cutMinU, cutTopV]);
-    } else {
-      pts.push([cavMinU, cutTopV]);
-    }
-
-    if (hasRightLeg) {
-      pts.push([cutMaxU, cutTopV]);
-      pts.push([cutMaxU, cavMinV]);
-      pts.push([cavMaxU, cavMinV]);
-    } else {
-      pts.push([cavMaxU, cutTopV]);
-    }
-
-    pts.push([cavMaxU, cavMaxV]);
-    pts.push([cavMinU, cavMaxV]);
-
-    const result = buildSurroundResult(
-      pts,
-      [...outer.frameParts, header, leftJamb, rightJamb],
-      'Dopasowano płytę wokół ramy wejścia'
-    );
-    if (result) return result;
+    if (solved) return solved;
   }
 
   return null;
@@ -4265,10 +4617,9 @@ function tryFitWallInfillAroundOpening(
 
 /**
  * Universal Smart Fit-to-Space / Fill-Cavity algorithm.
- * Works across ALL materials and constructions: styrofoam/mineral wool inside a timber frame,
- * OSB/plywood between studs, shelves between cabinet sides, glass inside a door frame,
- * or filler panels against room walls/floor.
- * Automatically wraps around interior arched or rectangular doorway frames with zero collisions!
+ * Uses exact 2D CSG boolean cavity solving first (handling curved arches, diagonal braces,
+ * sloped gable roofs, floating windows, multi-stud frames, and floating panels near a wall),
+ * falling back seamlessly to 1D raycasting for open shelves and room corners.
  */
 export function fitPartToSurroundingSpace(
   partId: string,
@@ -4316,6 +4667,23 @@ export function fitPartToSurroundingSpace(
   const thinMin = thinAxis === 'x' ? boxP.minX : thinAxis === 'y' ? boxP.minY : boxP.minZ;
   const thinMax = thinAxis === 'x' ? boxP.maxX : thinAxis === 'y' ? boxP.maxY : boxP.maxZ;
 
+  // Universal 2D CSG wall/frame cavity solver (works for arches, braces, gable roofs, windows, studs!)
+  if (axesMode === 'auto') {
+    const csgResult = findAndSolveNearestWallCavitiesCSG(
+      part,
+      allParts,
+      boxP,
+      centerP,
+      thinAxis,
+      thinSpan,
+      clearance,
+      alignThinAxis
+    );
+    if (csgResult) {
+      return csgResult;
+    }
+  }
+
   const targetAxes: AxisKey[] =
     axesMode === 'x'
       ? ['x']
@@ -4339,23 +4707,6 @@ export function fitPartToSurroundingSpace(
       }
     }
     candidates.push({ part: other, box: ob });
-  }
-
-  // Contour-aware wall opening detection (arched doorway or rectangular doorway inside wall frame)
-  if (axesMode === 'auto') {
-    const contourResult = tryFitWallInfillAroundOpening(
-      part,
-      boxP,
-      centerP,
-      thinAxis,
-      thinSpan,
-      candidates,
-      clearance,
-      alignThinAxis
-    );
-    if (contourResult) {
-      return contourResult;
-    }
   }
 
   const nextMin: Record<AxisKey, number> = { x: boxP.minX, y: boxP.minY, z: boxP.minZ };
@@ -4512,14 +4863,18 @@ export function fitPartToSurroundingSpace(
 }
 
 /**
- * Detects an arched doorway (`archBeam`) directly behind a vertical wall cladding board
- * (e.g. OSB / plywood / facade panel fitted via "Cała ściana") and computes an exact
- * ready-to-apply `PartCutout` matching the inner arched doorway opening.
+ * Detects an arched doorway (`archBeam` + doorway jamb posts + optional bottom sill)
+ * directly behind a vertical wall cladding board (e.g. OSB / plywood / facade panel fitted via
+ * "Cała ściana") and computes an exact, bevel-compensated `PartCutout`:
+ * - Hugs the EXACT inner faces of the doorway jamb posts & inner arch curve (0.0 mm flush)
+ * - When a bottom sill (`podwalina`) exists across the doorway bottom, uses an interior cutout
+ *   (`openEdge: 'none'`) starting at the sill top so the cladding covers the sill cleanly!
+ * - When no bottom sill exists, opens cleanly to the bottom edge (`openEdge: 'bottom'`).
  */
 export function detectWallArchOpeningForBoard(
   board: FurniturePart,
   allParts: FurniturePart[]
-): { cutout: PartCutout; archName: string } | null {
+): { cutout: PartCutout; archName: string; coversBottomSill: boolean } | null {
   if (board.kind !== 'panel' && board.kind !== 'sloped') return null;
   if (board.archBeam || board.connectorKind) return null;
 
@@ -4565,26 +4920,105 @@ export function detectWallArchOpeningForBoard(
 
   const { archPart, archBox } = bestMatch;
   const aU = getBoxSpan(archBox, uAxis);
+  const aThin = getBoxSpan(archBox, thinAxis);
   const bw = archPart.archBeam!.beamWidthMm;
   const archRiseOuter = archBox.maxY - archBox.minY;
 
-  const innerW = Math.max(40, Math.round(aU.size - 2 * bw));
-  const innerRise = Math.max(20, Math.round(archRiseOuter - bw));
-  const innerCrownY = archBox.minY + innerRise;
-  const cutoutHeight = Math.max(40, Math.round(innerCrownY - boardBox.minY));
+  const archInnerMinU = aU.min + bw;
+  const archInnerMaxU = aU.max - bw;
+  const innerRiseRaw = Math.max(20, archRiseOuter - bw);
+  const innerCrownY = archBox.minY + innerRiseRaw;
 
-  if (innerW >= boardU.size - 16 || cutoutHeight >= spanY - 12) {
+  // Gather coplanar framing parts in the exact wall plane of the arch beam
+  const wallPlaneTol = Math.max(45, aThin.size * 0.85);
+  const wallParts: Array<{ part: FurniturePart; box: WorldBox }> = [];
+  for (const other of allParts) {
+    if (other.id === board.id || other.id === archPart.id || other.hidden) continue;
+    if (other.kind === 'appliance' || other.connectorKind) continue;
+    const ob = getPartWorldBox(other);
+    const oThin = getBoxSpan(ob, thinAxis);
+    if (oThin.size > Math.max(200, aThin.size * 2.2)) continue;
+    if (Math.abs(oThin.center - aThin.center) > wallPlaneTol) continue;
+    wallParts.push({ part: other, box: ob });
+  }
+
+  // Detect left & right vertical doorway jamb posts underneath the arch feet
+  let leftJambInnerU: number | null = null;
+  let rightJambInnerU: number | null = null;
+  for (const wp of wallParts) {
+    const cU = getBoxSpan(wp.box, uAxis);
+    const cV = getBoxSpan(wp.box, 'y');
+    if (cV.size < 45 || cV.size <= cU.size * 0.9) continue;
+    if (cV.max < archBox.minY - 60 || cV.max > archBox.minY + 45) continue;
+
+    if (cU.min <= aU.min + 45 && cU.max >= aU.min - 15 && cU.center < aU.center) {
+      if (Math.abs(cU.max - archInnerMinU) <= 45) {
+        if (leftJambInnerU === null || cU.max > leftJambInnerU) {
+          leftJambInnerU = cU.max;
+        }
+      }
+    }
+    if (cU.max >= aU.max - 45 && cU.min <= aU.max + 15 && cU.center > aU.center) {
+      if (Math.abs(cU.min - archInnerMaxU) <= 45) {
+        if (rightJambInnerU === null || cU.min < rightJambInnerU) {
+          rightJambInnerU = cU.min;
+        }
+      }
+    }
+  }
+
+  // Exact inner doorway U bounds hugging BOTH the actual doorway jamb posts and the arch inner span
+  const openMinU = leftJambInnerU !== null ? Math.max(archInnerMinU, leftJambInnerU) : archInnerMinU;
+  const openMaxU = rightJambInnerU !== null ? Math.min(archInnerMaxU, rightJambInnerU) : archInnerMaxU;
+  const openWidthRaw = openMaxU - openMinU;
+  if (openWidthRaw < 40) return null;
+  const openCenterU = (openMinU + openMaxU) / 2;
+
+  // Detect horizontal bottom sill ("podwalina") spanning beneath the doorway opening
+  let sillTopY: number | null = null;
+  for (const wp of wallParts) {
+    const cU = getBoxSpan(wp.box, uAxis);
+    const cV = getBoxSpan(wp.box, 'y');
+    if (cV.size >= cU.size * 0.65) continue; // must be horizontal beam
+    if (cU.min > openMinU + 20 || cU.max < openMaxU - 20) continue;
+    if (cV.max > archBox.minY - 20) continue;
+    if (cV.min > boardBox.minY + 40) continue;
+    if (sillTopY === null || cV.max > sillTopY) {
+      sillTopY = cV.max;
+    }
+  }
+
+  // Compensate for ExtrudeGeometry bevel (up to 1.4 mm inward into cutout openings in geometry.ts)
+  const boardMinDim = Math.min(board.width, board.height, board.depth);
+  const bevelMm = Math.min(1.4, boardMinDim * 0.14);
+
+  // If a bottom sill exists and sits at least 12 mm above board bottom, cover the sill cleanly!
+  const coversBottomSill = sillTopY !== null && sillTopY >= boardBox.minY + 12;
+  const openBottomY = coversBottomSill ? sillTopY! : boardBox.minY;
+  const openHeightRaw = innerCrownY - openBottomY;
+  if (openHeightRaw < 40) return null;
+
+  const widthMm = Math.round((openWidthRaw + bevelMm * 2) * 10) / 10;
+  const archRiseMm = Math.round((innerRiseRaw + bevelMm) * 10) / 10;
+  const heightMm = Math.round((openHeightRaw + (coversBottomSill ? bevelMm * 2 : bevelMm)) * 10) / 10;
+
+  if (widthMm >= boardU.size - 16 || heightMm >= spanY - 12) {
     return null;
   }
 
-  // Transform arch world center into board local face X coordinate
-  const archWorldCenter = new THREE.Vector3(
-    (archBox.minX + archBox.maxX) / 2,
+  const openCenterY = coversBottomSill ? (openBottomY + innerCrownY) / 2 : boardCenterY;
+  const yMm = coversBottomSill ? Math.round((openCenterY - boardCenterY) * 10) / 10 : 0;
+
+  // Transform exact doorway center into board local face X coordinate
+  const boardCenterX = (boardBox.minX + boardBox.maxX) / 2;
+  const boardCenterZ = (boardBox.minZ + boardBox.maxZ) / 2;
+  const doorwayWorldCenter = new THREE.Vector3(
+    thinAxis === 'z' ? openCenterU : boardCenterX,
     boardCenterY,
-    (archBox.minZ + archBox.maxZ) / 2
+    thinAxis === 'x' ? openCenterU : boardCenterZ
   );
   const invQuat = getPartQuaternion(board).invert();
-  const localVec = archWorldCenter
+  const localVec = doorwayWorldCenter
     .sub(new THREE.Vector3(board.position[0], board.position[1], board.position[2]))
     .applyQuaternion(invQuat);
 
@@ -4594,17 +5028,18 @@ export function detectWallArchOpeningForBoard(
 
   return {
     archName: archPart.name,
+    coversBottomSill,
     cutout: {
       id: `cut-arch-${Date.now().toString(36)}`,
       label: 'Wejście łukowe',
       shape: 'arch',
-      openEdge: 'bottom',
+      openEdge: coversBottomSill ? 'none' : 'bottom',
       archStyle: archPart.archBeam!.style ?? 'semicircle',
-      archRiseMm: innerRise,
-      widthMm: innerW,
-      heightMm: cutoutHeight,
+      archRiseMm,
+      widthMm,
+      heightMm,
       xMm,
-      yMm: 0,
+      yMm,
     },
   };
 }
@@ -4914,6 +5349,7 @@ export interface FitToTargetResult {
   resolvedSign?: 1 | -1;
   targetPartIds?: string[];
   targetLabel?: string;
+  cavityAlternatives?: CavityAlternative[];
   message: string;
 }
 
@@ -5136,6 +5572,72 @@ export function fitPartToTarget(
   const boardThickness = Math.max(3, Math.round(Math.min(part.width, part.height, part.depth)));
 
   if (options.mode === 'inner_cavity') {
+    // 1. Universal 2D CSG Cavity Solver on the clicked target wall/frame plane!
+    //    Automatically includes ALL coplanar framing elements (posts, beams, arches, braces,
+    //    rafters) inside the target wall's bounding envelope — even if ungrouped!
+    const tSpanX = targetBox.maxX - targetBox.minX;
+    const tSpanY = targetBox.maxY - targetBox.minY;
+    const tSpanZ = targetBox.maxZ - targetBox.minZ;
+    let targetThinAxis: AxisKey = 'z';
+    if (tSpanX <= tSpanY && tSpanX <= tSpanZ) targetThinAxis = 'x';
+    else if (tSpanY <= tSpanX && tSpanY <= tSpanZ) targetThinAxis = 'y';
+    else targetThinAxis = 'z';
+
+    const targetThinSpan = getBoxSpan(targetBox, targetThinAxis);
+    if (targetThinSpan.size <= 240) {
+      const { uAxis, vAxis } = getWorldUVAxes(targetThinAxis);
+      const tU = getBoxSpan(targetBox, uAxis);
+      const tV = getBoxSpan(targetBox, vAxis);
+      const coreCluster: Array<{ part: FurniturePart; box: WorldBox }> = [];
+      for (const other of allParts) {
+        if (other.id === part.id || other.hidden || other.kind === 'appliance' || other.connectorKind) {
+          continue;
+        }
+        const ob = getPartWorldBox(other);
+        const oThin = getBoxSpan(ob, targetThinAxis);
+        if (oThin.size > Math.max(targetThinSpan.size * 2.2 + 30, 240)) continue;
+        const overlapThin =
+          Math.min(targetThinSpan.max, oThin.max) - Math.max(targetThinSpan.min, oThin.min);
+        if (overlapThin < Math.min(4, oThin.size * 0.45)) continue;
+        const oU = getBoxSpan(ob, uAxis);
+        const oV = getBoxSpan(ob, vAxis);
+        if (oU.max < tU.min - 80 || oU.min > tU.max + 80 || oV.max < tV.min - 80 || oV.min > tV.max + 80) {
+          continue;
+        }
+        coreCluster.push({ part: other, box: ob });
+      }
+
+      const centerP: Record<AxisKey, number> = {
+        x: (sourceBox.minX + sourceBox.maxX) / 2,
+        y: (sourceBox.minY + sourceBox.maxY) / 2,
+        z: (sourceBox.minZ + sourceBox.maxZ) / 2,
+      };
+      const csgSolved = solveWallCavitiesInPlaneCSG(
+        part,
+        sourceBox,
+        centerP,
+        targetThinAxis,
+        boardThickness,
+        coreCluster,
+        targetThinSpan.center,
+        targetThinSpan.size,
+        clearance,
+        true
+      );
+      if (csgSolved && csgSolved.fitted && csgSolved.patch) {
+        return {
+          fitted: true,
+          resolvedAxis: targetThinAxis,
+          resolvedSign: 1,
+          targetPartIds: targetParts.map((p) => p.id),
+          targetLabel,
+          patch: csgSolved.patch,
+          cavityAlternatives: csgSolved.cavityAlternatives,
+          message: csgSolved.message,
+        };
+      }
+    }
+
     const cavity = detectInnerCavityOfParts(targetParts);
     if (cavity) {
       const thinAxis: AxisKey =
@@ -5173,6 +5675,10 @@ export function fitPartToTarget(
           depth: oriented.depth,
           rotation: oriented.rotation,
           position: pos,
+          customPolygon: undefined,
+          customHoles: undefined,
+          archBeam: undefined,
+          cutouts: undefined,
         },
         message: `Wpasowano wewnątrz „${targetLabel}”: ${worldW} × ${worldH} × ${worldD} mm`,
       };
@@ -5189,6 +5695,7 @@ export function fitPartToTarget(
         patch: res.patch,
         targetPartIds: targetParts.map((p) => p.id),
         targetLabel,
+        cavityAlternatives: res.cavityAlternatives,
         message: res.message,
       };
     }

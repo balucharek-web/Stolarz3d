@@ -178,6 +178,8 @@ interface BottomDockProps {
   onApplyCarpentryJoinery?: (mode: CarpentryJoineryActionMode) => void;
   regionSelectActive?: boolean;
   onStartRegionSelect?: () => void;
+  canCutWallArchOpening?: boolean;
+  onCutWallArchOpening?: () => void;
 }
 
 const QUICK_INFILL_MATERIALS: Array<{ id: MaterialId; label: string }> = [
@@ -312,13 +314,23 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onApplyCarpentryJoinery,
   regionSelectActive = false,
   onStartRegionSelect,
+  canCutWallArchOpening = false,
+  onCutWallArchOpening,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
   const [fillPickerOpen, setFillPickerOpen] = useState(false);
   const [fitPickerOpen, setFitPickerOpen] = useState(false);
+  const [dockMenu, setDockMenu] = useState<'none' | 'view' | 'scene'>('none');
 
   const isExpert = uiMode === 'expert';
+  const hasActiveViewEffect =
+    openAmount > 0.02 ||
+    explodedAmount > 0.02 ||
+    showDimensions ||
+    ledUnderCabinet ||
+    assemblyStep > 0 ||
+    !showFasteners;
 
   const desktopRailTools: Array<{
     id: EditorTool;
@@ -1653,6 +1665,15 @@ export const BottomDock: React.FC<BottomDockProps> = ({
         </nav>
       </div>
 
+      {/* Click-away backdrop for desktop dock popovers */}
+      {dockMenu !== 'none' && (
+        <div
+          className="hidden md:block fixed inset-0 z-20"
+          onClick={() => setDockMenu('none')}
+          aria-hidden="true"
+        />
+      )}
+
       {/* =====================================================================
           DESKTOP SLIM FLOATING GLASS VIEW & CONTEXT DOCK (>= md)
       ===================================================================== */}
@@ -2131,19 +2152,15 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                   </button>
                 ) : selectedPartName && tool !== 'screw' ? (
                   <>
-                    {onStartRegionSelect && (
+                    {canCutWallArchOpening && onCutWallArchOpening && (
                       <button
                         type="button"
-                        onClick={onStartRegionSelect}
-                        title="Zaznacz 2 narożniki A→B obszaru 3D, aby wypełnić materiałem, dopasować tę formatkę lub wyciąć otwór"
-                        className={`flex h-7 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
-                          regionSelectActive
-                            ? 'bg-emerald-400 text-zinc-950'
-                            : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
-                        }`}
+                        onClick={onCutWallArchOpening}
+                        title="Wytnij lub dopasuj wejście łukowe w tej płycie dokładnie do kantówek przy wejściu, łuku i podwaliny"
+                        className="flex h-7 items-center gap-1 rounded-lg bg-sky-400 px-2.5 text-xs font-semibold text-zinc-950 hover:bg-sky-300 whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        <Square className="h-3.5 w-3.5" />
-                        <span>Obszar 3D</span>
+                        <Scissors className="h-3.5 w-3.5" />
+                        <span>Wytnij wejście</span>
                       </button>
                     )}
                     {canFitToSpace && onStartFitTargetPick && (
@@ -2311,57 +2328,10 @@ export const BottomDock: React.FC<BottomDockProps> = ({
             </div>
           )}
 
-          {/* Single Clean Bottom Row: Essential View Controls + Prosty/Ekspert Switch (Strict 1-row nowrap) */}
-          <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto cad-scroll">
-            {/* Left: Open Doors + (Expert) Exploded */}
-            <div className="flex items-center gap-2.5 shrink-0">
-              <div className="flex items-center gap-1.5 w-[104px] xl:w-[132px]">
-                <button
-                  type="button"
-                  onClick={() => onChangeOpenAmount(openAmount > 0.1 ? 0 : 1)}
-                  className={`flex items-center gap-1 text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                    openAmount > 0.05 ? 'text-amber-300' : 'text-zinc-300 hover:text-white'
-                  }`}
-                  title="Otwórz/zamknij fronty i szuflady (O)"
-                >
-                  <DoorOpen className="h-3.5 w-3.5 shrink-0" />
-                  <span>Otwórz</span>
-                </button>
-                <input
-                  type="range"
-                  aria-label="Otwórz fronty i wysuń szuflady"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={openAmount}
-                  onChange={(e) => onChangeOpenAmount(parseFloat(e.target.value))}
-                  className="cad-slider w-full"
-                />
-              </div>
-
-              {isExpert && (
-                <div className="flex items-center gap-1.5 w-[106px] xl:w-[134px]">
-                  <span className="text-[11px] font-medium text-zinc-400 whitespace-nowrap">
-                    Rozstrzał
-                  </span>
-                  <input
-                    type="range"
-                    aria-label="Widok rozstrzelony"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={explodedAmount}
-                    onChange={(e) => onChangeExploded(parseFloat(e.target.value))}
-                    className="cad-slider w-full"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="hidden lg:block h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
-
-            {/* Center: Precision & Visual Toggles */}
-            <div className="flex flex-nowrap items-center gap-0.5 shrink-0">
+          {/* Single Clean Zero-Scroll Studio Bar: Snapping · Core Tools · Widok/Scena Popovers · Mode */}
+          <div className="flex flex-nowrap items-center justify-between gap-2 overflow-visible">
+            {/* Group 1: Snapping */}
+            <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
                 onClick={onToggleMagneticSnap}
@@ -2384,33 +2354,53 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               >
                 {snapMm > 0 ? `${snapMm}mm` : '0mm'}
               </button>
+            </div>
 
-              <button
-                type="button"
-                onClick={onCycleLighting}
-                className="flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-zinc-300 hover:bg-white/[0.07] hover:text-white whitespace-nowrap cursor-pointer transition-colors"
-                title="Oświetlenie sceny 3D"
-              >
-                <Sun className="h-3.5 w-3.5 text-amber-400" />
-                <span>{LIGHTING_LABELS[lighting]}</span>
-              </button>
+            <div className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
 
-              {onCycleSceneTheme && (
+            {/* Group 2: Core 3D Workspace Tools */}
+            <div className="flex items-center gap-1 shrink-0">
+              {onStartRegionSelect && (
                 <button
                   type="button"
-                  onClick={onCycleSceneTheme}
-                  className="flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-zinc-300 hover:bg-white/[0.07] hover:text-white whitespace-nowrap cursor-pointer transition-colors"
-                  title="Zmień tło sceny 3D (Jasne Studio / Ciemny Warsztat / Szkic)"
+                  onClick={() => {
+                    setDockMenu('none');
+                    onStartRegionSelect();
+                  }}
+                  className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    regionSelectActive
+                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                      : 'text-emerald-300 hover:bg-emerald-500/15'
+                  }`}
+                  title="Zaznacz obszar 3D (narożnik A → B), aby wypełnić materiałem, dopasować formatkę lub wyciąć otwór"
                 >
-                  <Moon className="h-3.5 w-3.5 text-sky-300" />
-                  <span className="hidden xl:inline">{THEME_LABELS[sceneTheme]}</span>
+                  <Square className="h-3.5 w-3.5" />
+                  <span>Obszar 3D</span>
+                </button>
+              )}
+
+              {onOpenTimberBuilder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDockMenu('none');
+                    onOpenTimberBuilder();
+                  }}
+                  className="flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-amber-200 hover:bg-amber-500/15 whitespace-nowrap cursor-pointer transition-colors"
+                  title="Kreator konstrukcji ciesielskiej i dachu 3D (buda, wiata, szkielet C24)"
+                >
+                  <Hammer className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Dach / Rama</span>
                 </button>
               )}
 
               {onToggleViewMode && (
                 <button
                   type="button"
-                  onClick={onToggleViewMode}
+                  onClick={() => {
+                    setDockMenu('none');
+                    onToggleViewMode();
+                  }}
                   className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     viewMode === 'plan2d'
                       ? 'bg-amber-500 text-zinc-950 font-semibold'
@@ -2426,7 +2416,10 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               {onToggleSectionPlane && (
                 <button
                   type="button"
-                  onClick={onToggleSectionPlane}
+                  onClick={() => {
+                    setDockMenu('none');
+                    onToggleSectionPlane();
+                  }}
                   className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     sectionPlaneEnabled
                       ? 'bg-amber-500 text-zinc-950 font-semibold'
@@ -2439,127 +2432,287 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 </button>
               )}
 
-              {onStartRegionSelect && (
-                <button
-                  type="button"
-                  onClick={onStartRegionSelect}
-                  className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                    regionSelectActive
-                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
-                      : 'text-emerald-300 hover:bg-emerald-500/15'
-                  }`}
-                  title="Zaznacz obszar 3D (narożnik A → B), aby wypełnić materiałem, dopasować formatkę lub wyciąć otwór"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  <span>Obszar 3D</span>
-                </button>
-              )}
-
-              {onOpenTimberBuilder && (
-                <button
-                  type="button"
-                  onClick={onOpenTimberBuilder}
-                  className="flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-amber-200 hover:bg-amber-500/15 whitespace-nowrap cursor-pointer transition-colors"
-                  title="Kreator konstrukcji ciesielskiej i dachu 3D (buda, wiata, szkielet C24)"
-                >
-                  <Hammer className="h-3.5 w-3.5 text-amber-400" />
-                  <span className="hidden xl:inline">Dach / Rama</span>
-                </button>
-              )}
-
-              {onEnterPresentation && (
-                <button
-                  type="button"
-                  onClick={onEnterPresentation}
-                  className="flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-amber-300 hover:bg-amber-500/15 whitespace-nowrap cursor-pointer transition-colors"
-                  title="Tryb Prezentacji Klienta — czysty widok 3D z obrotem 360°"
-                >
-                  <MonitorPlay className="h-3.5 w-3.5" />
-                  <span className="hidden xl:inline">Prezentacja</span>
-                </button>
-              )}
-
               {isExpert && (
-                <>
-                  <div className="mx-0.5 h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
-
-                  <button
-                    type="button"
-                    onClick={onToggleShowDimensions}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      showDimensions
-                        ? 'bg-sky-500/15 text-sky-300'
-                        : 'text-zinc-400 hover:bg-white/[0.07] hover:text-white'
-                    }`}
-                    title="Prześwity w świetle (D)"
-                  >
-                    <Ruler className="h-3.5 w-3.5" />
-                    <span className="hidden xl:inline">Prześwit</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onToggleXray}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      xrayMode
-                        ? 'bg-amber-500/15 text-amber-300'
-                        : 'text-zinc-400 hover:bg-white/[0.07] hover:text-white'
-                    }`}
-                    title="Tryb RTG (X)"
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                    <span>RTG</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onToggleLedUnderCabinet}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      ledUnderCabinet
-                        ? 'bg-amber-500/15 text-amber-300'
-                        : 'text-zinc-400 hover:bg-white/[0.07] hover:text-white'
-                    }`}
-                    title="Podświetlenie LED (L)"
-                  >
-                    <Lightbulb className="h-3.5 w-3.5" />
-                    <span>LED</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onToggleShowFasteners}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      showFasteners
-                        ? 'text-zinc-200 hover:bg-white/[0.07]'
-                        : 'text-zinc-500 hover:bg-white/[0.07]'
-                    }`}
-                    title={showFasteners ? 'Ukryj wkręty' : 'Pokaż wkręty'}
-                  >
-                    {showFasteners ? (
-                      <Eye className="h-3.5 w-3.5" />
-                    ) : (
-                      <EyeOff className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onToggleAssemblyMode}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      assemblyStep > 0
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'text-zinc-400 hover:bg-white/[0.07] hover:text-white'
-                    }`}
-                    title="Instrukcja montażu krok po kroku"
-                  >
-                    <ListOrdered className="h-3.5 w-3.5" />
-                    <span className="hidden xl:inline">Montaż</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={onToggleXray}
+                  className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    xrayMode
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'text-zinc-300 hover:bg-white/[0.07] hover:text-white'
+                  }`}
+                  title="Tryb RTG (X)"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>RTG</span>
+                </button>
               )}
             </div>
 
-            {/* Right: Simple / Expert Segmented Switch + Shortcuts */}
+            <div className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
+
+            {/* Group 3: Compact Upward Popovers (Widok & Scena) */}
+            <div className="flex items-center gap-1 shrink-0">
+              {/* Widok Popover */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setDockMenu((m) => (m === 'view' ? 'none' : 'view'))}
+                  className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    dockMenu === 'view'
+                      ? 'bg-white/[0.12] text-white'
+                      : hasActiveViewEffect
+                        ? 'bg-amber-500/15 text-amber-200 hover:bg-amber-500/22'
+                        : 'text-zinc-200 hover:bg-white/[0.07] hover:text-white'
+                  }`}
+                  title="Otwieranie frontów, rozstrzał, prześwity, LED, wkręty, montaż i prezentacja 360°"
+                >
+                  <DoorOpen className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Widok</span>
+                  {hasActiveViewEffect && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
+                  )}
+                  <ChevronUp
+                    className={`h-3 w-3 text-zinc-400 transition-transform ${
+                      dockMenu === 'view' ? 'rotate-180 text-amber-300' : ''
+                    }`}
+                  />
+                </button>
+
+                {dockMenu === 'view' && (
+                  <div className="absolute bottom-full right-0 mb-2.5 w-[280px] rounded-xl border border-white/15 bg-zinc-950 p-3 text-zinc-100 shadow-2xl z-40">
+                    <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.08] pb-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Widok i animacja
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDockMenu('none')}
+                        className="rounded-md p-0.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                        aria-label="Zamknij menu Widok"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Sliders */}
+                    <div className="space-y-2.5 mb-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <button
+                            type="button"
+                            onClick={() => onChangeOpenAmount(openAmount > 0.1 ? 0 : 1)}
+                            className={`flex items-center gap-1.5 font-medium cursor-pointer ${
+                              openAmount > 0.05 ? 'text-amber-300' : 'text-zinc-200 hover:text-white'
+                            }`}
+                          >
+                            <DoorOpen className="h-3.5 w-3.5" />
+                            <span>Otwórz fronty</span>
+                          </button>
+                          <span className="font-mono-num text-[11px] text-zinc-400">
+                            {Math.round(openAmount * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Otwórz fronty i wysuń szuflady"
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          value={openAmount}
+                          onChange={(e) => onChangeOpenAmount(parseFloat(e.target.value))}
+                          className="cad-slider w-full"
+                        />
+                      </div>
+
+                      {isExpert && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <button
+                              type="button"
+                              onClick={() => onChangeExploded(explodedAmount > 0.1 ? 0 : 0.6)}
+                              className={`flex items-center gap-1.5 font-medium cursor-pointer ${
+                                explodedAmount > 0.05
+                                  ? 'text-amber-300'
+                                  : 'text-zinc-200 hover:text-white'
+                              }`}
+                            >
+                              <Boxes className="h-3.5 w-3.5" />
+                              <span>Rozstrzał elementów</span>
+                            </button>
+                            <span className="font-mono-num text-[11px] text-zinc-400">
+                              {Math.round(explodedAmount * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            aria-label="Widok rozstrzelony"
+                            min={0}
+                            max={1}
+                            step={0.02}
+                            value={explodedAmount}
+                            onChange={(e) => onChangeExploded(parseFloat(e.target.value))}
+                            className="cad-slider w-full"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Visual Toggles */}
+                    {isExpert && (
+                      <div className="grid grid-cols-2 gap-1.5 mb-2.5">
+                        <button
+                          type="button"
+                          onClick={onToggleShowDimensions}
+                          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium cursor-pointer transition-colors ${
+                            showDimensions
+                              ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                              : 'border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09]'
+                          }`}
+                        >
+                          <Ruler className="h-3.5 w-3.5" />
+                          <span>Prześwit (D)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onToggleLedUnderCabinet}
+                          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium cursor-pointer transition-colors ${
+                            ledUnderCabinet
+                              ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
+                              : 'border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09]'
+                          }`}
+                        >
+                          <Lightbulb className="h-3.5 w-3.5" />
+                          <span>LED (L)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onToggleShowFasteners}
+                          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium cursor-pointer transition-colors ${
+                            showFasteners
+                              ? 'border-white/[0.15] bg-white/[0.08] text-zinc-100'
+                              : 'border-white/[0.08] bg-white/[0.03] text-zinc-500 hover:text-zinc-200'
+                          }`}
+                        >
+                          {showFasteners ? (
+                            <Eye className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          )}
+                          <span>Wkręty</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleAssemblyMode();
+                            setDockMenu('none');
+                          }}
+                          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium cursor-pointer transition-colors ${
+                            assemblyStep > 0
+                              ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                              : 'border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09]'
+                          }`}
+                        >
+                          <ListOrdered className="h-3.5 w-3.5" />
+                          <span>Montaż</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {onEnterPresentation && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDockMenu('none');
+                          onEnterPresentation();
+                        }}
+                        className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 cursor-pointer transition-colors"
+                      >
+                        <MonitorPlay className="h-3.5 w-3.5" />
+                        <span>Tryb Prezentacji 360°</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Scena Popover */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setDockMenu((m) => (m === 'scene' ? 'none' : 'scene'))}
+                  className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    dockMenu === 'scene'
+                      ? 'bg-white/[0.12] text-white'
+                      : 'text-zinc-200 hover:bg-white/[0.07] hover:text-white'
+                  }`}
+                  title="Oświetlenie i tło sceny 3D"
+                >
+                  <Sun className="h-3.5 w-3.5 text-amber-400" />
+                  <span>{LIGHTING_LABELS[lighting]}</span>
+                  <ChevronUp
+                    className={`h-3 w-3 text-zinc-400 transition-transform ${
+                      dockMenu === 'scene' ? 'rotate-180 text-amber-300' : ''
+                    }`}
+                  />
+                </button>
+
+                {dockMenu === 'scene' && (
+                  <div className="absolute bottom-full right-0 mb-2.5 w-[228px] rounded-xl border border-white/15 bg-zinc-950 p-2.5 text-zinc-100 shadow-2xl z-40">
+                    <div className="mb-2 flex items-center justify-between border-b border-white/[0.08] pb-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Scena i światło
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDockMenu('none')}
+                        className="rounded-md p-0.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                        aria-label="Zamknij menu Scena"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={onCycleLighting}
+                        className="flex h-8 w-full items-center justify-between rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] cursor-pointer transition-colors"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <Sun className="h-3.5 w-3.5 text-amber-400" />
+                          <span>Światło</span>
+                        </span>
+                        <span className="font-semibold text-amber-300">
+                          {LIGHTING_LABELS[lighting]}
+                        </span>
+                      </button>
+
+                      {onCycleSceneTheme && (
+                        <button
+                          type="button"
+                          onClick={onCycleSceneTheme}
+                          className="flex h-8 w-full items-center justify-between rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] cursor-pointer transition-colors"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <Moon className="h-3.5 w-3.5 text-sky-300" />
+                            <span>Tło sceny</span>
+                          </span>
+                          <span className="font-semibold text-sky-300">
+                            {THEME_LABELS[sceneTheme]}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Group 4: Simple / Expert Segmented Switch + Shortcuts */}
             <div className="flex items-center gap-1 shrink-0">
               <div
                 className="flex items-center rounded-xl border border-white/[0.08] bg-white/[0.04] p-0.5"
@@ -2592,7 +2745,10 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               {onOpenShortcuts && (
                 <button
                   type="button"
-                  onClick={onOpenShortcuts}
+                  onClick={() => {
+                    setDockMenu('none');
+                    onOpenShortcuts();
+                  }}
                   className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.07] hover:text-white transition-colors cursor-pointer"
                   title="Skróty klawiszowe (?)"
                   aria-label="Skróty klawiszowe"

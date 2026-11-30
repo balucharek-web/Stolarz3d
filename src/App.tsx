@@ -97,6 +97,7 @@ import {
   buildCornerBracketForPair,
   buildRegion3DFromCorners,
   buildRegion3DFromPolygon,
+  type CavityAlternative,
   computeJointZones,
   computePairGapSummary,
   computePartClearances,
@@ -338,6 +339,11 @@ export default function App() {
     scope: FitTargetScope;
     faceNormal: [number, number, number];
     clearanceMm: number;
+  } | null>(null);
+  const [cavityCycleState, setCavityCycleState] = useState<{
+    partId: string;
+    activeIndex: number;
+    options: CavityAlternative[];
   } | null>(null);
   const [sectionPlane, setSectionPlane] = useState<SectionPlaneState>({
     enabled: false,
@@ -1860,10 +1866,50 @@ export default function App() {
           fasteners: synced.fasteners,
         };
       });
+      setLastFitAction(null);
+      if (res.cavityAlternatives && res.cavityAlternatives.length > 1) {
+        setCavityCycleState({
+          partId,
+          activeIndex: 0,
+          options: res.cavityAlternatives,
+        });
+      } else {
+        setCavityCycleState(null);
+      }
       showToast(res.message);
     },
     [commitProject, project.parts, project.room, showToast]
   );
+
+  const handleCycleCavityAlternative = useCallback(() => {
+    if (!cavityCycleState || cavityCycleState.options.length < 2) return;
+    const nextIdx = (cavityCycleState.activeIndex + 1) % cavityCycleState.options.length;
+    const chosen = cavityCycleState.options[nextIdx];
+    const targetId = cavityCycleState.partId;
+    commitProject((prev) => {
+      const nextParts = prev.parts.map((p) =>
+        p.id === targetId ? { ...p, ...chosen.patch } : p
+      );
+      const synced = syncFastenersWithParts(
+        prev.parts,
+        nextParts,
+        prev.fasteners,
+        new Set([targetId])
+      );
+      return {
+        ...prev,
+        parts: nextParts,
+        fasteners: synced.fasteners,
+      };
+    });
+    setCavityCycleState({
+      ...cavityCycleState,
+      activeIndex: nextIdx,
+    });
+    showToast(
+      `Luka ${nextIdx + 1}/${cavityCycleState.options.length}: ${chosen.label} (${chosen.worldSize.width} × ${chosen.worldSize.height} × ${chosen.worldSize.depth} mm)`
+    );
+  }, [cavityCycleState, commitProject, showToast]);
 
   const applyFitToTarget = useCallback(
     (
@@ -1916,8 +1962,18 @@ export default function App() {
           faceNormal: resolvedNormal,
           clearanceMm,
         });
+        setCavityCycleState(null);
       } else {
         setLastFitAction(null);
+        if (res.cavityAlternatives && res.cavityAlternatives.length > 1) {
+          setCavityCycleState({
+            partId: sourcePartId,
+            activeIndex: 0,
+            options: res.cavityAlternatives,
+          });
+        } else {
+          setCavityCycleState(null);
+        }
       }
       setFitPickState(null);
       showToast(res.message);
@@ -3877,30 +3933,41 @@ export default function App() {
     [project.parts, selectedPartId]
   );
 
+  const detectedArchCutoutForSelected = useMemo(() => {
+    if (!selectedPart || selectedPartIds.length !== 1) return null;
+    if (selectedPart.kind !== 'panel' && selectedPart.kind !== 'sloped') return null;
+    if (selectedPart.archBeam || selectedPart.connectorKind) return null;
+    return detectWallArchOpeningForBoard(selectedPart, project.parts);
+  }, [project.parts, selectedPart, selectedPartIds.length]);
+
   const detectedArchCutoutForFitBar = useMemo(() => {
     if (!lastFitAction || !selectedPart || selectedPart.id !== lastFitAction.sourcePartId) {
       return null;
     }
-    if (selectedPart.cutouts && selectedPart.cutouts.length > 0) return null;
-    return detectWallArchOpeningForBoard(selectedPart, project.parts);
-  }, [lastFitAction, project.parts, selectedPart]);
+    return detectedArchCutoutForSelected;
+  }, [detectedArchCutoutForSelected, lastFitAction, selectedPart]);
 
   const handleApplyDetectedArchCutout = useCallback(() => {
-    if (!selectedPart || !detectedArchCutoutForFitBar) return;
-    const { cutout, archName } = detectedArchCutoutForFitBar;
+    if (!selectedPart || !detectedArchCutoutForSelected) return;
+    const { cutout, archName, coversBottomSill } = detectedArchCutoutForSelected;
     commitProject((prev) => ({
       ...prev,
-      parts: prev.parts.map((p) =>
-        p.id === selectedPart.id
-          ? {
-              ...p,
-              cutouts: [...(p.cutouts ?? []), cutout],
-            }
-          : p
-      ),
+      parts: prev.parts.map((p) => {
+        if (p.id !== selectedPart.id) return p;
+        // Replace any existing arch cutout cleanly so re-syncing never stacks duplicates
+        const nonArchCutouts = (p.cutouts ?? []).filter((c) => c.shape !== 'arch');
+        return {
+          ...p,
+          cutouts: [...nonArchCutouts, cutout],
+        };
+      }),
     }));
-    showToast(`Wycięto wejście łukowe dopasowane do „${archName}” (${cutout.widthMm} × ${cutout.heightMm} mm)`);
-  }, [commitProject, detectedArchCutoutForFitBar, selectedPart, showToast]);
+    showToast(
+      `Wycięto wejście łukowe dopasowane do „${archName}” (${cutout.widthMm} × ${cutout.heightMm} mm${
+        coversBottomSill ? ', zakryto podwalinę' : ''
+      })`
+    );
+  }, [commitProject, detectedArchCutoutForSelected, selectedPart, showToast]);
 
   const selectedParts = useMemo(() => {
     const idSet = new Set(selectedPartIds);
@@ -4986,6 +5053,16 @@ export default function App() {
               <FlipHorizontal2 className="h-3.5 w-3.5" />
               <span>Druga strona ściany</span>
             </button>
+            {lastFitAction.mode === 'surface_cover' && (
+              <button
+                type="button"
+                onClick={() => handleFitPartToSpace(lastFitAction.sourcePartId, 'auto', lastFitAction.clearanceMm)}
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 cursor-pointer whitespace-nowrap"
+              >
+                <Box className="h-3.5 w-3.5" />
+                <span>W lukę (między kantówki)</span>
+              </button>
+            )}
             {detectedArchCutoutForFitBar && (
               <button
                 type="button"
@@ -5015,6 +5092,41 @@ export default function App() {
               type="button"
               onClick={() => setLastFitAction(null)}
               aria-label="Zamknij pasek dopasowania"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+      {/* 1-Tap Multi-Cavity Cycle Bar (after CSG "W lukę" finds multiple bays in a wall/frame) */}
+      {!presentationMode &&
+        viewMode === '3d' &&
+        !fitPickState &&
+        !anyModalOpen &&
+        !inspectorOpen &&
+        !lastFitAction &&
+        cavityCycleState &&
+        cavityCycleState.options.length > 1 &&
+        selectedPartId === cavityCycleState.partId && (
+          <div className="studio-glass animate-studio-pop fixed top-[104px] left-1/2 z-30 -translate-x-1/2 flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-zinc-950/90 px-2 py-1 text-zinc-100 shadow-lg">
+            <button
+              type="button"
+              onClick={handleCycleCavityAlternative}
+              className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>
+                Następna luka ({cavityCycleState.activeIndex + 1}/{cavityCycleState.options.length})
+              </span>
+            </button>
+            <span className="hidden sm:inline px-1.5 text-[11px] text-zinc-400 whitespace-nowrap">
+              {cavityCycleState.options[cavityCycleState.activeIndex]?.label}
+            </span>
+            <button
+              type="button"
+              onClick={() => setCavityCycleState(null)}
+              aria-label="Zamknij przełącznik luk"
               className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
@@ -5634,6 +5746,8 @@ export default function App() {
         onStartFitTargetPick={(mode) => {
           if (selectedPartId) handleStartFitTargetPick(selectedPartId, mode, 'group', 0);
         }}
+        canCutWallArchOpening={Boolean(detectedArchCutoutForSelected)}
+        onCutWallArchOpening={handleApplyDetectedArchCutout}
         detectedCavityLabel={detectedCavityLabel}
         onFillSelectedCavity={handleFillSelectedCavity}
         onSelectAllParts={handleSelectAllParts}

@@ -335,6 +335,8 @@ export interface FurniturePart {
   grainRotated?: boolean;
   /** Custom 2D polygon vertices [xMm, yMm] centered around (0, 0) for kind === 'custom' */
   customPolygon?: [number, number][];
+  /** Optional interior 2D hole rings [xMm, yMm][] in the same coordinate space as customPolygon (e.g. window openings inside an insulation sheet) */
+  customHoles?: [number, number][][];
   /** Parametric hollow curved timber arch beam (keeps constant beamWidthMm cross-section when resized) */
   archBeam?: {
     beamWidthMm: number;
