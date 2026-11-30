@@ -104,6 +104,7 @@ import {
   createPartForRegion3D,
   detectInnerCavityOfParts,
   detectPartCollisions,
+  detectWallArchOpeningForBoard,
   distributeSelectedParts,
   fitExistingPartToRegion3D,
   fitPartToAdjacentSurface,
@@ -3876,6 +3877,31 @@ export default function App() {
     [project.parts, selectedPartId]
   );
 
+  const detectedArchCutoutForFitBar = useMemo(() => {
+    if (!lastFitAction || !selectedPart || selectedPart.id !== lastFitAction.sourcePartId) {
+      return null;
+    }
+    if (selectedPart.cutouts && selectedPart.cutouts.length > 0) return null;
+    return detectWallArchOpeningForBoard(selectedPart, project.parts);
+  }, [lastFitAction, project.parts, selectedPart]);
+
+  const handleApplyDetectedArchCutout = useCallback(() => {
+    if (!selectedPart || !detectedArchCutoutForFitBar) return;
+    const { cutout, archName } = detectedArchCutoutForFitBar;
+    commitProject((prev) => ({
+      ...prev,
+      parts: prev.parts.map((p) =>
+        p.id === selectedPart.id
+          ? {
+              ...p,
+              cutouts: [...(p.cutouts ?? []), cutout],
+            }
+          : p
+      ),
+    }));
+    showToast(`Wycięto wejście łukowe dopasowane do „${archName}” (${cutout.widthMm} × ${cutout.heightMm} mm)`);
+  }, [commitProject, detectedArchCutoutForFitBar, selectedPart, showToast]);
+
   const selectedParts = useMemo(() => {
     const idSet = new Set(selectedPartIds);
     return project.parts.filter((p) => idSet.has(p.id));
@@ -4960,6 +4986,16 @@ export default function App() {
               <FlipHorizontal2 className="h-3.5 w-3.5" />
               <span>Druga strona ściany</span>
             </button>
+            {detectedArchCutoutForFitBar && (
+              <button
+                type="button"
+                onClick={handleApplyDetectedArchCutout}
+                className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+                <span>Wytnij wejście łukowe</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
