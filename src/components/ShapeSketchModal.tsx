@@ -24,6 +24,7 @@ import {
   MaterialId,
 } from '../types/furniture';
 import {
+  buildArchBeamPolygon2D,
   computePolygonAreaM2,
   ensureCounterClockwise,
   partToEditablePolygon,
@@ -51,6 +52,8 @@ interface QuickShapePreset {
   label: string;
   defaultName: string;
   orientation: BoardOrientation;
+  defaultThicknessMm?: number;
+  defaultMaterialId?: MaterialId;
   points: [number, number][];
 }
 
@@ -129,6 +132,15 @@ const QUICK_SHAPES: QuickShapePreset[] = [
     ],
   },
   {
+    id: 'arch_beam',
+    label: 'Kantówka w łuku',
+    defaultName: 'Kantówka w łuku 50×50',
+    orientation: 'vertical',
+    defaultThicknessMm: 50,
+    defaultMaterialId: 'pine_timber',
+    points: buildArchBeamPolygon2D(600, 300, 50, 'semicircle', 28),
+  },
+  {
     id: 'arch_doorway',
     label: 'Wejście łukowe',
     defaultName: 'Ściana z wejściem łukowym',
@@ -144,14 +156,14 @@ const QUICK_SHAPES: QuickShapePreset[] = [
   },
   {
     id: 'arch_half',
-    label: 'Łuk / Półkole',
-    defaultName: 'Łuk konstrukcyjny',
+    label: 'Półkole pełne',
+    defaultName: 'Płyta półokrągła pełna',
     orientation: 'vertical',
     points: buildArchSketchPolygon('arch_only', 'semicircle', 600, 300, 600, 300, 300),
   },
 ];
 
-type ArchSketchKind = 'doorway' | 'top_arch' | 'arch_only';
+type ArchSketchKind = 'doorway' | 'arch_beam' | 'top_arch' | 'arch_only';
 
 function buildArchSketchPolygon(
   kind: ArchSketchKind,
@@ -160,12 +172,18 @@ function buildArchSketchPolygon(
   boardH: number,
   openW: number,
   openH: number,
-  riseMm: number
+  riseMm: number,
+  beamWidthMm = 50
 ): [number, number][] {
   const W = Math.max(120, Math.round(boardW));
   const H = Math.max(100, Math.round(boardH));
   const hw = W / 2;
   const hh = H / 2;
+
+  if (kind === 'arch_beam') {
+    const rise = Math.max(40, riseMm > 0 ? riseMm : hw);
+    return buildArchBeamPolygon2D(W, rise, beamWidthMm, style, 28);
+  }
 
   if (kind === 'arch_only') {
     const rise = Math.max(30, Math.min(H, riseMm > 0 ? riseMm : H));
@@ -238,7 +256,7 @@ function buildArchSketchPolygon(
 }
 
 const SNAP_OPTIONS = [10, 25, 50, 100, 0];
-const THICKNESS_PRESETS = [12, 18, 22, 38];
+const THICKNESS_PRESETS = [12, 18, 22, 40, 50, 60];
 
 function getPolyBounds(pts: [number, number][]) {
   if (pts.length === 0) {
@@ -298,6 +316,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
   const [archOpenW, setArchOpenW] = useState(320);
   const [archOpenH, setArchOpenH] = useState(420);
   const [archRise, setArchRise] = useState(160);
+  const [archBeamWidth, setArchBeamWidth] = useState(50);
 
   // 2D Canvas Camera (world mm -> SVG px)
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -531,6 +550,8 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
     if (!editingPart) {
       setPartName(preset.defaultName);
       setOrientation(preset.orientation);
+      if (preset.defaultThicknessMm) setThicknessMm(preset.defaultThicknessMm);
+      if (preset.defaultMaterialId) setMaterialId(preset.defaultMaterialId);
     }
     fitViewToPoints(preset.points);
   };
@@ -1029,18 +1050,33 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
           {archGenOpen && (
             <div className="border-b border-amber-500/30 bg-[#171920] px-3 py-2.5 space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <div className="flex items-center gap-1 rounded-lg bg-zinc-900 p-0.5 border border-zinc-800">
+                <div className="flex flex-wrap items-center gap-1 rounded-lg bg-zinc-900 p-0.5 border border-zinc-800">
                   {(
                     [
+                      { id: 'arch_beam', label: 'Kantówka w łuku' },
                       { id: 'doorway', label: 'Wejście łukowe' },
                       { id: 'top_arch', label: 'Góra w łuk' },
-                      { id: 'arch_only', label: 'Sam łuk' },
+                      { id: 'arch_only', label: 'Półkole pełne' },
                     ] as { id: ArchSketchKind; label: string }[]
                   ).map((k) => (
                     <button
                       key={k.id}
                       type="button"
-                      onClick={() => setArchKind(k.id)}
+                      onClick={() => {
+                        setArchKind(k.id);
+                        if (k.id === 'arch_beam' || k.id === 'arch_only') {
+                          const span = archBoardW;
+                          setArchRise(
+                            archStyle === 'semicircle'
+                              ? Math.round(span / 2)
+                              : archStyle === 'segmental'
+                                ? Math.round(span * 0.24)
+                                : archStyle === 'gothic'
+                                  ? Math.round(span * 0.58)
+                                  : Math.round(span * 0.34)
+                          );
+                        }
+                      }}
                       className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
                         archKind === k.id
                           ? 'bg-amber-500 text-zinc-950 font-semibold'
@@ -1090,7 +1126,9 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
 
               <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5 items-end">
                 <label className="block">
-                  <span className="text-[10px] text-zinc-400">Szer. płyty</span>
+                  <span className="text-[10px] text-zinc-400">
+                    {archKind === 'arch_beam' ? 'Rozpiętość (zewn.)' : 'Szer. płyty'}
+                  </span>
                   <NumericInput
                     min={120}
                     max={3000}
@@ -1100,7 +1138,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
                     className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
                   />
                 </label>
-                {archKind !== 'arch_only' && (
+                {archKind !== 'arch_only' && archKind !== 'arch_beam' && (
                   <label className="block">
                     <span className="text-[10px] text-zinc-400">Wys. płyty</span>
                     <NumericInput
@@ -1109,6 +1147,19 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
                       step={10}
                       value={archBoardH}
                       onChange={setArchBoardH}
+                      className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </label>
+                )}
+                {archKind === 'arch_beam' && (
+                  <label className="block">
+                    <span className="text-[10px] text-zinc-400">Szer. kantówki</span>
+                    <NumericInput
+                      min={15}
+                      max={300}
+                      step={5}
+                      value={archBeamWidth}
+                      onChange={setArchBeamWidth}
                       className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
                     />
                   </label>
@@ -1160,20 +1211,29 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
                       archBoardH,
                       archOpenW,
                       archOpenH,
-                      archRise
+                      archRise,
+                      archBeamWidth
                     );
                     setPoints(poly);
                     setIsClosed(true);
                     setMode('edit');
                     setSelectedIdx(null);
                     setOrientation('vertical');
+                    if (archKind === 'arch_beam') {
+                      setThicknessMm(Math.max(10, Math.min(120, Math.round(archBeamWidth))));
+                      if (!editingPart) {
+                        setMaterialId('pine_timber');
+                      }
+                    }
                     if (!editingPart) {
                       setPartName(
-                        archKind === 'doorway'
-                          ? 'Ściana z wejściem łukowym'
-                          : archKind === 'top_arch'
-                            ? 'Płyta z łukiem u góry'
-                            : 'Łuk konstrukcyjny'
+                        archKind === 'arch_beam'
+                          ? `Kantówka w łuku ${Math.round(archBeamWidth)}×${Math.round(archBeamWidth)}`
+                          : archKind === 'doorway'
+                            ? 'Ściana z wejściem łukowym'
+                            : archKind === 'top_arch'
+                              ? 'Płyta z łukiem u góry'
+                              : 'Płyta półokrągła pełna'
                       );
                     }
                     fitViewToPoints(poly);
@@ -1635,7 +1695,7 @@ export const ShapeSketchModal: React.FC<ShapeSketchModalProps> = ({
                   className="w-16 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-right text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
                 />
               </div>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 {THICKNESS_PRESETS.map((th) => (
                   <button
                     key={th}

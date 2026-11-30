@@ -1,4 +1,5 @@
 import { FurniturePart, MaterialId, MaterialMeta, getMaterialMeta } from '../types/furniture';
+import { buildArchBeamPolygon2D } from '../engine/geometry';
 
 export type MaterialFamily =
   | 'osb'
@@ -1495,9 +1496,69 @@ export function getSectionsForMaterial(meta: MaterialMeta): MaterialPresetSectio
         },
         {
           id: 'timber_beams_battens',
-          title: 'Belki, krokwie, łaty i zastrzały',
-          subtitle: 'Przekroje prostokątne pod dachy, legary i stropy',
+          title: 'Belki, krokwie, łaty i łuki konstrukcyjne',
+          subtitle: 'Przekroje prostokątne pod dachy, legary oraz puste w środku kantówki gięte w łuk',
           items: [
+            {
+              id: 'tim_arch_beam_40x40',
+              label: 'Kantówka w łuku 40 × 40 mm (pałąk)',
+              desc: 'Pusty w środku łuk z kantówki 40×40 — nad wejście do budy, pergoli lub altany',
+              badge: 'Łuk 40×40',
+              badgeTone: 'sky',
+              iconKind: 'beam',
+              defaultMaterialId: 'pine_timber',
+              tags: ['kantówka', 'łuk', 'pałąk', '40x40', 'wejście', 'buda', 'gięta'],
+              formatDims: (p) => {
+                const span = Math.max(240, Math.min(2400, Math.round(p.lengthMm || 600)));
+                const rise = Math.round(span / 2);
+                return `Rozp. ${span} × wys. ${rise} · przekrój 40×40 mm`;
+              },
+              build: (materialId, p) => {
+                const span = Math.max(240, Math.min(2400, Math.round(p.lengthMm || 600)));
+                const rise = Math.round(span / 2);
+                return {
+                  name: `Kantówka w łuku 40×40 (${span} mm)`,
+                  kind: 'custom',
+                  materialId,
+                  width: span,
+                  height: rise,
+                  depth: 40,
+                  position: [0, Math.round(rise / 2), 0],
+                  rotation: [0, 0, 0],
+                  customPolygon: buildArchBeamPolygon2D(span, rise, 40, 'semicircle', 28),
+                };
+              },
+            },
+            {
+              id: 'tim_arch_beam_50x50',
+              label: 'Kantówka w łuku 50 × 50 mm (pałąk)',
+              desc: 'Pusty w środku łuk konstrukcyjny 50×50 — z płaskimi stopami na słupki',
+              badge: 'Łuk 50×50',
+              badgeTone: 'sky',
+              iconKind: 'beam',
+              defaultMaterialId: 'pine_timber',
+              tags: ['kantówka', 'łuk', 'pałąk', '50x50', 'wejście', 'buda', 'pergola'],
+              formatDims: (p) => {
+                const span = Math.max(260, Math.min(2400, Math.round(p.lengthMm || 600)));
+                const rise = Math.round(span / 2);
+                return `Rozp. ${span} × wys. ${rise} · przekrój 50×50 mm`;
+              },
+              build: (materialId, p) => {
+                const span = Math.max(260, Math.min(2400, Math.round(p.lengthMm || 600)));
+                const rise = Math.round(span / 2);
+                return {
+                  name: `Kantówka w łuku 50×50 (${span} mm)`,
+                  kind: 'custom',
+                  materialId,
+                  width: span,
+                  height: rise,
+                  depth: 50,
+                  position: [0, Math.round(rise / 2), 0],
+                  rotation: [0, 0, 0],
+                  customPolygon: buildArchBeamPolygon2D(span, rise, 50, 'semicircle', 28),
+                };
+              },
+            },
             makeLinearProfilePreset({
               id: 'tim_batten_40x50',
               label: 'Łata dachowa 40 × 50 mm',

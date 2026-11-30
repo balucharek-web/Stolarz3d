@@ -313,6 +313,55 @@ export function sampleArchCurve2D(
 }
 
 /**
+ * Builds a hollow curved arch beam / rim polygon ("kantówka w łuku" / pałąk łukowy)
+ * with outer span `spanMm`, outer arch height `riseMm`, and radial beam width `beamWidthMm`.
+ * Both bottom feet sit flat on y = -rise/2 so it rests cleanly on vertical posts or a sill.
+ */
+export function buildArchBeamPolygon2D(
+  spanMm: number,
+  riseMm: number,
+  beamWidthMm: number,
+  style: ArchCutoutStyle = 'semicircle',
+  segments = 28
+): [number, number][] {
+  const W = Math.max(80, Math.round(spanMm));
+  const hw = W / 2;
+  const rise = Math.max(30, Math.round(riseMm > 0 ? riseMm : hw));
+  const bw = Math.max(10, Math.min(Math.round(beamWidthMm), Math.round(hw - 12), Math.round(rise - 12)));
+  const yBase = -rise / 2;
+
+  const outerPts = sampleArchCurve2D(0, hw, yBase, rise, style, segments);
+  const innerHw = Math.max(10, hw - bw);
+  const innerRise = Math.max(12, rise - bw);
+  const innerPts = sampleArchCurve2D(0, innerHw, yBase, innerRise, style, segments);
+
+  const pts: [number, number][] = [];
+  const pushUnique = (x: number, y: number) => {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(prev[0] - rx, prev[1] - ry) > 1) {
+      pts.push([rx, ry]);
+    }
+  };
+
+  for (const [x, y] of outerPts) {
+    pushUnique(x, y);
+  }
+  for (let i = innerPts.length - 1; i >= 0; i--) {
+    pushUnique(innerPts[i][0], innerPts[i][1]);
+  }
+  if (pts.length > 2) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1) {
+      pts.pop();
+    }
+  }
+  return ensureCounterClockwise(pts);
+}
+
+/**
  * Computes effective arch rise for a cutout (in same unit as width/height).
  */
 function resolveArchRise(
