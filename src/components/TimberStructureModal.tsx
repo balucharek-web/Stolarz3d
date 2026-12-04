@@ -29,6 +29,7 @@ import {
   TimberStructureConfig,
   buildStandaloneRoof,
   buildTimberStructure,
+  computeBirdsmouthMetrics,
   computeRoofTargetFootprint,
 } from '../engine/timber';
 import { NumericInput } from './NumericInput';
@@ -100,6 +101,9 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
     includeGables: true,
     gableThicknessMm: 18,
     gableMaterial: 'osb3',
+    includeBirdsmouth: true,
+    includeEaveBlocking: true,
+    includeFascia: true,
     includeRidgeCap: true,
     autoFasteners: true,
     groupRoof: true,
@@ -272,15 +276,26 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
       (roofCfg.includeRafters ? roofCfg.rafterHeightMm : 0) +
       (roofCfg.includeDeck ? roofCfg.deckThicknessMm : 0);
     const cosPitch = roofCfg.roofType === 'flat' ? 1 : Math.cos(pitchRad);
+    const bm =
+      roofCfg.roofType === 'gable' && roofCfg.includeRafters
+        ? computeBirdsmouthMetrics(
+            roofCfg.pitchDeg,
+            gableSpan / 2,
+            roofCfg.rafterHeightMm,
+            roofCfg.includeBirdsmouth ?? true
+          )
+        : { seatW: 0, seatDrop: 0 };
     const capExtra =
       roofCfg.roofType === 'gable' && roofCfg.includeDeck && roofCfg.includeRidgeCap
         ? 6 / cosPitch
         : 0;
-    const topYMm = Math.round(roofCfg.baseYMm + riseMm + roofStackH / cosPitch + capExtra);
+    const topYMm = Math.round(
+      roofCfg.baseYMm + riseMm - bm.seatDrop + roofStackH / cosPitch + capExtra
+    );
     const eaveDropYMm =
       roofCfg.roofType === 'flat'
         ? Math.round(roofCfg.baseYMm)
-        : Math.round(roofCfg.baseYMm - roofCfg.overhangEaveMm * Math.tan(pitchRad));
+        : Math.round(roofCfg.baseYMm - bm.seatDrop - roofCfg.overhangEaveMm * Math.tan(pitchRad));
     const lowEaveWarning =
       roofCfg.roofType !== 'flat' &&
       (eaveDropYMm < roofCfg.baseYMm - 220 || (roofCfg.baseYMm >= 500 && eaveDropYMm < 420));
@@ -1086,7 +1101,43 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                       </div>
                     )}
 
-                    {/* 4. Optional Ridge Cap (Gable roof with deck) */}
+                    {/* 4. Carpentry sealing & finishing options */}
+                    {roofCfg.roofType === 'gable' && roofCfg.includeRafters && (
+                      <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={roofCfg.includeBirdsmouth ?? true}
+                          onChange={(e) => updateRoof('includeBirdsmouth', e.target.checked)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                        <span>Zacios krokwiowy na murłacie (płaskie oparcie na ścianie)</span>
+                      </label>
+                    )}
+
+                    {(roofCfg.roofType === 'gable' || roofCfg.roofType === 'shed') &&
+                      roofCfg.includeRafters && (
+                        <>
+                          <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={roofCfg.includeEaveBlocking ?? true}
+                              onChange={(e) => updateRoof('includeEaveBlocking', e.target.checked)}
+                              className="h-4 w-4 accent-amber-500"
+                            />
+                            <span>Zaślepki międzykrokwiowe nad ścianami (szczelne zamknięcie)</span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={roofCfg.includeFascia ?? true}
+                              onChange={(e) => updateRoof('includeFascia', e.target.checked)}
+                              className="h-4 w-4 accent-amber-500"
+                            />
+                            <span>Deski czołowe okapu (zamknięcie końcówek krokwi)</span>
+                          </label>
+                        </>
+                      )}
+
                     {roofCfg.roofType === 'gable' && roofCfg.includeDeck && (
                       <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
                         <input

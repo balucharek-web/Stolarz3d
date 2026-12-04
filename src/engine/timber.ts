@@ -213,6 +213,242 @@ function mkId(prefix: string): string {
 }
 
 /**
+ * Computes Eurocode-5 compliant bird's-mouth seat cut dimensions (<= 30% rafter depth)
+ * so gable rafters bear flat on the horizontal wall plate instead of balancing on a corner line.
+ */
+export function computeBirdsmouthMetrics(
+  pitchDeg: number,
+  halfSpanMm: number,
+  rafterHeightMm: number,
+  enabled = true
+): { seatW: number; seatDrop: number } {
+  const clampedPitch = Math.max(0, Math.min(55, pitchDeg));
+  if (!enabled || clampedPitch < 6 || halfSpanMm < 80 || rafterHeightMm < 24) {
+    return { seatW: 0, seatDrop: 0 };
+  }
+  const pitchRad = THREE.MathUtils.degToRad(clampedPitch);
+  const tanP = Math.tan(pitchRad);
+  const cosP = Math.cos(pitchRad);
+  const targetSeatW = Math.min(60, Math.max(28, halfSpanMm * 0.14));
+  const maxSeatDrop = (rafterHeightMm * 0.30) / cosP;
+  const seatDrop = Math.min(maxSeatDrop, targetSeatW * tanP);
+  const seatW = tanP > 1e-4 ? seatDrop / tanP : 0;
+  if (seatW < 4 || seatDrop < 1) {
+    return { seatW: 0, seatDrop: 0 };
+  }
+  return { seatW, seatDrop };
+}
+
+interface BirdsmouthRafterSpec {
+  width: number;
+  height: number;
+  worldX: number;
+  worldY: number;
+  rotZDeg: number;
+  customPolygon: [number, number][];
+}
+
+/**
+ * Builds an exact bird's-mouth gable rafter in its own sloped local frame (`rotation = [0, 0, ±pitchDeg]`)
+ * so wood grain, 1D linear bar nesting (`stockMode: 'linear'`), and `trimPartsToRoofPlane` all receive
+ * true rafter cut length × rafter height × rafter thickness with 0.0 mm wall penetration.
+ */
+function buildBirdsmouthRafterSpec(params: {
+  side: -1 | 1;
+  halfSpan: number;
+  overhangEave: number;
+  fasciaInset: number;
+  ridgeStopX: number;
+  baseY: number;
+  pitchRad: number;
+  rafterH: number;
+  seatW: number;
+}): BirdsmouthRafterSpec {
+  const {
+    side,
+    halfSpan,
+    overhangEave,
+    fasciaInset,
+    ridgeStopX,
+    baseY,
+    pitchRad,
+    rafterH,
+    seatW,
+  } = params;
+  const tanP = Math.tan(pitchRad);
+  const cosP = Math.cos(pitchRad);
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+
+  const yUnder = (x: number) => baseY + (x + halfSpan - seatW) * tanP;
+  const yTop = (x: number) => yUnder(x) + rafterH / cosP;
+
+  const xOuter = -(halfSpan + Math.max(0, overhangEave - fasciaInset));
+  const xWall = -halfSpan;
+  const xSeatInner = -(halfSpan - seatW);
+  const xInner = -ridgeStopX;
+
+  let leftWorld: [number, number][];
+  if (seatW > 2 && xOuter < xWall - 2) {
+    leftWorld = [
+      [xOuter, yUnder(xOuter)],
+      [xWall, yUnder(xWall)],
+      [xWall, baseY],
+      [xSeatInner, baseY],
+      [xInner, yUnder(xInner)],
+      [xInner, yTop(xInner)],
+      [xOuter, yTop(xOuter)],
+    ];
+  } else if (seatW > 2) {
+    leftWorld = [
+      [xWall, baseY],
+      [xSeatInner, baseY],
+      [xInner, yUnder(xInner)],
+      [xInner, yTop(xInner)],
+      [xWall, yTop(xWall)],
+    ];
+  } else {
+    leftWorld = [
+      [xOuter, yUnder(xOuter)],
+      [xInner, yUnder(xInner)],
+      [xInner, yTop(xInner)],
+      [xOuter, yTop(xOuter)],
+    ];
+  }
+
+  const worldPts: [number, number][] =
+    side === -1
+      ? leftWorld
+      : [...leftWorld].reverse().map(([wx, wy]): [number, number] => [-wx, wy]);
+
+  const rotZRad = side === -1 ? pitchRad : -pitchRad;
+  const cInv = Math.cos(-rotZRad);
+  const sInv = Math.sin(-rotZRad);
+  const localPts: [number, number][] = worldPts.map(([wx, wy]) => [
+    wx * cInv - wy * sInv,
+    wx * sInv + wy * cInv,
+  ]);
+
+  let minLx = Infinity;
+  let maxLx = -Infinity;
+  let minLy = Infinity;
+  let maxLy = -Infinity;
+  for (const [lx, ly] of localPts) {
+    if (lx < minLx) minLx = lx;
+    if (lx > maxLx) maxLx = lx;
+    if (ly < minLy) minLy = ly;
+    if (ly > maxLy) maxLy = ly;
+  }
+
+  const cxL = (minLx + maxLx) / 2;
+  const cyL = (minLy + maxLy) / 2;
+  const cFwd = Math.cos(rotZRad);
+  const sFwd = Math.sin(rotZRad);
+
+  return {
+    width: Math.max(12, maxLx - minLx),
+    height: Math.max(12, maxLy - minLy),
+    worldX: cxL * cFwd - cyL * sFwd,
+    worldY: cxL * sFwd + cyL * cFwd,
+    rotZDeg: Math.round(((rotZRad * 180) / Math.PI) * 10) / 10,
+    customPolygon: localPts.map(([lx, ly]): [number, number] => [
+      r2(lx - cxL),
+      r2(ly - cyL),
+    ]),
+  };
+}
+
+/**
+ * Builds an 8-vertex sealed gable infill polygon rising flush to the roof deck underside
+ * with a clean 3-sided rectangular notch around the ridge board (0.0 mm gap, 0.0 mm collision).
+ */
+function buildSealedGableSpec(params: {
+  halfSpan: number;
+  baseY: number;
+  yDeckWall: number;
+  ridgeStopX: number;
+  ridgeBotY: number;
+  ridgeTopY: number;
+  includeRafters: boolean;
+}): { width: number; height: number; centerY: number; customPolygon: [number, number][] } {
+  const { halfSpan, baseY, yDeckWall, ridgeStopX, ridgeBotY, ridgeTopY, includeRafters } = params;
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+
+  if (includeRafters && ridgeStopX > 0.5 && ridgeBotY > baseY + 6) {
+    const height = Math.max(20, ridgeTopY - baseY);
+    const centerY = baseY + height / 2;
+    const worldPts: [number, number][] = [
+      [-halfSpan, baseY],
+      [halfSpan, baseY],
+      [halfSpan, yDeckWall],
+      [ridgeStopX, ridgeTopY],
+      [ridgeStopX, ridgeBotY],
+      [-ridgeStopX, ridgeBotY],
+      [-ridgeStopX, ridgeTopY],
+      [-halfSpan, yDeckWall],
+    ];
+    return {
+      width: 2 * halfSpan,
+      height,
+      centerY,
+      customPolygon: worldPts.map(([x, y]): [number, number] => [r2(x), r2(y - centerY)]),
+    };
+  }
+
+  const height = Math.max(20, ridgeTopY - baseY);
+  const centerY = baseY + height / 2;
+  const worldPts: [number, number][] =
+    yDeckWall > baseY + 2
+      ? [
+          [-halfSpan, baseY],
+          [halfSpan, baseY],
+          [halfSpan, yDeckWall],
+          [0, ridgeTopY],
+          [-halfSpan, yDeckWall],
+        ]
+      : [
+          [-halfSpan, baseY],
+          [halfSpan, baseY],
+          [0, ridgeTopY],
+        ];
+  return {
+    width: 2 * halfSpan,
+    height,
+    centerY,
+    customPolygon: worldPts.map(([x, y]): [number, number] => [r2(x), r2(y - centerY)]),
+  };
+}
+
+/**
+ * Computes open inter-rafter intervals strictly inside [spanStart, spanEnd] excluding rafter widths.
+ */
+function computeBlockingIntervals(
+  spanStart: number,
+  spanEnd: number,
+  rafterCenters: number[],
+  rafterW: number,
+  minBayLen = 18
+): Array<[number, number]> {
+  if (spanEnd - spanStart < minBayLen) return [];
+  const sorted = [...rafterCenters].sort((a, b) => a - b);
+  const bays: Array<[number, number]> = [];
+  let cursor = spanStart;
+  for (const rc of sorted) {
+    const r0 = rc - rafterW / 2;
+    const r1 = rc + rafterW / 2;
+    if (r0 > cursor + minBayLen) {
+      bays.push([cursor, Math.min(r0, spanEnd)]);
+    }
+    if (r1 > cursor) {
+      cursor = Math.min(spanEnd, r1);
+    }
+  }
+  if (spanEnd - cursor >= minBayLen) {
+    bays.push([cursor, spanEnd]);
+  }
+  return bays;
+}
+
+/**
  * Generates a full parametric timber structure (frame + floor + insulation + cladding +
  * gable/shed/flat roof with rafters & trimmed gables + optional arched entrance + connectors).
  */
@@ -586,15 +822,17 @@ export function buildTimberStructure(
         );
       }
 
-      // Side walls cladding (sloped trapezoid when shed roof: rotY=90 maps local -X -> world +Z front HIGH, +X -> world -Z back LOW)
+      // Side walls cladding (sloped trapezoid when shed roof: rises flush to roof deck underside with 0.0 mm gap!)
       if (cfg.roofType === 'shed' && shedRise > 10) {
+        const shedRafterH = Math.max(40, Math.round(P * 1.1));
+        const shedSideH = r1(frontCladH + shedRafterH / Math.cos(pitchRad));
         addPanel(
           'Obicie lewy bok (skos)',
           D,
-          frontCladH,
+          shedSideH,
           cladT,
           -W / 2 - cladT / 2,
-          baseY + frontCladH / 2,
+          baseY + shedSideH / 2,
           0,
           cfg.claddingMaterial,
           {
@@ -607,10 +845,10 @@ export function buildTimberStructure(
         addPanel(
           'Obicie prawy bok (skos)',
           D,
-          frontCladH,
+          shedSideH,
           cladT,
           W / 2 + cladT / 2,
-          baseY + frontCladH / 2,
+          baseY + shedSideH / 2,
           0,
           cfg.claddingMaterial,
           {
@@ -669,7 +907,7 @@ export function buildTimberStructure(
       }
     }
 
-    // 4. Roof System (Gable, Shed, or Flat) — exact mitered plumb cuts & 0.0 mm ridge join
+    // 4. Roof System (Gable, Shed, or Flat) — bird's-mouth rafters, sealed gables, eave blocking & fascia
     const roofDeckT = 22;
     const rafterH = Math.max(40, Math.round(P * 1.1));
     const rafterW = Math.max(30, Math.round(P * 0.85));
@@ -678,47 +916,62 @@ export function buildTimberStructure(
       const halfSpan = W / 2 + (cfg.claddingStyle !== 'none' ? cladT : 0);
       const effectivePitchRad = Math.max(THREE.MathUtils.degToRad(5), pitchRad);
       const pitchDeg = r1((effectivePitchRad * 180) / Math.PI);
-      const ridgeRise = halfSpan * Math.tan(effectivePitchRad);
+      const tanP = Math.tan(effectivePitchRad);
+      const cosP = Math.cos(effectivePitchRad);
       const roofLenZ = D + 2 * overhang;
+      const wallTopY = baseY + H;
+
+      // Bird's-mouth seat cut (flat horizontal bearing on wall plate, <= 30% rafter depth)
+      const { seatW } = computeBirdsmouthMetrics(pitchDeg, halfSpan, rafterH, true);
+      const yRafterUnder = (x: number) => wallTopY + (x + halfSpan - seatW) * tanP;
+      const yDeckUnder = (x: number) => yRafterUnder(x) + rafterH / cosP;
+      const yDeckWall = yDeckUnder(-halfSpan);
 
       // Carpentry ridge board at x = 0: rafters abut its vertical side faces x = ±ridgeStopX cleanly
       const ridgeW = rafterW;
-      const ridgeStopX = Math.min(ridgeW / 2, Math.max(0, halfSpan - 10));
-      const ridgeBotY = baseY + H + (halfSpan - ridgeStopX) * Math.tan(effectivePitchRad);
-      const ridgeBoardH = rafterH / Math.cos(effectivePitchRad);
+      const ridgeStopX = Math.min(ridgeW / 2, Math.max(0, halfSpan - seatW - 10));
+      const ridgeBotY = yRafterUnder(-ridgeStopX);
+      const ridgeTopY = yDeckUnder(-ridgeStopX);
+      const ridgeBoardH = rafterH / cosP;
       const ridgeBoardY = ridgeBotY + ridgeBoardH / 2;
 
-      // Front & Back gable infill panels (notched flat at ridgeBotY so ridge beam passes through cleanly!)
+      // Fascia boards along eaves when overhang provides enough clearance
+      const fasciaT = Math.min(24, Math.max(16, cladT));
+      const hasFascia = overhang >= fasciaT + 25;
+      const fasciaInset = hasFascia ? fasciaT : 0;
+
+      // Front & Back sealed 8-vertex gable infill panels (0.0 mm gap to roof deck, notched around ridge board)
       if (cfg.claddingStyle !== 'none') {
-        const gableW = 2 * halfSpan;
-        const gableH = Math.max(20, ridgeBotY - (baseY + H));
-        const gablePoly: [number, number][] = [
-          [r1(-halfSpan), r1(-gableH / 2)],
-          [r1(halfSpan), r1(-gableH / 2)],
-          [r1(ridgeStopX), r1(gableH / 2)],
-          [r1(-ridgeStopX), r1(gableH / 2)],
-        ];
+        const gableSpec = buildSealedGableSpec({
+          halfSpan,
+          baseY: wallTopY,
+          yDeckWall,
+          ridgeStopX,
+          ridgeBotY,
+          ridgeTopY,
+          includeRafters: true,
+        });
         addPanel(
-          'Szczyt przedni (trójkąt)',
-          gableW,
-          gableH,
+          'Szczyt przedni (szczelny)',
+          gableSpec.width,
+          gableSpec.height,
           cladT,
           0,
-          baseY + H + gableH / 2,
+          gableSpec.centerY,
           D / 2 + cladT / 2,
           cfg.claddingMaterial,
-          { kind: 'custom', customPolygon: gablePoly }
+          { kind: 'custom', customPolygon: gableSpec.customPolygon }
         );
         addPanel(
-          'Szczyt tylny (trójkąt)',
-          gableW,
-          gableH,
+          'Szczyt tylny (szczelny)',
+          gableSpec.width,
+          gableSpec.height,
           cladT,
           0,
-          baseY + H + gableH / 2,
+          gableSpec.centerY,
           -D / 2 - cladT / 2,
           cfg.claddingMaterial,
-          { kind: 'custom', customPolygon: gablePoly }
+          { kind: 'custom', customPolygon: gableSpec.customPolygon }
         );
       }
 
@@ -733,55 +986,171 @@ export function buildTimberStructure(
         0
       );
 
-      // Exact plumb-cut rafter pairs abutting ridge board at x = ±ridgeStopX
-      const rafterRunX = halfSpan + overhang - ridgeStopX;
-      const rafterLen = rafterRunX / Math.cos(effectivePitchRad) + rafterH * Math.tan(effectivePitchRad);
-      const leftRafterX = -(halfSpan + overhang + ridgeStopX) / 2;
-      const leftRafterY =
-        baseY +
-        H +
-        (leftRafterX + halfSpan) * Math.tan(effectivePitchRad) +
-        (rafterH / 2) / Math.cos(effectivePitchRad);
-      const rightRafterX = -leftRafterX;
+      // Bird's-mouth rafter pairs bearing flat on wall plate & abutting ridge board at x = ±ridgeStopX
+      const leftRafterSpec = buildBirdsmouthRafterSpec({
+        side: -1,
+        halfSpan,
+        overhangEave: overhang,
+        fasciaInset,
+        ridgeStopX,
+        baseY: wallTopY,
+        pitchRad: effectivePitchRad,
+        rafterH,
+        seatW,
+      });
+      const rightRafterSpec = buildBirdsmouthRafterSpec({
+        side: 1,
+        halfSpan,
+        overhangEave: overhang,
+        fasciaInset,
+        ridgeStopX,
+        baseY: wallTopY,
+        pitchRad: effectivePitchRad,
+        rafterH,
+        seatW,
+      });
 
       const usableRun = Math.max(0, D - rafterW);
       const rafterCount = Math.max(2, Math.floor(usableRun / Math.max(180, cfg.rafterSpacingMm)) + 1);
+      const rafterZs: number[] = [];
       for (let i = 0; i < rafterCount; i++) {
         const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
         const rz = -D / 2 + rafterW / 2 + t * usableRun;
-        addBeam(
-          `Krokiew lewa #${i + 1}`,
-          rafterLen,
-          rafterH,
-          rafterW,
-          leftRafterX,
-          leftRafterY,
-          rz,
-          [0, 0, pitchDeg],
-          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'x' }
+        rafterZs.push(rz);
+        if (seatW > 2) {
+          addBeam(
+            `Krokiew lewa #${i + 1}`,
+            leftRafterSpec.width,
+            leftRafterSpec.height,
+            rafterW,
+            leftRafterSpec.worldX,
+            leftRafterSpec.worldY,
+            rz,
+            [0, 0, leftRafterSpec.rotZDeg],
+            {
+              kind: 'custom',
+              stockMode: 'linear',
+              customPolygon: leftRafterSpec.customPolygon,
+            }
+          );
+          addBeam(
+            `Krokiew prawa #${i + 1}`,
+            rightRafterSpec.width,
+            rightRafterSpec.height,
+            rafterW,
+            rightRafterSpec.worldX,
+            rightRafterSpec.worldY,
+            rz,
+            [0, 0, rightRafterSpec.rotZDeg],
+            {
+              kind: 'custom',
+              stockMode: 'linear',
+              customPolygon: rightRafterSpec.customPolygon,
+            }
+          );
+        } else {
+          const rafterRunX = halfSpan + overhang - fasciaInset - ridgeStopX;
+          const rafterLen = rafterRunX / cosP + rafterH * tanP;
+          const leftRafterX = -(halfSpan + overhang - fasciaInset + ridgeStopX) / 2;
+          const leftRafterY = yRafterUnder(leftRafterX) + (rafterH / 2) / cosP;
+          addBeam(
+            `Krokiew lewa #${i + 1}`,
+            rafterLen,
+            rafterH,
+            rafterW,
+            leftRafterX,
+            leftRafterY,
+            rz,
+            [0, 0, pitchDeg],
+            { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'x' }
+          );
+          addBeam(
+            `Krokiew prawa #${i + 1}`,
+            rafterLen,
+            rafterH,
+            rafterW,
+            -leftRafterX,
+            leftRafterY,
+            rz,
+            [0, 0, -pitchDeg],
+            { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+          );
+        }
+      }
+
+      // Beveled inter-rafter eave blocking above side walls (seals 0.0 mm gap to roof deck)
+      if (cfg.claddingStyle !== 'none') {
+        const blockT = cladT;
+        const blockRise = r1(blockT * tanP);
+        const blockMaxH = r1(Math.max(24, yDeckWall - wallTopY) + blockRise);
+        const bays = computeBlockingIntervals(-D / 2, D / 2, rafterZs, rafterW);
+        bays.forEach(([z0, z1], idx) => {
+          const bayLenZ = z1 - z0;
+          const bayZ = (z0 + z1) / 2;
+          addPanel(
+            `Przewiązka okapowa L #${idx + 1}`,
+            blockT,
+            blockMaxH,
+            bayLenZ,
+            -halfSpan + blockT / 2,
+            wallTopY + blockMaxH / 2,
+            bayZ,
+            cfg.claddingMaterial,
+            { kind: 'sloped', slopeTopLeft: blockRise, slopeTopRight: 0 }
+          );
+          addPanel(
+            `Przewiązka okapowa P #${idx + 1}`,
+            blockT,
+            blockMaxH,
+            bayLenZ,
+            halfSpan - blockT / 2,
+            wallTopY + blockMaxH / 2,
+            bayZ,
+            cfg.claddingMaterial,
+            { kind: 'sloped', slopeTopLeft: 0, slopeTopRight: blockRise }
+          );
+        });
+      }
+
+      // Beveled eave fascia boards closing rafter tails cleanly flush under roof deck
+      if (hasFascia) {
+        const xFasciaOuter = halfSpan + overhang;
+        const xFasciaInner = xFasciaOuter - fasciaT;
+        const topOuterY = yDeckUnder(-xFasciaOuter);
+        const topInnerY = yDeckUnder(-xFasciaInner);
+        const botY = Math.min(yRafterUnder(-xFasciaInner), topOuterY - 22);
+        const fasciaRise = r1(fasciaT * tanP);
+        const fasciaH = r1(topInnerY - botY);
+        const fasciaCenterY = botY + fasciaH / 2;
+        addPanel(
+          'Deska czołowa okapu L',
+          fasciaT,
+          fasciaH,
+          roofLenZ,
+          -(xFasciaOuter - fasciaT / 2),
+          fasciaCenterY,
+          0,
+          cfg.claddingStyle !== 'none' ? cfg.claddingMaterial : cfg.frameMaterial,
+          { kind: 'sloped', slopeTopLeft: fasciaRise, slopeTopRight: 0 }
         );
-        addBeam(
-          `Krokiew prawa #${i + 1}`,
-          rafterLen,
-          rafterH,
-          rafterW,
-          rightRafterX,
-          leftRafterY,
-          rz,
-          [0, 0, -pitchDeg],
-          { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+        addPanel(
+          'Deska czołowa okapu P',
+          fasciaT,
+          fasciaH,
+          roofLenZ,
+          xFasciaOuter - fasciaT / 2,
+          fasciaCenterY,
+          0,
+          cfg.claddingStyle !== 'none' ? cfg.claddingMaterial : cfg.frameMaterial,
+          { kind: 'sloped', slopeTopLeft: 0, slopeTopRight: fasciaRise }
         );
       }
 
       // Exact mitered roof sheathing panels kissing at x = 0 with 0.0 mm gap & plumb eave cuts
       const deckRunX = halfSpan + overhang;
-      const deckLen = deckRunX / Math.cos(effectivePitchRad) + roofDeckT * Math.tan(effectivePitchRad);
+      const deckLen = deckRunX / cosP + roofDeckT * tanP;
       const leftDeckX = -deckRunX / 2;
-      const leftDeckY =
-        baseY +
-        H +
-        (leftDeckX + halfSpan) * Math.tan(effectivePitchRad) +
-        (rafterH + roofDeckT / 2) / Math.cos(effectivePitchRad);
+      const leftDeckY = yDeckUnder(leftDeckX) + (roofDeckT / 2) / cosP;
 
       addPanel(
         'Połać dachu lewa',
@@ -817,18 +1186,28 @@ export function buildTimberStructure(
       );
     } else if (cfg.roofType === 'shed') {
       const pitchDeg = r1((pitchRad * 180) / Math.PI);
+      const tanP = Math.tan(pitchRad);
+      const cosP = Math.cos(pitchRad);
       const totalRunZ = D + 2 * overhang;
       const roofW = W + 2 * overhang + (cfg.claddingStyle !== 'none' ? 2 * cladT : 0);
-      const underCenterY = baseY + H + (D / 2) * Math.tan(pitchRad);
+      const underCenterY = baseY + H + (D / 2) * tanP;
+      const yUnderZ = (z: number) => underCenterY + z * tanP;
+      const yDeckUnderZ = (z: number) => yUnderZ(z) + rafterH / cosP;
 
-      const rafterLenZ = totalRunZ / Math.cos(pitchRad) + rafterH * Math.tan(pitchRad);
-      const rafterCenterY = underCenterY + (rafterH / 2) / Math.cos(pitchRad);
+      const fasciaT = Math.min(24, Math.max(16, cladT));
+      const hasFascia = overhang >= fasciaT + 25;
+      const rafterRunZ = D + 2 * Math.max(0, overhang - (hasFascia ? fasciaT : 0));
+
+      const rafterLenZ = rafterRunZ / cosP + rafterH * tanP;
+      const rafterCenterY = underCenterY + (rafterH / 2) / cosP;
 
       const usableSpan = Math.max(0, W - rafterW);
       const rafterCount = Math.max(2, Math.floor(usableSpan / Math.max(180, cfg.rafterSpacingMm)) + 1);
+      const rafterXs: number[] = [];
       for (let i = 0; i < rafterCount; i++) {
         const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
         const rx = -W / 2 + rafterW / 2 + t * usableSpan;
+        rafterXs.push(rx);
         addBeam(
           `Krokiew dachowa #${i + 1}`,
           rafterW,
@@ -842,8 +1221,93 @@ export function buildTimberStructure(
         );
       }
 
-      const deckLenZ = totalRunZ / Math.cos(pitchRad) + roofDeckT * Math.tan(pitchRad);
-      const deckCenterY = underCenterY + (rafterH + roofDeckT / 2) / Math.cos(pitchRad);
+      // Beveled inter-rafter eave blocking above front (high) and back (low) top plates
+      if (cfg.claddingStyle !== 'none') {
+        const blockT = cladT;
+        const blockRise = r1(blockT * tanP);
+        const bays = computeBlockingIntervals(-W / 2, W / 2, rafterXs, rafterW);
+        bays.forEach(([x0, x1], idx) => {
+          const bayW = x1 - x0;
+          const bayX = (x0 + x1) / 2;
+          // Back (low) blocking on top of back plate (y = baseY + H)
+          const backBotY = baseY + H;
+          const backMaxH = r1(yDeckUnderZ(-D / 2 + blockT) - backBotY);
+          if (backMaxH > blockRise + 18) {
+            addPanel(
+              `Przewiązka okapowa tył #${idx + 1}`,
+              blockT,
+              backMaxH,
+              bayW,
+              bayX,
+              backBotY + backMaxH / 2,
+              -D / 2 + blockT / 2,
+              cfg.claddingMaterial,
+              { kind: 'sloped', rotation: [0, 90, 0], slopeTopLeft: 0, slopeTopRight: blockRise }
+            );
+          }
+          // Front (high) blocking on top of front plate (y = baseY + frontTopH)
+          const frontBotY = baseY + frontTopH;
+          const frontMaxH = r1(yDeckUnderZ(D / 2) - frontBotY);
+          if (frontMaxH > blockRise + 18) {
+            addPanel(
+              `Przewiązka okapowa przód #${idx + 1}`,
+              blockT,
+              frontMaxH,
+              bayW,
+              bayX,
+              frontBotY + frontMaxH / 2,
+              D / 2 - blockT / 2,
+              cfg.claddingMaterial,
+              { kind: 'sloped', rotation: [0, 90, 0], slopeTopLeft: 0, slopeTopRight: blockRise }
+            );
+          }
+        });
+      }
+
+      // Front & Back beveled fascia boards closing rafter ends
+      if (hasFascia) {
+        const fasciaRise = r1(fasciaT * tanP);
+        const fasciaMat = cfg.claddingStyle !== 'none' ? cfg.claddingMaterial : cfg.frameMaterial;
+        // Back (low) fascia
+        const zBackOuter = -(D / 2 + overhang);
+        const zBackInner = zBackOuter + fasciaT;
+        const backTopOuter = yDeckUnderZ(zBackOuter);
+        const backTopInner = yDeckUnderZ(zBackInner);
+        const backBot = Math.min(yUnderZ(zBackInner), backTopOuter - 22);
+        const backFasciaH = r1(backTopInner - backBot);
+        addPanel(
+          'Deska czołowa okapu tył',
+          fasciaT,
+          backFasciaH,
+          roofW,
+          0,
+          backBot + backFasciaH / 2,
+          zBackOuter + fasciaT / 2,
+          fasciaMat,
+          { kind: 'sloped', rotation: [0, 90, 0], slopeTopLeft: 0, slopeTopRight: fasciaRise }
+        );
+        // Front (high) fascia
+        const zFrontOuter = D / 2 + overhang;
+        const zFrontInner = zFrontOuter - fasciaT;
+        const frontTopOuter = yDeckUnderZ(zFrontOuter);
+        const frontTopInner = yDeckUnderZ(zFrontInner);
+        const frontBot = Math.min(yUnderZ(zFrontInner), frontTopInner - 22);
+        const frontFasciaH = r1(frontTopOuter - frontBot);
+        addPanel(
+          'Deska czołowa okapu przód',
+          fasciaT,
+          frontFasciaH,
+          roofW,
+          0,
+          frontBot + frontFasciaH / 2,
+          zFrontOuter - fasciaT / 2,
+          fasciaMat,
+          { kind: 'sloped', rotation: [0, 90, 0], slopeTopLeft: 0, slopeTopRight: fasciaRise }
+        );
+      }
+
+      const deckLenZ = totalRunZ / cosP + roofDeckT * tanP;
+      const deckCenterY = underCenterY + (rafterH + roofDeckT / 2) / cosP;
       addPanel(
         'Połać dachu (jednospadowy)',
         roofW,
@@ -938,6 +1402,9 @@ export interface StandaloneRoofConfig {
   includeGables: boolean;
   gableThicknessMm: number;
   gableMaterial: MaterialId;
+  includeBirdsmouth?: boolean;
+  includeEaveBlocking?: boolean;
+  includeFascia?: boolean;
   includeRidgeCap?: boolean;
   autoFasteners?: boolean;
   groupRoof: boolean;
@@ -1220,63 +1687,71 @@ export function buildStandaloneRoof(
 
   if (cfg.roofType === 'gable') {
     const halfSpan = span / 2;
-    const ridgeRise = Math.max(25, halfSpan * Math.tan(pitchRad));
     const roofLenZ = run + 2 * overhangGable;
     const pitchDeg = r1(pitchDegRaw);
+    const tanP = Math.tan(pitchRad);
+    const cosP = Math.cos(pitchRad);
+
+    const useBirdsmouth = cfg.includeRafters && (cfg.includeBirdsmouth ?? true);
+    const useEaveBlocking = cfg.includeRafters && (cfg.includeEaveBlocking ?? cfg.includeGables);
+    const fasciaT = Math.min(24, Math.max(16, gableT));
+    const useFascia = cfg.includeRafters && (cfg.includeFascia ?? true) && overhangEave >= fasciaT + 25;
+    const fasciaInset = useFascia ? fasciaT : 0;
+
+    // Bird's-mouth seat cut (flat horizontal wall-plate bearing, <= 30% rafter depth)
+    const { seatW, seatDrop } = computeBirdsmouthMetrics(pitchDegRaw, halfSpan, rafterH, useBirdsmouth);
+    const yRafterUnder = (x: number) => baseY + (x + halfSpan - seatW) * tanP;
+    const yDeckUnder = (x: number) => yRafterUnder(x) + (cfg.includeRafters ? rafterH / cosP : 0);
+    const yDeckWall = yDeckUnder(-halfSpan);
 
     const ridgeW = rafterW;
     const ridgeStopX = cfg.includeRafters
-      ? Math.min(ridgeW / 2, Math.max(0, halfSpan - 10))
+      ? Math.min(ridgeW / 2, Math.max(0, halfSpan - seatW - 10))
       : 0;
-    const ridgeBotY = baseY + (halfSpan - ridgeStopX) * Math.tan(pitchRad);
-    const ridgeBoardH = rafterH / Math.cos(pitchRad);
+    const ridgeBotY = yRafterUnder(-ridgeStopX);
+    const ridgeTopY = yDeckUnder(-ridgeStopX);
+    const ridgeBoardH = rafterH / cosP;
     const ridgeBoardY = ridgeBotY + ridgeBoardH / 2;
 
-    // 1. Optional gable infills (notched flat under ridge board when rafters are enabled -> 0.0 mm collision)
+    // 1. Optional sealed gable infills (rise flush to roof deck underside with 3-sided ridge notch -> 0.0 mm gap & collision)
     if (cfg.includeGables) {
       const gableZ = Math.max(0, run / 2 - gableT / 2);
-      const gableH = cfg.includeRafters
-        ? Math.max(12, ridgeBotY - baseY)
-        : ridgeRise;
-      const gablePoly: [number, number][] = cfg.includeRafters
-        ? [
-            [r1(-halfSpan), r1(-gableH / 2)],
-            [r1(halfSpan), r1(-gableH / 2)],
-            [r1(ridgeStopX), r1(gableH / 2)],
-            [r1(-ridgeStopX), r1(gableH / 2)],
-          ]
-        : [
-            [r1(-halfSpan), r1(-gableH / 2)],
-            [r1(halfSpan), r1(-gableH / 2)],
-            [0, r1(gableH / 2)],
-          ];
+      const gableSpec = buildSealedGableSpec({
+        halfSpan,
+        baseY,
+        yDeckWall,
+        ridgeStopX,
+        ridgeBotY,
+        ridgeTopY,
+        includeRafters: cfg.includeRafters,
+      });
       pushPart(
         'rg',
         'Szczyt dachu #1',
         'custom',
-        span,
-        gableH,
+        gableSpec.width,
+        gableSpec.height,
         gableT,
-        [0, baseY + gableH / 2, gableZ],
+        [0, gableSpec.centerY, gableZ],
         [0, 0, 0],
         cfg.gableMaterial,
-        { customPolygon: gablePoly }
+        { customPolygon: gableSpec.customPolygon }
       );
       pushPart(
         'rg',
         'Szczyt dachu #2',
         'custom',
-        span,
-        gableH,
+        gableSpec.width,
+        gableSpec.height,
         gableT,
-        [0, baseY + gableH / 2, -gableZ],
+        [0, gableSpec.centerY, -gableZ],
         [0, 0, 0],
         cfg.gableMaterial,
-        { customPolygon: gablePoly }
+        { customPolygon: gableSpec.customPolygon }
       );
     }
 
-    // 2. Optional rafters + ridge board (exact plumb cuts, inset cleanly inside gable panels + barge rafters)
+    // 2. Optional rafters + ridge board + inter-rafter eave blocking + fascia + gable lookouts
     if (cfg.includeRafters) {
       pushPart(
         'rk',
@@ -1290,14 +1765,40 @@ export function buildStandaloneRoof(
         cfg.rafterMaterial
       );
 
-      const rafterRunX = halfSpan + overhangEave - ridgeStopX;
-      const rafterLen = rafterRunX / Math.cos(pitchRad) + rafterH * Math.tan(pitchRad);
-      const leftRafterX = -(halfSpan + overhangEave + ridgeStopX) / 2;
-      const leftRafterY =
-        baseY +
-        (leftRafterX + halfSpan) * Math.tan(pitchRad) +
-        (rafterH / 2) / Math.cos(pitchRad);
+      const rafterRunX = halfSpan + overhangEave - fasciaInset - ridgeStopX;
+      const rafterLen = rafterRunX / cosP + rafterH * tanP;
+      const leftRafterX = -(halfSpan + overhangEave - fasciaInset + ridgeStopX) / 2;
+      const leftRafterY = yRafterUnder(leftRafterX) + (rafterH / 2) / cosP;
       const rightRafterX = -leftRafterX;
+
+      const leftBmSpec =
+        seatW > 2
+          ? buildBirdsmouthRafterSpec({
+              side: -1,
+              halfSpan,
+              overhangEave,
+              fasciaInset,
+              ridgeStopX,
+              baseY,
+              pitchRad,
+              rafterH,
+              seatW,
+            })
+          : null;
+      const rightBmSpec =
+        seatW > 2
+          ? buildBirdsmouthRafterSpec({
+              side: 1,
+              halfSpan,
+              overhangEave,
+              fasciaInset,
+              ridgeStopX,
+              baseY,
+              pitchRad,
+              rafterH,
+              seatW,
+            })
+          : null;
 
       const zInset = (cfg.includeGables ? gableT : 0) + rafterW / 2;
       const zMin = -run / 2 + zInset;
@@ -1315,35 +1816,110 @@ export function buildStandaloneRoof(
       }
 
       rafterZs.forEach((rz, idx) => {
-        pushPart(
-          'rr',
-          `Krokiew lewa #${idx + 1}`,
-          'profile',
-          rafterLen,
-          rafterH,
-          rafterW,
-          [leftRafterX, leftRafterY, rz],
-          [0, 0, pitchDeg],
-          cfg.rafterMaterial,
-          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'x' }
-        );
-        pushPart(
-          'rr',
-          `Krokiew prawa #${idx + 1}`,
-          'profile',
-          rafterLen,
-          rafterH,
-          rafterW,
-          [rightRafterX, leftRafterY, rz],
-          [0, 0, -pitchDeg],
-          cfg.rafterMaterial,
-          { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
-        );
+        if (leftBmSpec && rightBmSpec) {
+          pushPart(
+            'rr',
+            `Krokiew lewa #${idx + 1}`,
+            'custom',
+            leftBmSpec.width,
+            leftBmSpec.height,
+            rafterW,
+            [leftBmSpec.worldX, leftBmSpec.worldY, rz],
+            [0, 0, leftBmSpec.rotZDeg],
+            cfg.rafterMaterial,
+            { stockMode: 'linear', customPolygon: leftBmSpec.customPolygon }
+          );
+          pushPart(
+            'rr',
+            `Krokiew prawa #${idx + 1}`,
+            'custom',
+            rightBmSpec.width,
+            rightBmSpec.height,
+            rafterW,
+            [rightBmSpec.worldX, rightBmSpec.worldY, rz],
+            [0, 0, rightBmSpec.rotZDeg],
+            cfg.rafterMaterial,
+            { stockMode: 'linear', customPolygon: rightBmSpec.customPolygon }
+          );
+        } else {
+          pushPart(
+            'rr',
+            `Krokiew lewa #${idx + 1}`,
+            'profile',
+            rafterLen,
+            rafterH,
+            rafterW,
+            [leftRafterX, leftRafterY, rz],
+            [0, 0, pitchDeg],
+            cfg.rafterMaterial,
+            { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'x' }
+          );
+          pushPart(
+            'rr',
+            `Krokiew prawa #${idx + 1}`,
+            'profile',
+            rafterLen,
+            rafterH,
+            rafterW,
+            [rightRafterX, leftRafterY, rz],
+            [0, 0, -pitchDeg],
+            cfg.rafterMaterial,
+            { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+          );
+        }
       });
 
-      // Barge / fly rafters supporting gable overhang when overhangGable >= rafterW + 20
+      // Beveled inter-rafter eave blocking sealing side walls flush to roof deck underside
+      if (useEaveBlocking) {
+        const blockT = gableT;
+        const blockRise = r1(blockT * tanP);
+        const blockMinH = Math.max(22, yDeckWall - baseY);
+        const blockMaxH = r1(blockMinH + blockRise);
+        const zWallStart = -run / 2 + (cfg.includeGables ? gableT : 0);
+        const zWallEnd = run / 2 - (cfg.includeGables ? gableT : 0);
+        const bays = computeBlockingIntervals(zWallStart, zWallEnd, rafterZs, rafterW);
+        bays.forEach(([z0, z1], idx) => {
+          const bayLenZ = z1 - z0;
+          const bayZ = (z0 + z1) / 2;
+          pushPart(
+            'rb',
+            `Przewiązka okapowa L #${idx + 1}`,
+            'sloped',
+            blockT,
+            blockMaxH,
+            bayLenZ,
+            [-halfSpan + blockT / 2, baseY + blockMaxH / 2, bayZ],
+            [0, 0, 0],
+            cfg.gableMaterial,
+            { slopeTopLeft: blockRise, slopeTopRight: 0 }
+          );
+          pushPart(
+            'rb',
+            `Przewiązka okapowa P #${idx + 1}`,
+            'sloped',
+            blockT,
+            blockMaxH,
+            bayLenZ,
+            [halfSpan - blockT / 2, baseY + blockMaxH / 2, bayZ],
+            [0, 0, 0],
+            cfg.gableMaterial,
+            { slopeTopLeft: 0, slopeTopRight: blockRise }
+          );
+        });
+      }
+
+      // Barge / fly rafters + lookout purlins supporting gable overhang when overhangGable >= rafterW + 20
       if (overhangGable >= rafterW + 20) {
         const bargeZ = run / 2 + overhangGable - rafterW / 2;
+        const lookoutLenZ = overhangGable - rafterW;
+        const lookoutH = Math.max(24, Math.round(rafterH * 0.65));
+        const xMid = halfSpan * 0.5;
+        const lookoutHalfProjX = (rafterW / 2) * cosP + (lookoutH / 2) * Math.sin(pitchRad);
+        const canPlaceLookouts =
+          lookoutLenZ >= 25 &&
+          xMid - lookoutHalfProjX > ridgeStopX + 8 &&
+          xMid + lookoutHalfProjX < halfSpan + overhangEave - fasciaInset - 8;
+
         for (const [sign, label] of [
           [1, 'przód'],
           [-1, 'tył'],
@@ -1372,20 +1948,79 @@ export function buildStandaloneRoof(
             cfg.rafterMaterial,
             { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
           );
+
+          if (canPlaceLookouts) {
+            const lookoutZ = sign * (run / 2 + lookoutLenZ / 2);
+            const lookoutY = yDeckUnder(-xMid) - (lookoutH / 2) / cosP;
+            pushPart(
+              'rl',
+              `Wysięgnik okapu L (${label})`,
+              'profile',
+              rafterW,
+              lookoutH,
+              lookoutLenZ,
+              [-xMid, lookoutY, lookoutZ],
+              [0, 0, pitchDeg],
+              cfg.rafterMaterial
+            );
+            pushPart(
+              'rl',
+              `Wysięgnik okapu P (${label})`,
+              'profile',
+              rafterW,
+              lookoutH,
+              lookoutLenZ,
+              [xMid, lookoutY, lookoutZ],
+              [0, 0, -pitchDeg],
+              cfg.rafterMaterial
+            );
+          }
         }
+      }
+
+      // Beveled eave fascia boards closing rafter ends flush under roof deck
+      if (useFascia) {
+        const xFasciaOuter = halfSpan + overhangEave;
+        const xFasciaInner = xFasciaOuter - fasciaT;
+        const topOuterY = yDeckUnder(-xFasciaOuter);
+        const topInnerY = yDeckUnder(-xFasciaInner);
+        const botY = Math.min(yRafterUnder(-xFasciaInner), topOuterY - 22);
+        const fasciaRise = r1(fasciaT * tanP);
+        const fasciaH = r1(topInnerY - botY);
+        const fasciaCenterY = botY + fasciaH / 2;
+        pushPart(
+          'rf',
+          'Deska czołowa okapu L',
+          'sloped',
+          fasciaT,
+          fasciaH,
+          roofLenZ,
+          [-(xFasciaOuter - fasciaT / 2), fasciaCenterY, 0],
+          [0, 0, 0],
+          cfg.rafterMaterial,
+          { slopeTopLeft: fasciaRise, slopeTopRight: 0 }
+        );
+        pushPart(
+          'rf',
+          'Deska czołowa okapu P',
+          'sloped',
+          fasciaT,
+          fasciaH,
+          roofLenZ,
+          [xFasciaOuter - fasciaT / 2, fasciaCenterY, 0],
+          [0, 0, 0],
+          cfg.rafterMaterial,
+          { slopeTopLeft: 0, slopeTopRight: fasciaRise }
+        );
       }
     }
 
     // 3. Optional roof sheathing / covering panels (exact mitered ridge join at x = 0, 0.0 mm gap)
-    const deckBaseY = baseY + (cfg.includeRafters ? rafterH / Math.cos(pitchRad) : 0);
     if (cfg.includeDeck) {
       const deckRunX = halfSpan + overhangEave;
-      const deckLen = deckRunX / Math.cos(pitchRad) + deckT * Math.tan(pitchRad);
+      const deckLen = deckRunX / cosP + deckT * tanP;
       const leftDeckX = -deckRunX / 2;
-      const leftDeckY =
-        deckBaseY +
-        (leftDeckX + halfSpan) * Math.tan(pitchRad) +
-        (deckT / 2) / Math.cos(pitchRad);
+      const leftDeckY = yDeckUnder(leftDeckX) + (deckT / 2) / cosP;
 
       pushPart(
         'rp',
@@ -1416,13 +2051,9 @@ export function buildStandaloneRoof(
       if (cfg.includeRidgeCap) {
         const capT = 6;
         const capRunX = Math.min(90, Math.max(45, deckRunX * 0.18));
-        const capLen = capRunX / Math.cos(pitchRad) + capT * Math.tan(pitchRad);
-        const capBaseY = deckBaseY + deckT / Math.cos(pitchRad);
+        const capLen = capRunX / cosP + capT * tanP;
         const leftCapX = -capRunX / 2;
-        const leftCapY =
-          capBaseY +
-          (leftCapX + halfSpan) * Math.tan(pitchRad) +
-          (capT / 2) / Math.cos(pitchRad);
+        const leftCapY = yDeckUnder(leftCapX) + (deckT + capT / 2) / cosP;
 
         pushPart(
           'rc',
@@ -1450,16 +2081,26 @@ export function buildStandaloneRoof(
         );
       }
     }
+    void seatDrop;
   } else if (cfg.roofType === 'shed') {
     const pitchDeg = r1(pitchDegRaw);
+    const tanP = Math.tan(pitchRad);
+    const cosP = Math.cos(pitchRad);
     const totalRunZ = run + 2 * overhangEave;
     const roofW = span + 2 * overhangGable;
-    const shedRise = run * Math.tan(pitchRad);
+    const shedRise = run * tanP;
+
+    const useEaveBlocking = cfg.includeRafters && (cfg.includeEaveBlocking ?? cfg.includeGables);
+    const fasciaT = Math.min(24, Math.max(16, gableT));
+    const useFascia = cfg.includeRafters && (cfg.includeFascia ?? true) && overhangEave >= fasciaT + 25;
 
     // Low edge at z = -run/2 rests EXACTLY on baseY -> underside height at z = 0 is baseY + (run/2)*tan(p)
-    const underCenterY = baseY + (run / 2) * Math.tan(pitchRad);
+    const underCenterY = baseY + (run / 2) * tanP;
+    const yUnderZ = (z: number) => underCenterY + z * tanP;
+    const yDeckUnderZ = (z: number) => yUnderZ(z) + (cfg.includeRafters ? rafterH / cosP : 0);
 
     // 1. Optional shed infill walls (left/right triangular side wedges + high-wall infill panel)
+    let highWallTopY = baseY + (run - gableT) * tanP;
     if (cfg.includeGables && shedRise >= 20) {
       const wedgePoly: [number, number][] = [
         [r1(-run / 2), r1(-shedRise / 2)],
@@ -1493,7 +2134,8 @@ export function buildStandaloneRoof(
       );
 
       const highWallW = span - 2 * gableT;
-      const highWallH = Math.max(12, (run - gableT) * Math.tan(pitchRad));
+      const highWallH = Math.max(12, (run - gableT) * tanP);
+      highWallTopY = baseY + highWallH;
       if (highWallW >= 30 && highWallH >= 15) {
         pushPart(
           'rg',
@@ -1509,15 +2151,18 @@ export function buildStandaloneRoof(
       }
     }
 
-    // 2. Optional shed rafters (exact plumb fascia cuts at both front & back eaves)
+    // 2. Optional shed rafters + inter-rafter blocking + front/back fascia boards
     if (cfg.includeRafters) {
-      const rafterLenZ = totalRunZ / Math.cos(pitchRad) + rafterH * Math.tan(pitchRad);
-      const rafterCenterY = underCenterY + (rafterH / 2) / Math.cos(pitchRad);
+      const rafterRunZ = run + 2 * Math.max(0, overhangEave - (useFascia ? fasciaT : 0));
+      const rafterLenZ = rafterRunZ / cosP + rafterH * tanP;
+      const rafterCenterY = underCenterY + (rafterH / 2) / cosP;
       const usableSpan = Math.max(0, span - rafterW);
       const rafterCount = Math.max(2, Math.ceil(usableSpan / spacing) + 1);
+      const rafterXs: number[] = [];
       for (let i = 0; i < rafterCount; i++) {
         const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
         const rx = -span / 2 + rafterW / 2 + t * usableSpan;
+        rafterXs.push(rx);
         pushPart(
           'rr',
           `Krokiew dachowa #${i + 1}`,
@@ -1530,6 +2175,50 @@ export function buildStandaloneRoof(
           cfg.rafterMaterial,
           { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
         );
+      }
+
+      // Beveled inter-rafter eave blocking above high and low walls
+      if (useEaveBlocking) {
+        const blockT = gableT;
+        const blockRise = r1(blockT * tanP);
+        const xMargin = cfg.includeGables ? gableT : 0;
+        const bays = computeBlockingIntervals(-span / 2 + xMargin, span / 2 - xMargin, rafterXs, rafterW);
+        bays.forEach(([x0, x1], idx) => {
+          const bayW = x1 - x0;
+          const bayX = (x0 + x1) / 2;
+          // Low wall blocking at z = -run/2 + blockT/2
+          const lowMaxH = r1(yDeckUnderZ(-run / 2 + blockT) - baseY);
+          if (lowMaxH > blockRise + 18) {
+            pushPart(
+              'rb',
+              `Przewiązka okapowa niska #${idx + 1}`,
+              'sloped',
+              blockT,
+              lowMaxH,
+              bayW,
+              [bayX, baseY + lowMaxH / 2, -run / 2 + blockT / 2],
+              [0, 90, 0],
+              cfg.gableMaterial,
+              { slopeTopLeft: 0, slopeTopRight: blockRise }
+            );
+          }
+          // High wall blocking at z = +run/2 - blockT/2 sitting on top of Nadstawka wysokiej ściany
+          const highMaxH = r1(yDeckUnderZ(run / 2) - highWallTopY);
+          if (highMaxH > blockRise + 18) {
+            pushPart(
+              'rb',
+              `Przewiązka okapowa wysoka #${idx + 1}`,
+              'sloped',
+              blockT,
+              highMaxH,
+              bayW,
+              [bayX, highWallTopY + highMaxH / 2, run / 2 - blockT / 2],
+              [0, 90, 0],
+              cfg.gableMaterial,
+              { slopeTopLeft: 0, slopeTopRight: blockRise }
+            );
+          }
+        });
       }
 
       // Optional barge rafters supporting side overhangs
@@ -1553,13 +2242,56 @@ export function buildStandaloneRoof(
           );
         }
       }
+
+      // Front & back beveled fascia boards closing rafter ends
+      if (useFascia) {
+        const fasciaRise = r1(fasciaT * tanP);
+        // Low (back) fascia
+        const zLowOuter = -(run / 2 + overhangEave);
+        const zLowInner = zLowOuter + fasciaT;
+        const lowTopOuter = yDeckUnderZ(zLowOuter);
+        const lowTopInner = yDeckUnderZ(zLowInner);
+        const lowBot = Math.min(yUnderZ(zLowInner), lowTopOuter - 22);
+        const lowFasciaH = r1(lowTopInner - lowBot);
+        pushPart(
+          'rf',
+          'Deska czołowa okapu niska',
+          'sloped',
+          fasciaT,
+          lowFasciaH,
+          roofW,
+          [0, lowBot + lowFasciaH / 2, zLowOuter + fasciaT / 2],
+          [0, 90, 0],
+          cfg.rafterMaterial,
+          { slopeTopLeft: 0, slopeTopRight: fasciaRise }
+        );
+        // High (front) fascia
+        const zHighOuter = run / 2 + overhangEave;
+        const zHighInner = zHighOuter - fasciaT;
+        const highTopOuter = yDeckUnderZ(zHighOuter);
+        const highTopInner = yDeckUnderZ(zHighInner);
+        const highBot = Math.min(yUnderZ(zHighInner), highTopInner - 22);
+        const highFasciaH = r1(highTopOuter - highBot);
+        pushPart(
+          'rf',
+          'Deska czołowa okapu wysoka',
+          'sloped',
+          fasciaT,
+          highFasciaH,
+          roofW,
+          [0, highBot + highFasciaH / 2, zHighOuter - fasciaT / 2],
+          [0, 90, 0],
+          cfg.rafterMaterial,
+          { slopeTopLeft: 0, slopeTopRight: fasciaRise }
+        );
+      }
     }
 
     // 3. Optional shed roof sheathing (exact plumb cuts aligned with rafters)
     if (cfg.includeDeck) {
-      const deckLenZ = totalRunZ / Math.cos(pitchRad) + deckT * Math.tan(pitchRad);
+      const deckLenZ = totalRunZ / cosP + deckT * tanP;
       const deckCenterY =
-        underCenterY + ((cfg.includeRafters ? rafterH : 0) + deckT / 2) / Math.cos(pitchRad);
+        underCenterY + ((cfg.includeRafters ? rafterH : 0) + deckT / 2) / cosP;
       pushPart(
         'rp',
         'Połać dachu (jednospadowy)',
@@ -1920,7 +2652,10 @@ function extractRoofUndersidePlane(roof: FurniturePart): RoofUndersidePlane | nu
   // For flat/sloped roof panels, the thin axis is the true face normal.
   // For rafters/beams (where height > width, e.g. 50×100×1200), exclude the longest beam axis
   // and select the cross-section axis whose world direction is most vertical!
-  const isThinPanel = roof.kind !== 'profile' && sortedByDim[0].dim <= sortedByDim[1].dim * 0.45;
+  const isThinPanel =
+    roof.kind !== 'profile' &&
+    roof.stockMode !== 'linear' &&
+    sortedByDim[0].dim <= sortedByDim[1].dim * 0.45;
   if (!isThinPanel) {
     const crossSectionAxes = sortedByDim.slice(0, 2);
     chosen =

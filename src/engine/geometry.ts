@@ -1323,10 +1323,19 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     // Detect acute corners (< 35 deg) where ExtrudeGeometry miter bevel would spike/self-intersect,
     // and disable radial bevel when CSG customHoles exist so hole dimensions stay exact to 0.00 mm.
     let minCornerDeg = 180;
+    let hasConcaveCorner = false;
     for (let i = 0; i < pts.length; i++) {
       const pPrev = pts[(i - 1 + pts.length) % pts.length];
       const pCurr = pts[i];
       const pNext = pts[(i + 1) % pts.length];
+      const e1x = pCurr[0] - pPrev[0];
+      const e1y = pCurr[1] - pPrev[1];
+      const e2x = pNext[0] - pCurr[0];
+      const e2y = pNext[1] - pCurr[1];
+      const cross = e1x * e2y - e1y * e2x;
+      if (cross < -1e-4) {
+        hasConcaveCorner = true;
+      }
       const v1x = pPrev[0] - pCurr[0];
       const v1y = pPrev[1] - pCurr[1];
       const v2x = pNext[0] - pCurr[0];
@@ -1340,7 +1349,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
       }
     }
     const hasCustomHoles = Boolean(part.customHoles && part.customHoles.length > 0);
-    const disableBevel = hasCustomHoles || minCornerDeg < 35;
+    const disableBevel = hasCustomHoles || minCornerDeg < 35 || hasConcaveCorner;
 
     const bevel = disableBevel ? 0 : Math.min(0.0012, w * 0.04, h * 0.04, d * 0.12);
     const innerD = disableBevel ? d : Math.max(0.002, d - bevel * 2);
@@ -1399,9 +1408,10 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
 
     geo.translate(0, 0, -innerD / 2);
     geo.computeVertexNormals();
-    // Custom polygons are always extruded along Z: front/back = face (0), all perimeter cuts = edge (1)
-    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'z', part.id);
-    assignFaceEdgeGroups(geo, [w, h, d], 'z');
+    // Custom polygons are extruded along Z; linear-stock custom parts (e.g. bird's-mouth rafters) use solid wood UVs
+    const isLinearTimber = part.stockMode === 'linear';
+    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'z', part.id, isLinearTimber);
+    assignFaceEdgeGroups(geo, [w, h, d], 'z', isLinearTimber);
     return geo;
   }
 
