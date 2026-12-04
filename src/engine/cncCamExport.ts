@@ -4,12 +4,69 @@ import {
 } from '../types/furniture';
 import {
   extractBoardDrillingMap,
+  getBoardCustomHoles2D,
   getBoardOutline2D,
   getDadoGrooveLine2D,
   getLedGrooveLine2D,
   type BoardDrillingMap,
 } from './documentation';
+import { getCutoutOutlinePointsMm } from './geometry';
+import { offsetPolygonOutward2D } from './carpentry';
 import { isMaterialGrainDirectional, type CarpentryCutSpec } from './nesting';
+
+function ringSignedArea2(pts: [number, number][]): number {
+  let s = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    s += x1 * y2 - x2 * y1;
+  }
+  return s;
+}
+
+function cleanClosedRing(pts: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [x, y] of pts) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(x - prev[0], y - prev[1]) > 0.05) {
+      out.push([x, y]);
+    }
+  }
+  if (out.length > 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 0.05) {
+      out.pop();
+    }
+  }
+  return out;
+}
+
+/** Ensures clockwise winding (negative signed area in XY) so right-hand compensation (CRC=2 / WRKR) cuts INSIDE a hole. */
+function ensureRingCW(pts: [number, number][]): [number, number][] {
+  const clean = cleanClosedRing(pts);
+  if (clean.length < 3) return clean;
+  return ringSignedArea2(clean) > 0 ? [...clean].reverse() : clean;
+}
+
+/** Ensures counter-clockwise winding (positive signed area in XY) so right-hand compensation (CRC=2 / WRKR) cuts OUTSIDE a part perimeter. */
+function ensureRingCCW(pts: [number, number][]): [number, number][] {
+  const clean = cleanClosedRing(pts);
+  if (clean.length < 3) return clean;
+  return ringSignedArea2(clean) < 0 ? [...clean].reverse() : clean;
+}
+
+/** Offsets a closed 2D ring by deltaMm (+outward, -inward) with safe fallback if the pocket is smaller than the tool diameter. */
+function safeOffsetCncRing(pts: [number, number][], deltaMm: number): [number, number][] {
+  const ccw = ensureRingCCW(pts);
+  if (ccw.length < 3 || Math.abs(deltaMm) < 1e-4) return ccw;
+  const off = cleanClosedRing(offsetPolygonOutward2D(ccw, deltaMm));
+  if (off.length >= 3 && Math.abs(ringSignedArea2(off)) > 2) {
+    return off;
+  }
+  return ccw;
+}
 
 export type CncMachineFormat = 'mpr' | 'cix' | 'nc';
 export type SawOptimizerFormat = 'rozkroj_pl' | 'cutlist_optimizer' | 'opticut';
@@ -182,6 +239,78 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
   lines.push('AY="0"');
   lines.push('');
 
+  // Collect WoodWOP contour definitions (]1, ]2, ...) & matching <105 \Konturfraesen\ macros
+  const contourDefLines: string[] = [];
+  const contourOpLines: string[] = [];
+  let contourIdx = 1;
+
+  const registerWoodWopContour = (
+    rawPts: [number, number][],
+    side: 'inside' | 'outside',
+    comment: string
+  ) => {
+    // Inside cutout -> CW with WRKR (tool right of travel = inside hole)
+    // Outside outline -> CCW with WRKR (tool right of travel = outside part)
+    const ring = side === 'inside' ? ensureRingCW(rawPts) : ensureRingCCW(rawPts);
+    if (ring.length < 3) return;
+    const cid = contourIdx++;
+    contourDefLines.push(`]${cid}`);
+    contourDefLines.push('$E0');
+    contourDefLines.push('KP');
+    contourDefLines.push(`X=${fmt(ring[0][0])}`);
+    contourDefLines.push(`Y=${fmt(ring[0][1])}`);
+    contourDefLines.push('Z=0.0');
+    contourDefLines.push('KO=00');
+    for (let i = 1; i <= ring.length; i++) {
+      const [px, py] = ring[i % ring.length];
+      contourDefLines.push(`$E${i}`);
+      contourDefLines.push('KL');
+      contourDefLines.push(`X=${fmt(px)}`);
+      contourDefLines.push(`Y=${fmt(py)}`);
+    }
+    contourDefLines.push('');
+
+    contourOpLines.push('<105 \\Konturfraesen\\');
+    contourOpLines.push(`EA="${cid}:0"`);
+    contourOpLines.push(`EE="${cid}:${ring.length}"`);
+    contourOpLines.push('MDA="TAN"');
+    contourOpLines.push('STUFEN="0"');
+    contourOpLines.push('RK="WRKR"');
+    contourOpLines.push('T_="101"');
+    contourOpLines.push(`TI="${fmt(D + 1)}"`);
+    contourOpLines.push('XY="100"');
+    contourOpLines.push(`KM="${comment.replace(/"/g, '')}"`);
+    contourOpLines.push('');
+  };
+
+  // Pre-register arch/oval cutouts, CSG customHoles, and sloped/custom outer contours
+  for (const c of map.cutouts) {
+    if (c.shape === 'arch' || c.shape === 'oval') {
+      const cPts = getCutoutOutlinePointsMm(c, L, B, 24).map(
+        ([px, py]): [number, number] => [L / 2 + px, B / 2 + py]
+      );
+      registerWoodWopContour(
+        cPts,
+        'inside',
+        `Kontur wyciecia: ${c.label || (c.shape === 'arch' ? 'Luk' : 'Owal')}`
+      );
+    }
+  }
+  const csgHolesMpr = getBoardCustomHoles2D(map.part, L, B);
+  csgHolesMpr.forEach((ring, idx) => {
+    registerWoodWopContour(ring, 'inside', `Otwor wewnetrzny CSG #${idx + 1}`);
+  });
+  if (map.part.kind === 'sloped' || map.part.kind === 'custom') {
+    const outerPoly = getBoardOutline2D(map.part, L, B);
+    if (outerPoly.length >= 3) {
+      registerWoodWopContour(outerPoly, 'outside', 'Kontur zewnetrzny skos / ksztalt 2D');
+    }
+  }
+
+  if (contourDefLines.length > 0) {
+    lines.push(...contourDefLines);
+  }
+
   // Vertical & Horizontal drillings
   for (const h of map.holes) {
     if (h.face === 'Krawędź') {
@@ -263,8 +392,9 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
     lines.push('');
   }
 
-  // Internal cutouts (<112 \Tasche\ pocket / through cutout)
+  // Simple rectangular & circular cutouts (<112 \Tasche\ pocket / through cutout)
   for (const c of map.cutouts) {
+    if (c.shape === 'arch' || c.shape === 'oval') continue;
     const cx = L / 2 + c.xMm;
     const cy = B / 2 + c.yMm;
     const cw = c.shape === 'circle' ? c.diameterMm ?? c.widthMm : c.widthMm;
@@ -281,6 +411,10 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
     lines.push('T_="101"');
     lines.push(`KM="Wyciecie: ${(c.label || (c.shape === 'circle' ? 'Otwor okragly' : 'Prostokat')).replace(/"/g, '')}"`);
     lines.push('');
+  }
+
+  if (contourOpLines.length > 0) {
+    lines.push(...contourOpLines);
   }
 
   lines.push('!');
@@ -386,7 +520,7 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
     lines.push('');
   }
 
-  // Internal cutouts via GEO + ROUT
+  // Internal cutouts via GEO + ROUT (strictly CW so CRC=2 right-hand compensation cuts strictly INSIDE)
   for (const c of map.cutouts) {
     const geoId = `CUT_${opIdx++}`;
     const cx = L / 2 + c.xMm;
@@ -408,20 +542,43 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
       lines.push(`  PARAM,NAME=R,VALUE=${fmt(r)}`);
       lines.push('  PARAM,NAME=DIR,VALUE=dirCW');
       lines.push('END MACRO');
+    } else if (c.shape === 'arch' || c.shape === 'oval') {
+      const cPts = ensureRingCW(
+        getCutoutOutlinePointsMm(c, L, B, 24).map(([px, py]): [number, number] => [
+          L / 2 + px,
+          B / 2 + py,
+        ])
+      );
+      if (cPts.length >= 3) {
+        lines.push('BEGIN MACRO');
+        lines.push('  NAME=START_POINT');
+        lines.push(`  PARAM,NAME=X,VALUE=${fmt(cPts[0][0])}`);
+        lines.push(`  PARAM,NAME=Y,VALUE=${fmt(cPts[0][1])}`);
+        lines.push('END MACRO');
+        for (let i = 1; i <= cPts.length; i++) {
+          const [px, py] = cPts[i % cPts.length];
+          lines.push('BEGIN MACRO');
+          lines.push('  NAME=LINE_EP');
+          lines.push(`  PARAM,NAME=XE,VALUE=${fmt(px)}`);
+          lines.push(`  PARAM,NAME=YE,VALUE=${fmt(py)}`);
+          lines.push('END MACRO');
+        }
+      }
     } else {
       const x0 = cx - c.widthMm / 2;
       const y0 = cy - c.heightMm / 2;
       const x1 = cx + c.widthMm / 2;
       const y1 = cy + c.heightMm / 2;
+      // Strictly CW order: (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0) -> (x0,y0) so CRC=2 cuts INSIDE
       lines.push('BEGIN MACRO');
       lines.push('  NAME=START_POINT');
       lines.push(`  PARAM,NAME=X,VALUE=${fmt(x0)}`);
       lines.push(`  PARAM,NAME=Y,VALUE=${fmt(y0)}`);
       lines.push('END MACRO');
       for (const [tx, ty] of [
-        [x1, y0],
-        [x1, y1],
         [x0, y1],
+        [x1, y1],
+        [x1, y0],
         [x0, y0],
       ]) {
         lines.push('BEGIN MACRO');
@@ -446,6 +603,90 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
     lines.push('  PARAM,NAME=THR,VALUE=YES');
     lines.push('END MACRO');
     lines.push('');
+  }
+
+  // Interior CSG polygon holes (customHoles) via GEO + ROUT (strictly CW for CRC=2 inside)
+  const csgHolesBiesse = getBoardCustomHoles2D(map.part, L, B);
+  for (const rawRing of csgHolesBiesse) {
+    const ring = ensureRingCW(rawRing);
+    if (ring.length < 3) continue;
+    const geoId = `HOLE_${opIdx++}`;
+    lines.push('BEGIN MACRO');
+    lines.push('  NAME=GEO');
+    lines.push(`  PARAM,NAME=ID,VALUE="${geoId}"`);
+    lines.push('  PARAM,NAME=SIDE,VALUE=0');
+    lines.push('  PARAM,NAME=CRN,VALUE="1"');
+    lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
+    lines.push('END MACRO');
+    lines.push('BEGIN MACRO');
+    lines.push('  NAME=START_POINT');
+    lines.push(`  PARAM,NAME=X,VALUE=${fmt(ring[0][0])}`);
+    lines.push(`  PARAM,NAME=Y,VALUE=${fmt(ring[0][1])}`);
+    lines.push('END MACRO');
+    for (let i = 1; i <= ring.length; i++) {
+      const [px, py] = ring[i % ring.length];
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=LINE_EP');
+      lines.push(`  PARAM,NAME=XE,VALUE=${fmt(px)}`);
+      lines.push(`  PARAM,NAME=YE,VALUE=${fmt(py)}`);
+      lines.push('END MACRO');
+    }
+    lines.push('BEGIN MACRO');
+    lines.push('  NAME=ENDPATH');
+    lines.push('END MACRO');
+    lines.push('BEGIN MACRO');
+    lines.push('  NAME=ROUT');
+    lines.push(`  PARAM,NAME=ID,VALUE="ROUT_${opIdx++}"`);
+    lines.push(`  PARAM,NAME=GID,VALUE="${geoId}"`);
+    lines.push('  PARAM,NAME=SIDE,VALUE=0');
+    lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
+    lines.push('  PARAM,NAME=CRC,VALUE=2');
+    lines.push('  PARAM,NAME=DIA,VALUE=8');
+    lines.push('  PARAM,NAME=THR,VALUE=YES');
+    lines.push('END MACRO');
+    lines.push('');
+  }
+
+  // Outer perimeter contour for sloped / custom panels (strictly CCW so CRC=2 cuts OUTSIDE the panel)
+  if (map.part.kind === 'sloped' || map.part.kind === 'custom') {
+    const outerRing = ensureRingCCW(getBoardOutline2D(map.part, L, B));
+    if (outerRing.length >= 3) {
+      const geoId = `OUTER_${opIdx++}`;
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=GEO');
+      lines.push(`  PARAM,NAME=ID,VALUE="${geoId}"`);
+      lines.push('  PARAM,NAME=SIDE,VALUE=0');
+      lines.push('  PARAM,NAME=CRN,VALUE="1"');
+      lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
+      lines.push('END MACRO');
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=START_POINT');
+      lines.push(`  PARAM,NAME=X,VALUE=${fmt(outerRing[0][0])}`);
+      lines.push(`  PARAM,NAME=Y,VALUE=${fmt(outerRing[0][1])}`);
+      lines.push('END MACRO');
+      for (let i = 1; i <= outerRing.length; i++) {
+        const [px, py] = outerRing[i % outerRing.length];
+        lines.push('BEGIN MACRO');
+        lines.push('  NAME=LINE_EP');
+        lines.push(`  PARAM,NAME=XE,VALUE=${fmt(px)}`);
+        lines.push(`  PARAM,NAME=YE,VALUE=${fmt(py)}`);
+        lines.push('END MACRO');
+      }
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=ENDPATH');
+      lines.push('END MACRO');
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=ROUT');
+      lines.push(`  PARAM,NAME=ID,VALUE="ROUT_${opIdx++}"`);
+      lines.push(`  PARAM,NAME=GID,VALUE="${geoId}"`);
+      lines.push('  PARAM,NAME=SIDE,VALUE=0');
+      lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
+      lines.push('  PARAM,NAME=CRC,VALUE=2');
+      lines.push('  PARAM,NAME=DIA,VALUE=8');
+      lines.push('  PARAM,NAME=THR,VALUE=YES');
+      lines.push('END MACRO');
+      lines.push('');
+    }
   }
 
   return lines.join('\r\n');
@@ -547,57 +788,97 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
       emitSlot(led.x1, led.y1, led.x2, led.y2, led.depthMm, `FREZ PROFIL LED ${led.widthMm}x${led.depthMm} mm`);
     }
 
+    const toolRadiusMm = 3; // Ø6 mm endmill centerline offset (G40 active)
+    const emitRampedClosedLoop = (
+      ring: [number, number][],
+      cutDepth: number,
+      passes: number,
+      feedMmMin: number
+    ) => {
+      if (ring.length < 3) return;
+      lines.push(`G00 X${fmt(ring[0][0])} Y${fmt(ring[0][1])}`);
+      lines.push(`G00 Z${fmt(retractZ)}`);
+      lines.push('G01 Z1 F1200');
+      for (let p = 1; p <= passes; p++) {
+        const z = -(cutDepth * p) / passes;
+        // Ramp smoothly down along first edge ring[0] -> ring[1] instead of stationary vertical plunge
+        lines.push(`G01 X${fmt(ring[1][0])} Y${fmt(ring[1][1])} Z${fmt(z)} F900`);
+        for (let i = 2; i <= ring.length; i++) {
+          const [px, py] = ring[i % ring.length];
+          lines.push(`G01 X${fmt(px)} Y${fmt(py)} F${feedMmMin}`);
+        }
+        // Finish-pass over the ramp segment ring[0] -> ring[1] at full pass depth z
+        lines.push(`G01 X${fmt(ring[1][0])} Y${fmt(ring[1][1])} F${feedMmMin}`);
+        // Return cleanly to ring[0] only on intermediate passes if needed; loop closes cleanly via ramp
+        if (p < passes) {
+          lines.push(`G01 X${fmt(ring[0][0])} Y${fmt(ring[0][1])} F${feedMmMin}`);
+        }
+      }
+    };
+
     for (const c of map.cutouts) {
       const cx = L / 2 + c.xMm;
       const cy = B / 2 + c.yMm;
       const cutDepth = D + 0.8;
       const passes = Math.max(2, Math.ceil(cutDepth / 6));
-      lines.push(`(WYCIECIE WEWNETRZNE: ${(c.label || c.shape).replace(/[()]/g, '')})`);
+      lines.push(`(WYCIECIE WEWNETRZNE [KOMPENSACJA -R${toolRadiusMm}mm]: ${(c.label || c.shape).replace(/[()]/g, '')})`);
       if (c.shape === 'circle') {
-        const r = Math.max(3, (c.diameterMm ?? c.widthMm) / 2 - 3);
+        const r = Math.max(0.5, (c.diameterMm ?? c.widthMm) / 2 - toolRadiusMm);
         lines.push(`G00 X${fmt(cx + r)} Y${fmt(cy)}`);
         lines.push(`G00 Z${fmt(retractZ)}`);
+        lines.push('G01 Z1 F1200');
         for (let p = 1; p <= passes; p++) {
           const z = -(cutDepth * p) / passes;
-          lines.push(`G01 Z${fmt(z)} F800`);
+          // Helical ramp entry around full circle, followed by flat cleanup pass at z
+          lines.push(`G02 X${fmt(cx + r)} Y${fmt(cy)} Z${fmt(z)} I${fmt(-r)} J0 F1400`);
           lines.push(`G02 X${fmt(cx + r)} Y${fmt(cy)} I${fmt(-r)} J0 F2000`);
         }
+      } else if (c.shape === 'arch' || c.shape === 'oval') {
+        const rawPts = getCutoutOutlinePointsMm(c, L, B, 24).map(
+          ([px, py]): [number, number] => [L / 2 + px, B / 2 + py]
+        );
+        const compensated = ensureRingCW(safeOffsetCncRing(rawPts, -toolRadiusMm));
+        emitRampedClosedLoop(compensated, cutDepth, passes, 2200);
       } else {
-        const x0 = cx - c.widthMm / 2 + 3;
-        const y0 = cy - c.heightMm / 2 + 3;
-        const x1 = cx + c.widthMm / 2 - 3;
-        const y1 = cy + c.heightMm / 2 - 3;
-        lines.push(`G00 X${fmt(x0)} Y${fmt(y0)}`);
-        lines.push(`G00 Z${fmt(retractZ)}`);
-        for (let p = 1; p <= passes; p++) {
-          const z = -(cutDepth * p) / passes;
-          lines.push(`G01 Z${fmt(z)} F800`);
-          lines.push(`G01 X${fmt(x1)} Y${fmt(y0)} F2200`);
-          lines.push(`G01 X${fmt(x1)} Y${fmt(y1)}`);
-          lines.push(`G01 X${fmt(x0)} Y${fmt(y1)}`);
-          lines.push(`G01 X${fmt(x0)} Y${fmt(y0)}`);
-        }
+        const halfW = Math.max(0.5, c.widthMm / 2 - toolRadiusMm);
+        const halfH = Math.max(0.5, c.heightMm / 2 - toolRadiusMm);
+        const x0 = cx - halfW;
+        const y0 = cy - halfH;
+        const x1 = cx + halfW;
+        const y1 = cy + halfH;
+        const rectCw: [number, number][] = [
+          [x0, y0],
+          [x0, y1],
+          [x1, y1],
+          [x1, y0],
+        ];
+        emitRampedClosedLoop(rectCw, cutDepth, passes, 2200);
       }
       lines.push(`G00 Z${fmt(safeZ)}`);
     }
 
-    // Sloped or custom 2D contour outline
+    // Interior CSG polygon holes (customHoles) with inward -R tool-radius compensation
+    const csgHolesIso = getBoardCustomHoles2D(map.part, L, B);
+    for (let hi = 0; hi < csgHolesIso.length; hi++) {
+      const ring = csgHolesIso[hi];
+      if (ring.length < 3) continue;
+      const cutDepth = D + 0.8;
+      const passes = Math.max(2, Math.ceil(cutDepth / 6));
+      const compensatedHole = ensureRingCW(safeOffsetCncRing(ring, -toolRadiusMm));
+      lines.push(`(OTWOR WEWNETRZNY CSG #${hi + 1} [KOMPENSACJA -R${toolRadiusMm}mm])`);
+      emitRampedClosedLoop(compensatedHole, cutDepth, passes, 2200);
+      lines.push(`G00 Z${fmt(safeZ)}`);
+    }
+
+    // Sloped or custom 2D outer contour with outward +R tool-radius compensation
     if (map.part.kind === 'sloped' || map.part.kind === 'custom') {
       const poly = getBoardOutline2D(map.part, L, B);
       if (poly.length >= 3) {
         const cutDepth = D + 0.8;
         const passes = Math.max(2, Math.ceil(cutDepth / 6));
-        lines.push(`(KONTUR ZEWNETRZNY SKOS / KSZTALT 2D)`);
-        lines.push(`G00 X${fmt(poly[0][0])} Y${fmt(poly[0][1])}`);
-        lines.push(`G00 Z${fmt(retractZ)}`);
-        for (let p = 1; p <= passes; p++) {
-          const z = -(cutDepth * p) / passes;
-          lines.push(`G01 Z${fmt(z)} F800`);
-          for (let i = 1; i < poly.length; i++) {
-            lines.push(`G01 X${fmt(poly[i][0])} Y${fmt(poly[i][1])} F2400`);
-          }
-          lines.push(`G01 X${fmt(poly[0][0])} Y${fmt(poly[0][1])}`);
-        }
+        const compensatedOuter = ensureRingCCW(safeOffsetCncRing(poly, +toolRadiusMm));
+        lines.push(`(KONTUR ZEWNETRZNY SKOS / KSZTALT 2D [KOMPENSACJA +R${toolRadiusMm}mm])`);
+        emitRampedClosedLoop(compensatedOuter, cutDepth, passes, 2400);
         lines.push(`G00 Z${fmt(safeZ)}`);
       }
     }

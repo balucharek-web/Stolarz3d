@@ -583,8 +583,12 @@ export function sanitizeImportedProject(
       slopeTopRight: p.slopeTopRight !== undefined ? toFiniteNumber(p.slopeTopRight, 0, 0, height - 10) : undefined,
       slopeBottomLeft: p.slopeBottomLeft !== undefined ? toFiniteNumber(p.slopeBottomLeft, 0, 0, height - 10) : undefined,
       slopeBottomRight: p.slopeBottomRight !== undefined ? toFiniteNumber(p.slopeBottomRight, 0, 0, height - 10) : undefined,
-      beamCutStartDeg: p.beamCutStartDeg !== undefined ? toFiniteNumber(p.beamCutStartDeg, 0, -45, 45) : undefined,
-      beamCutEndDeg: p.beamCutEndDeg !== undefined ? toFiniteNumber(p.beamCutEndDeg, 0, -45, 45) : undefined,
+      beamCutStartDeg: p.beamCutStartDeg !== undefined ? toFiniteNumber(p.beamCutStartDeg, 0, -60, 60) : undefined,
+      beamCutEndDeg: p.beamCutEndDeg !== undefined ? toFiniteNumber(p.beamCutEndDeg, 0, -60, 60) : undefined,
+      beamCutAxis:
+        p.beamCutAxis === 'x' || p.beamCutAxis === 'y' || p.beamCutAxis === 'z'
+          ? p.beamCutAxis
+          : undefined,
       handleSide,
       handleStyle:
         typeof p.handleStyle === 'string' && VALID_HANDLE_STYLES.has(p.handleStyle as HandleStyle)

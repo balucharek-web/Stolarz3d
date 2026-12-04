@@ -16,6 +16,7 @@ import {
   getPartWorldBox,
 } from './carpentry';
 import {
+  buildArchBeamPolygon2D,
   getCutoutOutlinePointsMm,
   getPanelOuterPolygonWithCutoutsMm,
   getProjectDimensionsMm,
@@ -122,7 +123,20 @@ export function getBoardOutline2D(
   faceW: number,
   faceH: number
 ): [number, number][] {
-  if (part.kind === 'custom' && part.customPolygon && part.customPolygon.length >= 3) {
+  if (part.archBeam) {
+    const poly = buildArchBeamPolygon2D(
+      faceW,
+      faceH,
+      Math.max(10, part.archBeam.beamWidthMm),
+      part.archBeam.style,
+      32
+    );
+    return poly.map(([px, py]) => [
+      Math.round((px + faceW / 2) * 10) / 10,
+      Math.round((py + faceH / 2) * 10) / 10,
+    ]);
+  }
+  if (part.customPolygon && part.customPolygon.length >= 3) {
     const pts = part.customPolygon;
     let minX = Infinity,
       maxX = -Infinity,
@@ -171,6 +185,45 @@ export function getBoardOutline2D(
     [faceW, faceH],
     [0, faceH],
   ];
+}
+
+/**
+ * Returns interior CSG polygon hole rings mapped into bottom-left board coordinates
+ * (X in [0, faceW], Y in [0, faceH]) matching `getBoardOutline2D`.
+ */
+export function getBoardCustomHoles2D(
+  part: FurniturePart,
+  faceW: number,
+  faceH: number
+): [number, number][][] {
+  if (
+    !part.customPolygon ||
+    part.customPolygon.length < 3 ||
+    !part.customHoles ||
+    part.customHoles.length === 0
+  ) {
+    return [];
+  }
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity;
+  for (const [px, py] of part.customPolygon) {
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  const rawW = Math.max(1, maxX - minX);
+  const rawH = Math.max(1, maxY - minY);
+  return part.customHoles
+    .filter((ring) => ring.length >= 3)
+    .map((ring) =>
+      ring.map(([hx, hy]) => [
+        Math.round(((hx - minX) / rawW) * faceW * 10) / 10,
+        Math.round(((hy - minY) / rawH) * faceH * 10) / 10,
+      ])
+    );
 }
 
 /**
@@ -844,6 +897,16 @@ export function generateProjectDxf(
       }
     }
 
+    // 2b. Interior CSG polygon holes (customHoles) on layer CUTOUT
+    const customHoleRings = getBoardCustomHoles2D(part, w, h);
+    for (const ring of customHoleRings) {
+      for (let i = 0; i < ring.length; i++) {
+        const [x1, y1] = ring[i];
+        const [x2, y2] = ring[(i + 1) % ring.length];
+        addLine('CUTOUT', ox + x1, oy + y1, ox + x2, oy + y2);
+      }
+    }
+
     // 3. Drill holes on layer DRILL
     for (const hole of map.holes) {
       addCircle('DRILL', ox + hole.xMm, oy + hole.yMm, Math.max(1.5, hole.diameterMm / 2));
@@ -882,6 +945,21 @@ function getPartLocalVertices3D(part: FurniturePart): THREE.Vector3[] {
   const hw = part.width / 2;
   const hh = part.height / 2;
   const hd = part.depth / 2;
+
+  if (part.kind === 'custom' && part.archBeam) {
+    const poly = buildArchBeamPolygon2D(
+      part.width,
+      part.height,
+      Math.max(10, part.archBeam.beamWidthMm),
+      part.archBeam.style,
+      24
+    );
+    const verts: THREE.Vector3[] = [];
+    for (const [lx, ly] of poly) {
+      verts.push(new THREE.Vector3(lx, ly, -hd), new THREE.Vector3(lx, ly, hd));
+    }
+    return verts;
+  }
 
   if (part.kind === 'custom' && part.customPolygon && part.customPolygon.length >= 3) {
     const pts = part.customPolygon;
@@ -1307,6 +1385,8 @@ export function printTechnicalDocumentation(params: {
       (item) =>
         item.map.holes.length > 0 ||
         item.map.cutouts.length > 0 ||
+        Boolean(item.map.part.customHoles?.length) ||
+        Boolean(item.map.part.archBeam) ||
         item.map.part.dadoGroove?.enabled ||
         item.map.part.ledGroove?.enabled
     );
@@ -1391,6 +1471,18 @@ export function printTechnicalDocumentation(params: {
           return `<rect x="${cx - c.widthMm / 2}" y="${cy - c.heightMm / 2}" width="${c.widthMm}" height="${c.heightMm}" fill="#FEF2F2" stroke="#DC2626" stroke-width="3" stroke-dasharray="10 6" />`;
         })
         .join('');
+      const customHolesSvg = getBoardCustomHoles2D(
+        map.part,
+        map.faceWidthMm,
+        map.faceHeightMm
+      )
+        .map((ring) => {
+          const pts = ring
+            .map(([hx, hy]) => `${(pad + hx).toFixed(1)},${(pad + map.faceHeightMm - hy).toFixed(1)}`)
+            .join(' ');
+          return `<polygon points="${pts}" fill="#FEF2F2" stroke="#DC2626" stroke-width="3" stroke-dasharray="10 6" />`;
+        })
+        .join('');
       const holesSvg = map.holes
         .map((h, hi) => {
           const hx = pad + h.xMm;
@@ -1430,6 +1522,7 @@ export function printTechnicalDocumentation(params: {
             ${grooveSvg}
             ${ledSvg}
             ${cutoutsSvg}
+            ${customHolesSvg}
             ${holesSvg}
             <text x="${pad + map.faceWidthMm / 2}" y="${pad - 18}" text-anchor="middle" font-size="${fs.toFixed(0)}" fill="#18181B" font-family="monospace">${map.faceWidthMm} mm</text>
             <text x="${pad - 16}" y="${pad + map.faceHeightMm / 2}" text-anchor="end" font-size="${fs.toFixed(0)}" fill="#18181B" font-family="monospace">${map.faceHeightMm}</text>

@@ -881,12 +881,24 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      {canCutWallArchOpening && onCutWallArchOpening && (
+                        <button
+                          type="button"
+                          onClick={onCutWallArchOpening}
+                          aria-label="Wytnij wejście łukowe w płycie"
+                          title="Wytnij lub dopasuj wejście łukowe w tej płycie dokładnie do kantówek przy wejściu, łuku i podwaliny"
+                          className="flex h-9 items-center gap-1 rounded-xl bg-sky-400 px-2.5 text-[11px] font-semibold text-zinc-950 active:bg-sky-300 whitespace-nowrap"
+                        >
+                          <Scissors className="h-3.5 w-3.5" />
+                          <span>Wytnij wejście</span>
+                        </button>
+                      )}
                       {canFitToSpace && (onFitToSpace || onStartFitTargetPick) && (
                         <button
                           type="button"
                           onClick={() => setFitPickerOpen((o) => !o)}
                           aria-label="Dopasuj do ściany lub luki"
-                          title="Dopasuj element do całej ściany, wewnętrznej luki lub wskaż cel w 3D"
+                          title="Dopasuj element jako okładzinę, wypełnij lukę lub wskaż cel w 3D"
                           className={`flex h-9 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold whitespace-nowrap ${
                             fitPickerOpen
                               ? 'border-emerald-300 bg-emerald-500 text-zinc-950'
@@ -997,7 +1009,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           className="flex items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-950/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
                         >
                           <Crosshair className="h-3 w-3" />
-                          <span>Wskaż cel w 3D</span>
+                          <span>Dopasuj do...</span>
                         </button>
                       )}
                       {onFitToAdjacentSurface && (
@@ -1009,7 +1021,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           }}
                           className="rounded-lg border border-emerald-400/45 bg-emerald-950/80 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap shrink-0"
                         >
-                          Cała ściana obok
+                          Okładzina (zewn.)
                         </button>
                       )}
                       {onFitToSpace && (
@@ -1021,7 +1033,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           }}
                           className="rounded-lg border border-sky-400/45 bg-sky-950/70 px-2.5 py-1.5 text-[11px] font-semibold text-sky-100 active:bg-sky-500 active:text-zinc-950 whitespace-nowrap shrink-0"
                         >
-                          Wewnątrz luki
+                          Wypełnij lukę
                         </button>
                       )}
                     </div>
@@ -2131,7 +2143,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               )}
 
               {/* Right Quick Actions for Selection */}
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center justify-end gap-1.5 min-w-0">
                 {tool === 'measure' && measurementsCount > 0 ? (
                   <button
                     type="button"
@@ -2178,21 +2190,21 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       <button
                         type="button"
                         onClick={onFitToAdjacentSurface}
-                        title="Dopasuj płytę do całej powierzchni sąsiedniej ściany / ramy"
+                        title="Dopasuj płytę jako okładzinę na zewnątrz sąsiedniej ściany / ramy"
                         className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
-                        <span>Cała ściana</span>
+                        <span>Okładzina (zewn.)</span>
                       </button>
                     )}
                     {canFitToSpace && onFitToSpace && (
                       <button
                         type="button"
                         onClick={onFitToSpace}
-                        title="Wpasuj element do wewnętrznej luki ramy lub wnęki"
+                        title="Wpasuj element do wewnętrznej luki między kantówkami lub w ramie"
                         className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        <span>W lukę</span>
+                        <span>Wypełnij lukę</span>
                       </button>
                     )}
                     {canGroupSelected && (

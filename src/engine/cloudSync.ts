@@ -64,41 +64,76 @@ function stripUndefined<T>(value: T): T {
 }
 
 /**
- * Firestore forbids nested arrays (e.g. customPolygon: [number, number][]).
- * Encode polygon tuples into native Firestore list of { x, y } maps.
+ * Firestore forbids nested arrays (e.g. customPolygon: [number, number][],
+ * customHoles: [number, number][][]).
+ * Encode outer polygon & interior hole rings into native Firestore lists of maps.
  */
 function encodePartForFirestore(part: FurniturePart): Record<string, unknown> {
-  const { customPolygon, ...rest } = part;
+  const { customPolygon, customHoles, ...rest } = part;
   const encoded: Record<string, unknown> = stripUndefined({ ...rest });
   if (Array.isArray(customPolygon) && customPolygon.length >= 3) {
-    encoded.customPolygonPoints = customPolygon.slice(0, 64).map(([x, y]) => ({
-      x: Number.isFinite(x) ? x : 0,
-      y: Number.isFinite(y) ? y : 0,
+    encoded.customPolygonPoints = customPolygon.slice(0, 256).map(([x, y]) => ({
+      x: Number.isFinite(x) ? Math.round(x * 10) / 10 : 0,
+      y: Number.isFinite(y) ? Math.round(y * 10) / 10 : 0,
     }));
   }
+  if (Array.isArray(customHoles) && customHoles.length > 0) {
+    const encodedHoles = customHoles
+      .slice(0, 16)
+      .filter((ring) => Array.isArray(ring) && ring.length >= 3)
+      .map((ring) => ({
+        points: ring.slice(0, 128).map(([x, y]) => ({
+          x: Number.isFinite(x) ? Math.round(x * 10) / 10 : 0,
+          y: Number.isFinite(y) ? Math.round(y * 10) / 10 : 0,
+        })),
+      }));
+    if (encodedHoles.length > 0) {
+      encoded.customHolesData = encodedHoles;
+    }
+  }
   return encoded;
+}
+
+function decodePointList(rawList: unknown): [number, number][] | null {
+  if (!Array.isArray(rawList) || rawList.length < 3) return null;
+  const pts: [number, number][] = [];
+  for (const pt of rawList) {
+    if (pt && typeof pt === 'object') {
+      const p = pt as Record<string, unknown>;
+      const x = Number(p.x);
+      const y = Number(p.y);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        pts.push([x, y]);
+      }
+    }
+  }
+  return pts.length >= 3 ? pts : null;
 }
 
 function decodePartFromFirestore(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object') return raw;
   const obj = raw as Record<string, unknown>;
-  if (Array.isArray(obj.customPolygonPoints) && obj.customPolygonPoints.length >= 3) {
-    const pts: [number, number][] = [];
-    for (const pt of obj.customPolygonPoints) {
-      if (pt && typeof pt === 'object') {
-        const p = pt as Record<string, unknown>;
-        const x = Number(p.x);
-        const y = Number(p.y);
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          pts.push([x, y]);
-        }
+  let nextObj: Record<string, unknown> | null = null;
+
+  const polyPts = decodePointList(obj.customPolygonPoints);
+  if (polyPts) {
+    nextObj = { ...obj, customPolygon: polyPts };
+  }
+
+  if (Array.isArray(obj.customHolesData) && obj.customHolesData.length > 0) {
+    const holes: [number, number][][] = [];
+    for (const h of obj.customHolesData) {
+      if (h && typeof h === 'object') {
+        const ring = decodePointList((h as Record<string, unknown>).points);
+        if (ring) holes.push(ring);
       }
     }
-    if (pts.length >= 3) {
-      return { ...obj, customPolygon: pts };
+    if (holes.length > 0) {
+      nextObj = { ...(nextObj ?? obj), customHoles: holes };
     }
   }
-  return obj;
+
+  return nextObj ?? obj;
 }
 
 function buildSanitizedProjectFields(project: FurnitureProject, uid: string) {
@@ -310,6 +345,14 @@ export async function saveCloudProject(
   const fields = buildSanitizedProjectFields(project, uid);
   const path = `users/${uid}/projects/${fields.id}`;
   const ref = doc(db, 'users', uid, 'projects', fields.id);
+
+  // Guard against Firestore's strict 1 MiB document size ceiling
+  const approxBytes = new TextEncoder().encode(JSON.stringify(fields)).length;
+  if (approxBytes > 950_000) {
+    throw new Error(
+      `Projekt „${fields.name}” przekracza limit rozmiaru dokumentu chmury (~1 MB). Podziel projekt na mniejsze moduły lub wyeksportuj kopię JSON.`
+    );
+  }
 
   try {
     await withTransientRetry(async () => {

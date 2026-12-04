@@ -152,9 +152,9 @@ async function buildExportSceneGroup(
             textures.push(tex);
           }
         } else if (
-          matId === 'pine_timber' ||
-          matId === 'spruce_plank' ||
-          matId === 'larch_impregnated'
+          matId === 'pine_wood' ||
+          matId === 'spruce_c24' ||
+          matId === 'larch_wood'
         ) {
           const meta = getMaterialMeta(matId);
           const tex = createProceduralWoodTexture(meta.swatchFallbackHex || '#D4AC75');
@@ -164,6 +164,106 @@ async function buildExportSceneGroup(
       })
     );
   }
+
+  /**
+   * Strips non-finite or zero-area degenerate triangles so STL/OBJ/GLB exports remain watertight
+   * and free of NaN normals in external CAD/slicer software.
+   */
+  const sanitizeExportGeometry = (geo: THREE.BufferGeometry): THREE.BufferGeometry => {
+    const posAttr = geo.getAttribute('position');
+    if (!posAttr || posAttr.count < 3) return geo;
+    const indexAttr = geo.getIndex();
+    const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
+    const getVertIdx = (tri: number, corner: number) =>
+      indexAttr ? indexAttr.getX(tri * 3 + corner) : tri * 3 + corner;
+
+    let hasDirty = false;
+    for (let t = 0; t < triCount; t++) {
+      const i0 = getVertIdx(t, 0);
+      const i1 = getVertIdx(t, 1);
+      const i2 = getVertIdx(t, 2);
+      const ax = posAttr.getX(i0), ay = posAttr.getY(i0), az = posAttr.getZ(i0);
+      const bx = posAttr.getX(i1), by = posAttr.getY(i1), bz = posAttr.getZ(i1);
+      const cx = posAttr.getX(i2), cy = posAttr.getY(i2), cz = posAttr.getZ(i2);
+      if (
+        !Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(az) ||
+        !Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz) ||
+        !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)
+      ) {
+        hasDirty = true;
+        break;
+      }
+      const ux = bx - ax, uy = by - ay, uz = bz - az;
+      const vx = cx - ax, vy = cy - ay, vz = cz - az;
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      if (nx * nx + ny * ny + nz * nz < 1e-18) {
+        hasDirty = true;
+        break;
+      }
+    }
+    if (!hasDirty) return geo;
+
+    const normAttr = geo.getAttribute('normal');
+    const uvAttr = geo.getAttribute('uv');
+    const outPos: number[] = [];
+    const outNorm: number[] = [];
+    const outUv: number[] = [];
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = getVertIdx(t, 0);
+      const i1 = getVertIdx(t, 1);
+      const i2 = getVertIdx(t, 2);
+      const ax = posAttr.getX(i0), ay = posAttr.getY(i0), az = posAttr.getZ(i0);
+      const bx = posAttr.getX(i1), by = posAttr.getY(i1), bz = posAttr.getZ(i1);
+      const cx = posAttr.getX(i2), cy = posAttr.getY(i2), cz = posAttr.getZ(i2);
+      if (
+        !Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(az) ||
+        !Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz) ||
+        !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)
+      ) {
+        continue;
+      }
+      const ux = bx - ax, uy = by - ay, uz = bz - az;
+      const vx = cx - ax, vy = cy - ay, vz = cz - az;
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      const crossLen = Math.hypot(nx, ny, nz);
+      if (crossLen < 1e-9) continue;
+
+      outPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      const fnx = nx / crossLen, fny = ny / crossLen, fnz = nz / crossLen;
+      for (const idx of [i0, i1, i2]) {
+        if (normAttr) {
+          const n0 = normAttr.getX(idx), n1 = normAttr.getY(idx), n2 = normAttr.getZ(idx);
+          if (Number.isFinite(n0) && Number.isFinite(n1) && Number.isFinite(n2) && Math.hypot(n0, n1, n2) > 1e-6) {
+            outNorm.push(n0, n1, n2);
+          } else {
+            outNorm.push(fnx, fny, fnz);
+          }
+        } else {
+          outNorm.push(fnx, fny, fnz);
+        }
+        if (uvAttr) {
+          const u = uvAttr.getX(idx), v = uvAttr.getY(idx);
+          outUv.push(Number.isFinite(u) ? u : 0, Number.isFinite(v) ? v : 0);
+        }
+      }
+    }
+
+    const clean = new THREE.BufferGeometry();
+    clean.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+    clean.setAttribute('normal', new THREE.Float32BufferAttribute(outNorm, 3));
+    if (uvAttr && outUv.length === (outPos.length / 3) * 2) {
+      clean.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+    }
+    clean.computeBoundingBox();
+    clean.computeBoundingSphere();
+    geo.dispose();
+    return clean;
+  };
 
   const getExportMaterial = (
     materialId: string,
@@ -260,7 +360,7 @@ async function buildExportSceneGroup(
       continue;
     }
 
-    const geo = buildPartGeometry(part);
+    const geo = sanitizeExportGeometry(buildPartGeometry(part));
     geometries.push(geo);
     const mat = getExportMaterial(part.materialId, part.surfaceFinish);
     const mesh = new THREE.Mesh(geo, mat);

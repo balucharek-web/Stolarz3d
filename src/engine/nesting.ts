@@ -4,7 +4,11 @@ import {
   type MaterialId,
   type OffcutRemnant,
 } from '../types/furniture';
-import { computePolygonAreaM2 } from './geometry';
+import {
+  buildArchBeamPolygon2D,
+  computePolygonAreaM2,
+  getCutoutOutlinePointsMm,
+} from './geometry';
 
 export interface CarpentryCutSpec {
   partId: string;
@@ -223,9 +227,9 @@ export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
   let deductCrossMm = 0;
 
   if (eb && ebThickness > 0) {
-    // L1 (top) & L2 (bottom) run along grainLenMm -> they reduce crossWidMm when 2mm ABS is pre-milled
-    // S1 (left) & S2 (right) run along crossWidMm -> they reduce grainLenMm when 2mm ABS is pre-milled
-    const deductPerEdge = ebThickness === 2 ? 2 : 0;
+    // L1 (top) & L2 (bottom) run along grainLenMm -> they reduce crossWidMm when >=0.8mm ABS is pre-milled
+    // S1 (left) & S2 (right) run along crossWidMm -> they reduce grainLenMm when >=0.8mm ABS is pre-milled
+    const deductPerEdge = ebThickness >= 0.8 ? Math.round(ebThickness * 2) / 2 : 0;
     if (eb.top) {
       tags.push('L1');
       linearMm += grainLenMm;
@@ -251,10 +255,84 @@ export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
   const sawLenMm = Math.max(20, grainLenMm - deductGrainMm);
   const sawWidMm = Math.max(20, crossWidMm - deductCrossMm);
 
-  const areaM2 =
-    part.kind === 'custom' && part.customPolygon && part.customPolygon.length >= 3
-      ? computePolygonAreaM2(part.customPolygon)
-      : (grainLenMm * crossWidMm) / 1_000_000;
+  const shoelaceAreaMm2 = (ring: [number, number][]): number => {
+    if (ring.length < 3) return 0;
+    let s = 0;
+    for (let i = 0; i < ring.length; i++) {
+      const [x1, y1] = ring[i];
+      const [x2, y2] = ring[(i + 1) % ring.length];
+      s += x1 * y2 - x2 * y1;
+    }
+    return Math.abs(s) * 0.5;
+  };
+
+  let areaM2: number;
+  if (part.kind === 'custom' && part.archBeam) {
+    const archPoly = buildArchBeamPolygon2D(
+      part.width,
+      part.height,
+      part.archBeam.beamWidthMm,
+      part.archBeam.style
+    );
+    areaM2 = computePolygonAreaM2(archPoly, part.width, part.height);
+  } else if (part.kind === 'custom' && part.customPolygon && part.customPolygon.length >= 3) {
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
+    for (const [px, py] of part.customPolygon) {
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    const rawW = Math.max(1, maxX - minX);
+    const rawH = Math.max(1, maxY - minY);
+    const scaleFactor = (part.width / rawW) * (part.height / rawH);
+    const outerAreaMm2 = shoelaceAreaMm2(part.customPolygon) * scaleFactor;
+    let holesAreaMm2 = 0;
+    if (part.customHoles && part.customHoles.length > 0) {
+      for (const h of part.customHoles) {
+        holesAreaMm2 += shoelaceAreaMm2(h) * scaleFactor;
+      }
+    }
+    areaM2 = Math.max(0.001, (outerAreaMm2 - holesAreaMm2) / 1_000_000);
+  } else if (part.kind === 'sloped') {
+    const w = Math.max(1, part.width);
+    const h = Math.max(1, part.height);
+    const sTL = Math.max(0, Math.min(h - 1, part.slopeTopLeft ?? 0));
+    const sTR = Math.max(0, Math.min(h - 1, part.slopeTopRight ?? 0));
+    const sBL = Math.max(0, Math.min(h - 1, part.slopeBottomLeft ?? 0));
+    const sBR = Math.max(0, Math.min(h - 1, part.slopeBottomRight ?? 0));
+    const quad: [number, number][] = [
+      [0, sBL],
+      [w, sBR],
+      [w, Math.max(sBR + 1, h - sTR)],
+      [0, Math.max(sBL + 1, h - sTL)],
+    ];
+    areaM2 = Math.max(0.001, shoelaceAreaMm2(quad) / 1_000_000);
+  } else {
+    areaM2 = (grainLenMm * crossWidMm) / 1_000_000;
+  }
+
+  // Deduct internal / open-edge cutouts from net material area
+  if (part.cutouts && part.cutouts.length > 0) {
+    let cutoutAreaMm2 = 0;
+    for (const c of part.cutouts) {
+      if (c.shape === 'circle') {
+        const r = Math.max(0, (c.diameterMm ?? c.widthMm) / 2);
+        cutoutAreaMm2 += Math.PI * r * r;
+      } else if (c.shape === 'oval') {
+        cutoutAreaMm2 += Math.PI * Math.max(0, c.widthMm / 2) * Math.max(0, c.heightMm / 2);
+      } else if (c.shape === 'arch') {
+        const pts = getCutoutOutlinePointsMm(c, facePrimary, faceSecondary, 20);
+        cutoutAreaMm2 += shoelaceAreaMm2(pts);
+      } else {
+        cutoutAreaMm2 += Math.max(0, c.widthMm) * Math.max(0, c.heightMm);
+      }
+    }
+    areaM2 = Math.max(0.001, areaM2 - cutoutAreaMm2 / 1_000_000);
+  }
 
   const edgeBandingLabel =
     tags.length > 0 && ebThickness > 0
@@ -318,7 +396,8 @@ function tryPlaceOnSheet(
   wMm: number,
   hMm: number,
   allowRotation: boolean,
-  kerfMm: number
+  kerfMm: number,
+  splitRule: 'shorter_leftover' | 'longer_leftover' = 'shorter_leftover'
 ): { rectIndex: number; rotated: boolean; placeW: number; placeH: number } | null {
   let bestScore = Infinity;
   let bestSecondary = Infinity;
@@ -359,12 +438,14 @@ function tryPlaceOnSheet(
 
   if (!bestChoice) return null;
 
-  // Guillotine split using Shorter Leftover Axis rule
+  // Guillotine split using Shorter or Longer Leftover Axis rule
   const fr = sheet.freeRects.splice(bestChoice.rectIndex, 1)[0];
   const rightW = fr.w - bestChoice.placeW - kerfMm;
   const bottomH = fr.h - bestChoice.placeH - kerfMm;
+  const horizontalFirst =
+    splitRule === 'shorter_leftover' ? rightW <= bottomH : rightW >= bottomH;
 
-  if (rightW <= bottomH) {
+  if (horizontalFirst) {
     // Horizontal cut first (wider bottom strip)
     if (rightW > 15) {
       sheet.freeRects.push({
@@ -462,19 +543,6 @@ export function nestMaterialSheets(
     const trimXMm = trimMm;
     const trimYMm = isCountertopStock ? 0 : trimMm;
 
-    // Sort largest side first, then area descending for tightest guillotine packing
-    const sorted = specs
-      .map((s, idx) => ({
-        spec: s,
-        labelIndex: globalIndexByPartId.get(s.partId) ?? idx + 1,
-      }))
-      .sort((a, b) => {
-        const maxA = Math.max(a.spec.sawLenMm, a.spec.sawWidMm);
-        const maxB = Math.max(b.spec.sawLenMm, b.spec.sawWidMm);
-        if (maxB !== maxA) return maxB - maxA;
-        return b.spec.sawLenMm * b.spec.sawWidMm - a.spec.sawLenMm * a.spec.sawWidMm;
-      });
-
     type ExtendedBuilder = SheetBuilder & {
       boardW: number;
       boardH: number;
@@ -483,6 +551,11 @@ export function nestMaterialSheets(
       offcutId?: string;
       offcutLabel?: string;
     };
+
+    const indexedItems = specs.map((s, idx) => ({
+      spec: s,
+      labelIndex: globalIndexByPartId.get(s.partId) ?? idx + 1,
+    }));
 
     // Pre-populate matching workshop offcuts (sorted smallest-area first so smaller scraps are consumed before large ones)
     const matchingOffcuts = offcuts
@@ -496,93 +569,153 @@ export function nestMaterialSheets(
       )
       .sort((a, b) => a.lengthMm * a.widthMm - b.lengthMm * b.widthMm);
 
-    const builders: ExtendedBuilder[] = [];
-    for (const off of matchingOffcuts) {
-      const offTrim = isCountertopStock ? 0 : Math.min(4, trimMm);
-      for (let q = 0; q < off.quantity; q++) {
-        const b = createSheetBuilder(off.lengthMm, off.widthMm, offTrim, offTrim) as ExtendedBuilder;
-        b.boardW = off.lengthMm;
-        b.boardH = off.widthMm;
-        b.boardTrimMm = offTrim;
-        b.isOffcut = true;
-        b.offcutId = off.id;
-        b.offcutLabel =
-          off.label || `Odpad ${off.lengthMm}×${off.widthMm}${off.quantity > 1 ? ` #${q + 1}` : ''}`;
-        builders.push(b);
-      }
-    }
-
     const usableW = Math.max(100, sheetW - trimXMm * 2);
     const usableH = Math.max(100, sheetH - trimYMm * 2);
 
-    for (const item of sorted) {
-      const { spec, labelIndex } = item;
-      const w = spec.sawLenMm;
-      const h = spec.sawWidMm;
-
-      let placed = false;
-      for (const builder of builders) {
-        const frBefore = [...builder.freeRects];
-        const hit = tryPlaceOnSheet(builder, w, h, allowRotation, kerfMm);
-        if (hit) {
-          const placedRect = frBefore[hit.rectIndex];
-          builder.placements.push({
-            partId: spec.partId,
-            partName: spec.partName,
-            labelIndex,
-            xMm: placedRect.x,
-            yMm: placedRect.y,
-            wMm: hit.placeW,
-            hMm: hit.placeH,
-            rotated: hit.rotated,
-            grainLocked,
-          });
-          placed = true;
-          break;
+    const runPackingStrategy = (
+      ordered: typeof indexedItems,
+      splitRule: 'shorter_leftover' | 'longer_leftover'
+    ): ExtendedBuilder[] => {
+      const builders: ExtendedBuilder[] = [];
+      for (const off of matchingOffcuts) {
+        const offTrim = isCountertopStock ? 0 : Math.min(4, trimMm);
+        for (let q = 0; q < off.quantity; q++) {
+          const b = createSheetBuilder(off.lengthMm, off.widthMm, offTrim, offTrim) as ExtendedBuilder;
+          b.boardW = off.lengthMm;
+          b.boardH = off.widthMm;
+          b.boardTrimMm = offTrim;
+          b.isOffcut = true;
+          b.offcutId = off.id;
+          b.offcutLabel =
+            off.label || `Odpad ${off.lengthMm}×${off.widthMm}${off.quantity > 1 ? ` #${q + 1}` : ''}`;
+          builders.push(b);
         }
       }
 
-      if (!placed) {
-        const fresh = createSheetBuilder(sheetW, sheetH, trimXMm, trimYMm) as ExtendedBuilder;
-        fresh.boardW = sheetW;
-        fresh.boardH = sheetH;
-        fresh.boardTrimMm = trimMm;
-        const frBefore = [...fresh.freeRects];
-        const hit = tryPlaceOnSheet(fresh, w, h, allowRotation, kerfMm);
-        if (hit) {
-          const placedRect = frBefore[hit.rectIndex];
-          fresh.placements.push({
-            partId: spec.partId,
-            partName: spec.partName,
-            labelIndex,
-            xMm: placedRect.x,
-            yMm: placedRect.y,
-            wMm: hit.placeW,
-            hMm: hit.placeH,
-            rotated: hit.rotated,
-            grainLocked,
-          });
-        } else {
-          // Oversized piece larger than standard sheet — place flagged on its own sheet
-          fresh.placements.push({
-            partId: spec.partId,
-            partName: spec.partName,
-            labelIndex,
-            xMm: trimXMm,
-            yMm: trimYMm,
-            wMm: Math.min(w, usableW),
-            hMm: Math.min(h, usableH),
-            rotated: false,
-            oversized: true,
-            grainLocked,
-          });
+      for (const item of ordered) {
+        const { spec, labelIndex } = item;
+        const w = spec.sawLenMm;
+        const h = spec.sawWidMm;
+
+        let placed = false;
+        for (const builder of builders) {
+          const frBefore = [...builder.freeRects];
+          const hit = tryPlaceOnSheet(builder, w, h, allowRotation, kerfMm, splitRule);
+          if (hit) {
+            const placedRect = frBefore[hit.rectIndex];
+            builder.placements.push({
+              partId: spec.partId,
+              partName: spec.partName,
+              labelIndex,
+              xMm: placedRect.x,
+              yMm: placedRect.y,
+              wMm: hit.placeW,
+              hMm: hit.placeH,
+              rotated: hit.rotated,
+              grainLocked,
+            });
+            placed = true;
+            break;
+          }
         }
-        builders.push(fresh);
+
+        if (!placed) {
+          const fresh = createSheetBuilder(sheetW, sheetH, trimXMm, trimYMm) as ExtendedBuilder;
+          fresh.boardW = sheetW;
+          fresh.boardH = sheetH;
+          fresh.boardTrimMm = trimMm;
+          const frBefore = [...fresh.freeRects];
+          const hit = tryPlaceOnSheet(fresh, w, h, allowRotation, kerfMm, splitRule);
+          if (hit) {
+            const placedRect = frBefore[hit.rectIndex];
+            fresh.placements.push({
+              partId: spec.partId,
+              partName: spec.partName,
+              labelIndex,
+              xMm: placedRect.x,
+              yMm: placedRect.y,
+              wMm: hit.placeW,
+              hMm: hit.placeH,
+              rotated: hit.rotated,
+              grainLocked,
+            });
+          } else {
+            // Oversized piece larger than standard sheet — place flagged on its own sheet
+            fresh.placements.push({
+              partId: spec.partId,
+              partName: spec.partName,
+              labelIndex,
+              xMm: trimXMm,
+              yMm: trimYMm,
+              wMm: Math.min(w, usableW),
+              hMm: Math.min(h, usableH),
+              rotated: false,
+              oversized: true,
+              grainLocked,
+            });
+          }
+          builders.push(fresh);
+        }
+      }
+
+      return builders.filter((b) => b.placements.length > 0);
+    };
+
+    // Multi-heuristic portfolio: compare 3 sort criteria x 2 guillotine split axes and pick best layout
+    const orderings: Array<typeof indexedItems> = [
+      [...indexedItems].sort((a, b) => {
+        const maxA = Math.max(a.spec.sawLenMm, a.spec.sawWidMm);
+        const maxB = Math.max(b.spec.sawLenMm, b.spec.sawWidMm);
+        if (maxB !== maxA) return maxB - maxA;
+        return b.spec.sawLenMm * b.spec.sawWidMm - a.spec.sawLenMm * a.spec.sawWidMm;
+      }),
+      [...indexedItems].sort((a, b) => {
+        const areaDiff = b.spec.sawLenMm * b.spec.sawWidMm - a.spec.sawLenMm * a.spec.sawWidMm;
+        if (areaDiff !== 0) return areaDiff;
+        return Math.max(b.spec.sawLenMm, b.spec.sawWidMm) - Math.max(a.spec.sawLenMm, a.spec.sawWidMm);
+      }),
+      [...indexedItems].sort((a, b) => {
+        const perimDiff =
+          b.spec.sawLenMm + b.spec.sawWidMm - (a.spec.sawLenMm + a.spec.sawWidMm);
+        if (perimDiff !== 0) return perimDiff;
+        return b.spec.sawLenMm * b.spec.sawWidMm - a.spec.sawLenMm * a.spec.sawWidMm;
+      }),
+    ];
+
+    const splitRules: Array<'shorter_leftover' | 'longer_leftover'> = [
+      'shorter_leftover',
+      'longer_leftover',
+    ];
+
+    let activeBuilders: ExtendedBuilder[] = [];
+    let bestFresh = Infinity;
+    let bestTotalArea = Infinity;
+    let bestLastSheetOccupancy = Infinity;
+
+    for (const ordered of orderings) {
+      for (const splitRule of splitRules) {
+        const cand = runPackingStrategy(ordered, splitRule);
+        const freshCnt = cand.filter((b) => !b.isOffcut).length;
+        const totArea = cand.reduce((sum, b) => sum + b.boardW * b.boardH, 0);
+        const lastFresh = [...cand].reverse().find((b) => !b.isOffcut);
+        // Prefer layouts that leave the final fresh sheet as empty as possible (maximizes reusable offcut remnant!)
+        const lastOcc = lastFresh
+          ? lastFresh.placements.reduce((s, p) => s + p.wMm * p.hMm, 0)
+          : 0;
+        const isBetter =
+          freshCnt < bestFresh ||
+          (freshCnt === bestFresh && totArea < bestTotalArea - 1) ||
+          (freshCnt === bestFresh &&
+            Math.abs(totArea - bestTotalArea) <= 1 &&
+            lastOcc < bestLastSheetOccupancy);
+        if (isBetter) {
+          bestFresh = freshCnt;
+          bestTotalArea = totArea;
+          bestLastSheetOccupancy = lastOcc;
+          activeBuilders = cand;
+        }
       }
     }
-
-    // Keep only builders that actually received at least one cut piece
-    const activeBuilders = builders.filter((b) => b.placements.length > 0);
 
     const singleSheetAreaM2 = (sheetW * sheetH) / 1_000_000;
     const sheets: NestedSheet[] = activeBuilders.map((b, idx) => {

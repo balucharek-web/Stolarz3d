@@ -3858,23 +3858,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       props.roomEditMode,
     ]);
 
-    // Rebuild 3D parts & fasteners whenever scene model or custom textures change
+    // Incrementally sync 3D parts, outlines, fasteners & cabinet hardware (avoids tearing down untouched GPU geometries)
     useEffect(() => {
       const rt = runtimeRef.current;
       if (!rt) return;
 
       rt.materials.syncCustomTextures(props.customTextures);
 
-      // Detach gizmo cleanly before rebuilding
+      // Detach gizmo cleanly before updating scene graph (re-attached at end of effect)
       rt.transform.detach();
-      disposeObjectTree(rt.partsRoot);
-      rt.partsRoot.clear();
-      rt.partNodes.clear();
       rt.partBasePos.clear();
       rt.partBaseQuat.clear();
       rt.partExplodeDir.clear();
       rt.partOpenMeta.clear();
-      rt.hardwareRuntime = null;
 
       // Pre-compute exact per-drawer full-extension travel distances (proportional to real box depth)
       const drawerTravelMap = computeDrawerSlideTravelMap(props.parts);
@@ -3909,6 +3905,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         activeStepPlan?.targetBasePartIds ?? []
       );
 
+      // Lightweight neighbor fingerprint for parts that have interior-face machining (dado / System 32 / miters)
+      const siblingCountByScope = new Map<string, number>();
+      for (const p of props.parts) {
+        if (p.hidden) continue;
+        const scope = p.groupId ?? '__root__';
+        siblingCountByScope.set(scope, (siblingCountByScope.get(scope) ?? 0) + 1);
+      }
+
+      const hwSignatureParts: string[] = [];
+
       for (const part of props.parts) {
         if (part.hidden) {
           continue;
@@ -3919,9 +3925,6 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           continue;
         }
         visiblePartIds.add(part.id);
-
-        const group = new THREE.Group();
-        group.userData.partId = part.id;
 
         const basePos = new THREE.Vector3(
           part.position[0] * MM_TO_M,
@@ -3995,131 +3998,188 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           }
         }
 
-        group.position.copy(basePos);
-        group.quaternion.copy(baseQuat);
+        // Contribute to cabinet-hardware scene signature (doors/drawers/shelves/carcass boxes)
+        hwSignatureParts.push(
+          `${part.id}:${part.kind}:${part.hardwareTag ?? ''}:${part.drawerSlideType ?? ''}:${part.hingeSide ?? ''}:${part.handleStyle ?? ''}:${part.width}x${part.height}x${part.depth}@${part.position[0]},${part.position[1]},${part.position[2]}r${part.rotation[0]},${part.rotation[1]},${part.rotation[2]}`
+        );
 
+        // Compute deterministic bodyKey (excludes position/rotation & selection/outline state)
+        const customTex = props.customTextures[part.materialId];
+        const customTexSig = customTex
+          ? `${customTex.length}:${customTex.slice(0, 24)}`
+          : '';
+        const hasMachining = Boolean(
+          part.dadoGroove?.enabled ||
+            part.ledGroove?.enabled ||
+            part.system32ShelfHoles ||
+            (part.miter45 &&
+              (part.miter45.left || part.miter45.right || part.miter45.top || part.miter45.bottom))
+        );
+        const machiningScopeSig = hasMachining
+          ? `${part.groupId ?? ''}:${siblingCountByScope.get(part.groupId ?? '__root__') ?? 0}:${Math.round(part.position[0])},${Math.round(part.position[1])}`
+          : '';
+        const {
+          position: _pos,
+          rotation: _rot,
+          name: _name,
+          locked: _locked,
+          hidden: _hidden,
+          ...geomProps
+        } = part;
+        const bodyKey = `${props.xrayMode ? '1' : '0'}|${props.materialsVersion}|${customTexSig}|${machiningScopeSig}|${JSON.stringify(geomProps)}`;
+
+        const existingGroup = rt.partNodes.get(part.id);
+        let group: THREE.Group;
         let geo: THREE.BufferGeometry;
-        const slidingTrackGroup =
-          part.kind === 'profile' ? buildSlidingTrackGroup(part) : null;
-        if (part.kind === 'appliance' || part.hardwareTag === 'leg' || slidingTrackGroup) {
-          geo = new THREE.BoxGeometry(
-            Math.max(10, part.width) * MM_TO_M,
-            Math.max(10, part.height) * MM_TO_M,
-            Math.max(10, part.depth) * MM_TO_M
-          );
-          const hitMat = new THREE.MeshBasicMaterial({
-            transparent: true,
-            opacity: 0,
-            depthWrite: false,
-          });
-          const hitMesh = new THREE.Mesh(geo, hitMat);
-          hitMesh.name = 'main_mesh';
-          hitMesh.userData.partId = part.id;
-          hitMesh.userData.raycastKind = 'part_mesh';
-          hitMesh.userData.disposeMaterial = true;
-          group.add(hitMesh);
 
-          const detailGroup =
-            part.kind === 'appliance'
-              ? buildApplianceGroup(part)
-              : part.hardwareTag === 'leg'
-                ? buildFurnitureLegGroup(part)
-                : slidingTrackGroup;
-          if (detailGroup) {
-            detailGroup.traverse((c) => {
-              if (c instanceof THREE.Mesh) {
-                c.userData.disposeMaterial = true;
-                c.userData.partId = part.id;
-                c.userData.raycastKind = 'part_mesh';
-                c.castShadow = !props.xrayMode;
-                c.receiveShadow = true;
-              }
-            });
-            group.add(detailGroup);
-          }
+        if (existingGroup && existingGroup.userData.bodyKey === bodyKey && existingGroup.userData.mainGeo) {
+          // Reuse intact GPU geometry & material — zero BufferGeometry allocation or extrusion!
+          group = existingGroup;
+          geo = existingGroup.userData.mainGeo as THREE.BufferGeometry;
+          group.position.copy(basePos);
+          group.quaternion.copy(baseQuat);
         } else {
-          geo = buildPartGeometry(part);
-          const edgeMode =
-            part.edgeBanding && part.edgeBanding.thicknessMm === 0
-              ? 'raw'
-              : 'banded';
-          const mat = rt.materials.getMaterial(
-            part.materialId,
-            props.xrayMode,
-            part.surfaceFinish ?? 'matte',
-            edgeMode
-          );
-          const mesh = new THREE.Mesh(geo, mat);
-          mesh.name = 'main_mesh';
-          mesh.userData.partId = part.id;
-          mesh.userData.raycastKind = 'part_mesh';
-          mesh.castShadow = !props.xrayMode && part.materialId !== 'glass_clear';
-          mesh.receiveShadow = true;
-          group.add(mesh);
-
-          // Cabinet door metallic handle / Tip-On strike plate
-          const handleGroup = buildDoorHandleGroup(part);
-          if (handleGroup) {
-            handleGroup.traverse((c) => {
-              if (c instanceof THREE.Mesh) {
-                c.userData.disposeMaterial = true;
-                c.userData.partId = part.id;
-              }
-            });
-            group.add(handleGroup);
+          // Dispose stale group if present, then build fresh geometry for this changed part only
+          if (existingGroup) {
+            rt.partsRoot.remove(existingGroup);
+            disposeObjectTree(existingGroup);
+            rt.partNodes.delete(part.id);
           }
 
-          // Ø35 mm Concealed Cup Hinges (door-side recessed cup + flange)
-          const hingesGroup = buildDoorHingesGroup(part);
-          if (hingesGroup) {
-            hingesGroup.traverse((c) => {
-              if (c instanceof THREE.Mesh) {
-                c.userData.disposeMaterial = true;
-                c.userData.partId = part.id;
-              }
+          group = new THREE.Group();
+          group.userData.partId = part.id;
+          group.position.copy(basePos);
+          group.quaternion.copy(baseQuat);
+
+          const slidingTrackGroup =
+            part.kind === 'profile' ? buildSlidingTrackGroup(part) : null;
+          if (part.kind === 'appliance' || part.hardwareTag === 'leg' || slidingTrackGroup) {
+            geo = new THREE.BoxGeometry(
+              Math.max(10, part.width) * MM_TO_M,
+              Math.max(10, part.height) * MM_TO_M,
+              Math.max(10, part.depth) * MM_TO_M
+            );
+            const hitMat = new THREE.MeshBasicMaterial({
+              transparent: true,
+              opacity: 0,
+              depthWrite: false,
             });
-            group.add(hingesGroup);
+            const hitMesh = new THREE.Mesh(geo, hitMat);
+            hitMesh.name = 'main_mesh';
+            hitMesh.userData.partId = part.id;
+            hitMesh.userData.raycastKind = 'part_mesh';
+            hitMesh.userData.disposeMaterial = true;
+            group.add(hitMesh);
+
+            const detailGroup =
+              part.kind === 'appliance'
+                ? buildApplianceGroup(part)
+                : part.hardwareTag === 'leg'
+                  ? buildFurnitureLegGroup(part)
+                  : slidingTrackGroup;
+            if (detailGroup) {
+              detailGroup.traverse((c) => {
+                if (c instanceof THREE.Mesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.partId = part.id;
+                  c.userData.raycastKind = 'part_mesh';
+                  c.castShadow = !props.xrayMode;
+                  c.receiveShadow = true;
+                }
+              });
+              group.add(detailGroup);
+            }
+          } else {
+            geo = buildPartGeometry(part);
+            const edgeMode =
+              part.edgeBanding && part.edgeBanding.thicknessMm === 0
+                ? 'raw'
+                : 'banded';
+            const mat = rt.materials.getMaterial(
+              part.materialId,
+              props.xrayMode,
+              part.surfaceFinish ?? 'matte',
+              edgeMode
+            );
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.name = 'main_mesh';
+            mesh.userData.partId = part.id;
+            mesh.userData.raycastKind = 'part_mesh';
+            mesh.castShadow = !props.xrayMode && part.materialId !== 'glass_clear';
+            mesh.receiveShadow = true;
+            group.add(mesh);
+
+            // Cabinet door metallic handle / Tip-On strike plate
+            const handleGroup = buildDoorHandleGroup(part);
+            if (handleGroup) {
+              handleGroup.traverse((c) => {
+                if (c instanceof THREE.Mesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.partId = part.id;
+                }
+              });
+              group.add(handleGroup);
+            }
+
+            // Ø35 mm Concealed Cup Hinges (door-side recessed cup + flange)
+            const hingesGroup = buildDoorHingesGroup(part);
+            if (hingesGroup) {
+              hingesGroup.traverse((c) => {
+                if (c instanceof THREE.Mesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.partId = part.id;
+                }
+              });
+              group.add(hingesGroup);
+            }
+
+            // Sliding wardrobe door top guide carriages & bottom roller wheels
+            const rollersGroup = buildSlidingDoorRollersGroup(part);
+            if (rollersGroup) {
+              rollersGroup.traverse((c) => {
+                if (c instanceof THREE.Mesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.partId = part.id;
+                }
+              });
+              group.add(rollersGroup);
+            }
+
+            // Board Machining visual indicators (Interior-only Dado grooves, LED strips, System 32 Ø5mm holes & 45° miters)
+            const machiningGroup = buildPartMachiningGroup(part, props.parts);
+            if (machiningGroup) {
+              machiningGroup.traverse((c) => {
+                if (c instanceof THREE.Mesh || c instanceof THREE.InstancedMesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.partId = part.id;
+                }
+              });
+              group.add(machiningGroup);
+            }
+
+            // Perforated galvanized steel carpentry connector details (Ø5/Ø11 mm nail holes + stamped 45° stiffening rib)
+            const connectorDetail = buildCarpentryConnectorDetailGroup(part);
+            if (connectorDetail) {
+              connectorDetail.traverse((c) => {
+                if (c instanceof THREE.Mesh || c instanceof THREE.InstancedMesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.partId = part.id;
+                  c.userData.raycastKind = 'part_mesh';
+                }
+              });
+              group.add(connectorDetail);
+            }
           }
 
-          // Sliding wardrobe door top guide carriages & bottom roller wheels
-          const rollersGroup = buildSlidingDoorRollersGroup(part);
-          if (rollersGroup) {
-            rollersGroup.traverse((c) => {
-              if (c instanceof THREE.Mesh) {
-                c.userData.disposeMaterial = true;
-                c.userData.partId = part.id;
-              }
-            });
-            group.add(rollersGroup);
-          }
-
-          // Board Machining visual indicators (Interior-only Dado grooves, LED strips, System 32 Ø5mm holes & 45° miters)
-          const machiningGroup = buildPartMachiningGroup(part, props.parts);
-          if (machiningGroup) {
-            machiningGroup.traverse((c) => {
-              if (c instanceof THREE.Mesh || c instanceof THREE.InstancedMesh) {
-                c.userData.disposeMaterial = true;
-                c.userData.partId = part.id;
-              }
-            });
-            group.add(machiningGroup);
-          }
-
-          // Perforated galvanized steel carpentry connector details (Ø5/Ø11 mm nail holes + stamped 45° stiffening rib)
-          const connectorDetail = buildCarpentryConnectorDetailGroup(part);
-          if (connectorDetail) {
-            connectorDetail.traverse((c) => {
-              if (c instanceof THREE.Mesh || c instanceof THREE.InstancedMesh) {
-                c.userData.disposeMaterial = true;
-                c.userData.partId = part.id;
-                c.userData.raycastKind = 'part_mesh';
-              }
-            });
-            group.add(connectorDetail);
-          }
+          group.userData.bodyKey = bodyKey;
+          group.userData.mainGeo = geo;
+          group.userData.outlineKey = '';
+          group.userData.fastenersKey = '';
+          rt.partsRoot.add(group);
+          rt.partNodes.set(part.id, group);
         }
 
-        // Crisp architectural outline for colliding, selected, active assembly step, assembly target base, or X-Ray parts
+        // Incrementally update crisp architectural outline ONLY when selection/collision/assembly/xray state changes
         const isSelected =
           part.id === props.selectedPartId ||
           props.selectedPartIds.includes(part.id);
@@ -4127,40 +4187,53 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const isActiveAssemblyStep = props.assemblyStep > 0 && partStep === props.assemblyStep;
         const isAssemblyTargetBase =
           props.assemblyStep > 0 && !isActiveAssemblyStep && targetBaseIdSet.has(part.id);
-        if (
+        const needsOutline =
           isSelected ||
           isColliding ||
           isActiveAssemblyStep ||
           isAssemblyTargetBase ||
-          props.xrayMode
-        ) {
-          const edgesGeo = new THREE.EdgesGeometry(geo, 22);
-          const edgesMat = new THREE.LineBasicMaterial({
-            color: isColliding
-              ? '#EF4444'
-              : isSelected
-                ? '#F59E0B'
-                : isActiveAssemblyStep
-                  ? '#10B981'
-                  : isAssemblyTargetBase
-                    ? '#38BDF8'
-                    : '#4B5563',
-            transparent:
-              !isSelected && !isColliding && !isActiveAssemblyStep && !isAssemblyTargetBase,
-            opacity:
-              isSelected || isColliding || isActiveAssemblyStep || isAssemblyTargetBase
-                ? 1
-                : 0.35,
-          });
-          const edges = new THREE.LineSegments(edgesGeo, edgesMat);
-          edges.userData.disposeMaterial = true;
-          group.add(edges);
+          props.xrayMode;
+        const nextOutlineKey = needsOutline
+          ? `${isSelected ? 1 : 0}${isColliding ? 1 : 0}${isActiveAssemblyStep ? 1 : 0}${isAssemblyTargetBase ? 1 : 0}${props.xrayMode ? 1 : 0}`
+          : 'none';
+
+        if (group.userData.outlineKey !== nextOutlineKey) {
+          const prevOutline = group.getObjectByName('outline_edges');
+          if (prevOutline) {
+            group.remove(prevOutline);
+            disposeObjectTree(prevOutline);
+          }
+          if (needsOutline) {
+            const edgesGeo = new THREE.EdgesGeometry(geo, 22);
+            const edgesMat = new THREE.LineBasicMaterial({
+              color: isColliding
+                ? '#EF4444'
+                : isSelected
+                  ? '#F59E0B'
+                  : isActiveAssemblyStep
+                    ? '#10B981'
+                    : isAssemblyTargetBase
+                      ? '#38BDF8'
+                      : '#4B5563',
+              transparent:
+                !isSelected && !isColliding && !isActiveAssemblyStep && !isAssemblyTargetBase,
+              opacity:
+                isSelected || isColliding || isActiveAssemblyStep || isAssemblyTargetBase
+                  ? 1
+                  : 0.35,
+            });
+            const edges = new THREE.LineSegments(edgesGeo, edgesMat);
+            edges.name = 'outline_edges';
+            edges.userData.disposeMaterial = true;
+            group.add(edges);
+          }
+          group.userData.outlineKey = nextOutlineKey;
         }
 
-        // Attached fasteners anchored in local board coordinates
+        // Incrementally update attached fasteners ONLY when this part's visible fasteners or audit/selection changes
         const partFasteners = fastenersByPart.get(part.id) ?? [];
+        const visibleFasteners: Array<{ f: Fastener; selected: boolean; status: string }> = [];
         for (const f of partFasteners) {
-          // In Assembly Guide mode, show a fastener only once both host and target boards are mounted
           if (props.assemblyStep > 0 && props.assemblyPlan && f.targetPartId) {
             const targetStep = props.assemblyPlan.partStepMap.get(f.targetPartId);
             if (targetStep && targetStep > props.assemblyStep) {
@@ -4168,55 +4241,96 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             }
           }
           const audit = props.fastenerAuditMap.get(f.id);
-          const fGroup = buildFastenerGroup(
-            f.type,
-            f.id === props.selectedFastenerId,
-            audit?.status
-          );
-          fGroup.position.set(
-            f.localPosition[0] * MM_TO_M,
-            f.localPosition[1] * MM_TO_M,
-            f.localPosition[2] * MM_TO_M
-          );
-          const norm = new THREE.Vector3(
-            f.localNormal[0],
-            f.localNormal[1],
-            f.localNormal[2]
-          ).normalize();
-          const q = new THREE.Quaternion().setFromUnitVectors(_upVec, norm);
-          fGroup.quaternion.copy(q);
-          fGroup.userData.fastenerId = f.id;
-          fGroup.userData.partId = part.id;
-          fGroup.userData.raycastKind = 'fastener';
-          fGroup.traverse((c) => {
-            if (c instanceof THREE.Mesh) {
-              c.userData.disposeMaterial = true;
-              c.userData.fastenerId = f.id;
-              c.userData.partId = part.id;
-              c.userData.raycastKind = 'fastener';
-            }
+          visibleFasteners.push({
+            f,
+            selected: f.id === props.selectedFastenerId,
+            status: audit?.status ?? '',
           });
-          group.add(fGroup);
         }
+        const nextFastenersKey =
+          visibleFasteners.length === 0
+            ? 'none'
+            : visibleFasteners
+                .map(
+                  ({ f, selected, status }) =>
+                    `${f.id}:${f.type}:${selected ? 1 : 0}:${status}:${f.localPosition.join(',')}:${f.localNormal.join(',')}`
+                )
+                .join('|');
 
-        rt.partsRoot.add(group);
-        rt.partNodes.set(part.id, group);
+        if (group.userData.fastenersKey !== nextFastenersKey) {
+          const prevFasteners = group.getObjectByName('fasteners_container');
+          if (prevFasteners) {
+            group.remove(prevFasteners);
+            disposeObjectTree(prevFasteners);
+          }
+          if (visibleFasteners.length > 0) {
+            const fContainer = new THREE.Group();
+            fContainer.name = 'fasteners_container';
+            for (const { f, selected } of visibleFasteners) {
+              const audit = props.fastenerAuditMap.get(f.id);
+              const fGroup = buildFastenerGroup(f.type, selected, audit?.status);
+              fGroup.position.set(
+                f.localPosition[0] * MM_TO_M,
+                f.localPosition[1] * MM_TO_M,
+                f.localPosition[2] * MM_TO_M
+              );
+              const norm = new THREE.Vector3(
+                f.localNormal[0],
+                f.localNormal[1],
+                f.localNormal[2]
+              ).normalize();
+              const q = new THREE.Quaternion().setFromUnitVectors(_upVec, norm);
+              fGroup.quaternion.copy(q);
+              fGroup.userData.fastenerId = f.id;
+              fGroup.userData.partId = part.id;
+              fGroup.userData.raycastKind = 'fastener';
+              fGroup.traverse((c) => {
+                if (c instanceof THREE.Mesh) {
+                  c.userData.disposeMaterial = true;
+                  c.userData.fastenerId = f.id;
+                  c.userData.partId = part.id;
+                  c.userData.raycastKind = 'fastener';
+                }
+              });
+              fContainer.add(fGroup);
+            }
+            group.add(fContainer);
+          }
+          group.userData.fastenersKey = nextFastenersKey;
+        }
       }
 
-      // Build carcass-mounted & articulated 3D hardware (hinge mounting plates + arms, flap gas struts,
-      // 3-stage telescopic drawer slides, stationary Tip-On latches, and nickel shelf support pins)
-      const hwRuntime = buildCabinetHardwareScene(
-        props.parts,
-        rt.partBasePos,
-        rt.partBaseQuat,
-        rt.partExplodeDir,
-        drawerTravelMap,
-        visiblePartIds
-      );
-      rt.partsRoot.add(hwRuntime.root);
-      rt.hardwareRuntime = hwRuntime;
+      // Dispose & remove ONLY parts that were deleted or hidden
+      for (const [existingId, existingNode] of Array.from(rt.partNodes.entries())) {
+        if (!visiblePartIds.has(existingId)) {
+          rt.partsRoot.remove(existingNode);
+          disposeObjectTree(existingNode);
+          rt.partNodes.delete(existingId);
+        }
+      }
 
-      // Apply current exploded & open-door/drawer transforms immediately after rebuild
+      // Rebuild carcass-mounted & articulated 3D hardware ONLY when visible parts/transforms changed
+      const nextHwKey = hwSignatureParts.join('|');
+      if (rt.partsRoot.userData.hardwareKey !== nextHwKey) {
+        if (rt.hardwareRuntime) {
+          rt.partsRoot.remove(rt.hardwareRuntime.root);
+          disposeObjectTree(rt.hardwareRuntime.root);
+          rt.hardwareRuntime = null;
+        }
+        const hwRuntime = buildCabinetHardwareScene(
+          props.parts,
+          rt.partBasePos,
+          rt.partBaseQuat,
+          rt.partExplodeDir,
+          drawerTravelMap,
+          visiblePartIds
+        );
+        rt.partsRoot.add(hwRuntime.root);
+        rt.hardwareRuntime = hwRuntime;
+        rt.partsRoot.userData.hardwareKey = nextHwKey;
+      }
+
+      // Apply current exploded & open-door/drawer transforms immediately after incremental sync
       rt.applyPartAnimations();
 
       // Fit directional shadow camera frustum tightly around furniture bounds for razor-sharp cabinet interior shadows

@@ -96,10 +96,12 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
     rafterMaterial: 'pine_timber',
     includeDeck: true,
     deckThicknessMm: 18,
-    deckMaterial: 'roof_felt',
+    deckMaterial: 'roof_shingle',
     includeGables: true,
     gableThicknessMm: 18,
     gableMaterial: 'osb3',
+    includeRidgeCap: true,
+    autoFasteners: true,
     groupRoof: true,
   });
 
@@ -136,6 +138,7 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
         centerXMm: fp.centerXMm,
         centerZMm: fp.centerZMm,
         baseYMm: fp.baseYMm,
+        ridgeAxis: fp.suggestedRidgeAxis,
         rafterMaterial: fp.dominantFrameMaterial,
         gableMaterial: fp.dominantPanelMaterial,
       }));
@@ -161,6 +164,7 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
         centerXMm: fp.centerXMm,
         centerZMm: fp.centerZMm,
         baseYMm: fp.baseYMm,
+        ridgeAxis: fp.suggestedRidgeAxis,
         rafterMaterial: fp.dominantFrameMaterial,
         gableMaterial: fp.dominantPanelMaterial,
       }));
@@ -267,7 +271,19 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
     const roofStackH =
       (roofCfg.includeRafters ? roofCfg.rafterHeightMm : 0) +
       (roofCfg.includeDeck ? roofCfg.deckThicknessMm : 0);
-    const topYMm = Math.round(roofCfg.baseYMm + riseMm + roofStackH);
+    const cosPitch = roofCfg.roofType === 'flat' ? 1 : Math.cos(pitchRad);
+    const capExtra =
+      roofCfg.roofType === 'gable' && roofCfg.includeDeck && roofCfg.includeRidgeCap
+        ? 6 / cosPitch
+        : 0;
+    const topYMm = Math.round(roofCfg.baseYMm + riseMm + roofStackH / cosPitch + capExtra);
+    const eaveDropYMm =
+      roofCfg.roofType === 'flat'
+        ? Math.round(roofCfg.baseYMm)
+        : Math.round(roofCfg.baseYMm - roofCfg.overhangEaveMm * Math.tan(pitchRad));
+    const lowEaveWarning =
+      roofCfg.roofType !== 'flat' &&
+      (eaveDropYMm < roofCfg.baseYMm - 220 || (roofCfg.baseYMm >= 500 && eaveDropYMm < 420));
 
     return {
       riseMm,
@@ -275,13 +291,15 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
       outerW,
       outerD,
       topYMm,
+      eaveDropYMm,
+      lowEaveWarning,
       gableSpan,
       shedRun,
     };
   }, [roofCfg]);
 
   const previewSummary = useMemo(() => {
-    const pitchRad = (Math.max(0, Math.min(45, cfg.roofPitchDeg)) * Math.PI) / 180;
+    const pitchRad = (Math.max(0, Math.min(55, cfg.roofPitchDeg)) * Math.PI) / 180;
     const riseMm =
       cfg.roofType === 'gable'
         ? Math.round((cfg.widthMm / 2) * Math.tan(pitchRad))
@@ -664,22 +682,44 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                       </text>
                     </svg>
 
-                    <div className="grid grid-cols-3 gap-2 pt-1 text-center text-[11px] font-mono-num">
-                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5">
+                    <div className="grid grid-cols-4 gap-1.5 pt-1 text-center text-[11px] font-mono-num">
+                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5 px-1">
                         <div className="text-[10px] text-zinc-500">Kalenica</div>
                         <div className="text-amber-300 font-semibold">+{roofSummary.riseMm} mm</div>
                       </div>
-                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5">
+                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5 px-1">
                         <div className="text-[10px] text-zinc-500">Dł. połaci</div>
                         <div className="text-zinc-200 font-semibold">{roofSummary.slopeLenMm} mm</div>
                       </div>
-                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5">
+                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 py-1.5 px-1">
                         <div className="text-[10px] text-zinc-500">Okap</div>
                         <div className="text-sky-300 font-semibold">
                           {roofCfg.overhangEaveMm}/{roofCfg.overhangGableMm}
                         </div>
                       </div>
+                      <div
+                        className={`rounded-lg border py-1.5 px-1 ${
+                          roofSummary.lowEaveWarning
+                            ? 'border-amber-500/60 bg-amber-500/10'
+                            : 'border-zinc-800 bg-zinc-900/70'
+                        }`}
+                        title="Rzędna dolnej krawędzi okapu nad podłogą (Y)"
+                      >
+                        <div className="text-[10px] text-zinc-500">Prześwit Y</div>
+                        <div
+                          className={`font-semibold ${
+                            roofSummary.lowEaveWarning ? 'text-amber-300' : 'text-emerald-300'
+                          }`}
+                        >
+                          {roofSummary.eaveDropYMm} mm
+                        </div>
+                      </div>
                     </div>
+                    {roofSummary.lowEaveWarning && (
+                      <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] text-amber-200 leading-snug">
+                        Uwaga: okap schodzi nisko (Y = {roofSummary.eaveDropYMm} mm) — sprawdź prześwit nad wejściem lub zmniejsz wysunięcie okapu.
+                      </div>
+                    )}
                   </div>
 
                   {/* Base footprint & elevation fine-tuning */}
@@ -994,8 +1034,8 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                       )}
                     </div>
 
-                    {/* 3. Triangular Gables (Gable roof only) */}
-                    {roofCfg.roofType === 'gable' && (
+                    {/* 3. Gables / Shed Side Wedges (Gable & Shed roofs) */}
+                    {(roofCfg.roofType === 'gable' || roofCfg.roofType === 'shed') && (
                       <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 space-y-2">
                         <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-zinc-100">
                           <input
@@ -1004,12 +1044,18 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                             onChange={(e) => updateRoof('includeGables', e.target.checked)}
                             className="h-4 w-4 accent-amber-500"
                           />
-                          <span>Szczyty trójkątne (zamknięcie przodu i tyłu pod dachem)</span>
+                          <span>
+                            {roofCfg.roofType === 'gable'
+                              ? 'Szczyty trójkątne (zamknięcie przodu i tyłu pod dachem)'
+                              : 'Ścianki boczne (kliny) i nadstawka pod spadek dachu'}
+                          </span>
                         </label>
                         {roofCfg.includeGables && (
                           <div className="grid grid-cols-3 gap-2 pt-1">
                             <label className="col-span-2">
-                              <span className="text-[10px] text-zinc-400">Materiał szczytów</span>
+                              <span className="text-[10px] text-zinc-400">
+                                {roofCfg.roofType === 'gable' ? 'Materiał szczytów' : 'Materiał ścianek pod dachem'}
+                              </span>
                               <select
                                 value={roofCfg.gableMaterial}
                                 onChange={(e) =>
@@ -1040,7 +1086,30 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                       </div>
                     )}
 
-                    <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-1">
+                    {/* 4. Optional Ridge Cap (Gable roof with deck) */}
+                    {roofCfg.roofType === 'gable' && roofCfg.includeDeck && (
+                      <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(roofCfg.includeRidgeCap)}
+                          onChange={(e) => updateRoof('includeRidgeCap', e.target.checked)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                        <span>Gąsior / obróbka kalenicy (uszczelnienie styku połaci)</span>
+                      </label>
+                    )}
+
+                    <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(roofCfg.autoFasteners)}
+                        onChange={(e) => updateRoof('autoFasteners', e.target.checked)}
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      <span>Automatyczne wkręty i złącza ciesielskie dachu</span>
+                    </label>
+
+                    <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
                       <input
                         type="checkbox"
                         checked={roofCfg.groupRoof}

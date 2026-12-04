@@ -17,6 +17,7 @@ import {
 } from '../types/furniture';
 import {
   computeWallSegments,
+  doesBoxIntersectRoomDoorSwing,
   findNearestWallSegment,
   getEffectiveRoomWallSlopes,
   getRoomCeilingHeightAtXZ,
@@ -25,7 +26,12 @@ import {
   getWallObstacleWorldBox,
   pointInPolygonXZ,
 } from './roomGeometry';
-import { buildArchBeamPolygon2D, sampleArchCurve2D } from './geometry';
+import {
+  buildArchBeamPolygon2D,
+  getCutoutOutlinePointsMm,
+  getPanelOuterPolygonWithCutoutsMm,
+  sampleArchCurve2D,
+} from './geometry';
 
 export interface WorldBox {
   minX: number;
@@ -226,7 +232,9 @@ function pointToSegmentDistSq(
 }
 
 /**
- * Ray-casting point-in-polygon check with boundary tolerance (mm).
+ * Ray-casting point-in-polygon check with signed boundary tolerance (mm).
+ * - toleranceMm >= 0: points within `toleranceMm` of any edge count as INSIDE.
+ * - toleranceMm < 0: points within `|toleranceMm|` of any edge count as OUTSIDE (strict interior).
  */
 export function isPointInPolygon2D(
   px: number,
@@ -243,10 +251,10 @@ export function isPointInPolygon2D(
     const [xi, yi] = poly[i];
     const [xj, yj] = poly[j];
     if (pointToSegmentDistSq(px, py, xj, yj, xi, yi) <= tolSq) {
-      return true;
+      return toleranceMm >= 0;
     }
     const intersect =
-      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
     if (intersect) inside = !inside;
   }
   return inside;
@@ -254,7 +262,8 @@ export function isPointInPolygon2D(
 
 /**
  * Checks if a world-space point (mm) lies inside the solid volume of a part.
- * Supports rectangular panels, sloped trapezoids, and arbitrary custom 2D shapes.
+ * Supports rectangular panels, sloped trapezoids, arbitrary custom 2D shapes,
+ * CSG customHoles, and internal/open-edge cutouts (rect, circle, oval, arch).
  */
 export function isWorldPointInsidePart(
   worldPoint: THREE.Vector3,
@@ -267,6 +276,7 @@ export function isWorldPointInsidePart(
     .sub(new THREE.Vector3(part.position[0], part.position[1], part.position[2]))
     .applyQuaternion(invQuat);
 
+  const hasCutouts = Boolean(part.cutouts && part.cutouts.length > 0);
   const hz = part.depth / 2 + toleranceMm;
   if (Math.abs(local.z) > hz) return false;
 
@@ -275,7 +285,12 @@ export function isWorldPointInsidePart(
     if (!isPointInPolygon2D(local.x, local.y, normalizedPoly, toleranceMm)) {
       return false;
     }
-    if (part.customHoles && part.customHoles.length > 0 && part.customPolygon && part.customPolygon.length >= 3) {
+    if (
+      part.customHoles &&
+      part.customHoles.length > 0 &&
+      part.customPolygon &&
+      part.customPolygon.length >= 3
+    ) {
       let minX = Infinity;
       let maxX = -Infinity;
       let minY = Infinity;
@@ -292,14 +307,24 @@ export function isWorldPointInsidePart(
       const cy = (minY + maxY) / 2;
       const scaleX = Math.max(6, part.width) / rawW;
       const scaleY = Math.max(6, part.height) / rawH;
+      const holeShrink = -Math.max(0.2, Math.min(0.8, Math.abs(toleranceMm)));
       for (const rawHole of part.customHoles) {
         if (!rawHole || rawHole.length < 3) continue;
         const normHole: [number, number][] = rawHole.map(([px, py]) => [
           (px - cx) * scaleX,
           (py - cy) * scaleY,
         ]);
-        // Point inside a hole is empty air (shrink check slightly so edge contact doesn't false-trigger)
-        if (isPointInPolygon2D(local.x, local.y, normHole, -Math.min(0.4, toleranceMm))) {
+        if (isPointInPolygon2D(local.x, local.y, normHole, holeShrink)) {
+          return false;
+        }
+      }
+    }
+    if (hasCutouts && part.cutouts) {
+      const holeShrink = -Math.max(0.2, Math.min(0.8, Math.abs(toleranceMm)));
+      for (const c of part.cutouts) {
+        if (c.openEdge && c.openEdge !== 'none') continue;
+        const cPoly = getCutoutOutlinePointsMm(c, part.width, part.height, 20);
+        if (cPoly.length >= 3 && isPointInPolygon2D(local.x, local.y, cPoly, holeShrink)) {
           return false;
         }
       }
@@ -319,10 +344,134 @@ export function isWorldPointInsidePart(
     const br = Math.min(part.height - 20, Math.max(0, part.slopeBottomRight ?? 0));
     const yTop = hh - (tl * (1 - u) + tr * u);
     const yBot = -hh + (bl * (1 - u) + br * u);
-    return local.y >= yBot - toleranceMm && local.y <= yTop + toleranceMm;
+    if (local.y < yBot - toleranceMm || local.y > yTop + toleranceMm) return false;
+    if (hasCutouts && part.cutouts) {
+      const holeShrink = -Math.max(0.2, Math.min(0.8, Math.abs(toleranceMm)));
+      for (const c of part.cutouts) {
+        if (c.openEdge && c.openEdge !== 'none') continue;
+        const cPoly = getCutoutOutlinePointsMm(c, part.width, part.height, 20);
+        if (cPoly.length >= 3 && isPointInPolygon2D(local.x, local.y, cPoly, holeShrink)) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
-  return Math.abs(local.y) <= hh + toleranceMm;
+  if (Math.abs(local.y) > hh + toleranceMm) return false;
+
+  // Exact parallelogram / trapezoid check for mitered profiles and roof deck panels
+  const canMiter =
+    part.kind === 'profile' ||
+    (part.kind === 'panel' &&
+      !hasCutouts &&
+      !(part.cornerRadiusMm && part.cornerRadiusMm > 0));
+  if (
+    canMiter &&
+    (Math.abs(part.beamCutStartDeg ?? 0) > 0.2 || Math.abs(part.beamCutEndDeg ?? 0) > 0.2)
+  ) {
+    const cutStartDeg = Math.max(-60, Math.min(60, part.beamCutStartDeg ?? 0));
+    const cutEndDeg = Math.max(-60, Math.min(60, part.beamCutEndDeg ?? 0));
+    const tanStart = Math.tan((cutStartDeg * Math.PI) / 180);
+    const tanEnd = Math.tan((cutEndDeg * Math.PI) / 180);
+
+    let miterAxis: 'x' | 'y' | 'z';
+    if (part.beamCutAxis === 'x' || part.beamCutAxis === 'y' || part.beamCutAxis === 'z') {
+      miterAxis = part.beamCutAxis;
+    } else if (part.kind === 'panel' && part.height <= part.width && part.height <= part.depth) {
+      const absRx = Math.abs(part.rotation?.[0] ?? 0);
+      const absRz = Math.abs(part.rotation?.[2] ?? 0);
+      miterAxis = absRz >= absRx ? 'x' : 'z';
+    } else if (part.width >= part.height && part.width >= part.depth) {
+      miterAxis = 'x';
+    } else if (part.height >= part.width && part.height >= part.depth) {
+      miterAxis = 'y';
+    } else {
+      miterAxis = 'z';
+    }
+
+    if (miterAxis === 'x') {
+      const maxShift = part.width * 0.48;
+      const dxStart = Math.max(-maxShift, Math.min(maxShift, part.height * tanStart));
+      const dxEnd = Math.max(-maxShift, Math.min(maxShift, part.height * tanEnd));
+      const poly: [number, number][] = [
+        [-hw + Math.max(0, dxStart), -hh],
+        [hw - Math.max(0, dxEnd), -hh],
+        [hw - Math.max(0, -dxEnd), hh],
+        [-hw + Math.max(0, -dxStart), hh],
+      ];
+      return isPointInPolygon2D(local.x, local.y, poly, toleranceMm);
+    }
+    if (miterAxis === 'y') {
+      const maxShift = part.height * 0.48;
+      const dyStart = Math.max(-maxShift, Math.min(maxShift, part.width * tanStart));
+      const dyEnd = Math.max(-maxShift, Math.min(maxShift, part.width * tanEnd));
+      const poly: [number, number][] = [
+        [-hw, -hh + Math.max(0, dyStart)],
+        [hw, -hh + Math.max(0, -dyStart)],
+        [hw, hh - Math.max(0, -dyEnd)],
+        [-hw, hh - Math.max(0, dyEnd)],
+      ];
+      return isPointInPolygon2D(local.x, local.y, poly, toleranceMm);
+    }
+    const hd = part.depth / 2;
+    const maxShift = part.depth * 0.48;
+    const dzStart = Math.max(-maxShift, Math.min(maxShift, part.height * tanStart));
+    const dzEnd = Math.max(-maxShift, Math.min(maxShift, part.height * tanEnd));
+    const poly: [number, number][] = [
+      [-hd + Math.max(0, dzStart), -hh],
+      [hd - Math.max(0, dzEnd), -hh],
+      [hd - Math.max(0, -dzEnd), hh],
+      [-hd + Math.max(0, -dzStart), hh],
+    ];
+    return isPointInPolygon2D(local.z, local.y, poly, toleranceMm);
+  }
+
+  // Evaluate cutouts (including open-edge arched doorways and internal holes) on primary board face
+  if (hasCutouts && part.cutouts) {
+    let faceW = part.width;
+    let faceH = part.height;
+    let fu = local.x;
+    let fv = local.y;
+    if (part.height <= part.width && part.height <= part.depth) {
+      // Extruded along Y (rotateX(-PI/2) maps shape (x, y) -> local (x, 0, -y))
+      faceW = part.width;
+      faceH = part.depth;
+      fu = local.x;
+      fv = -local.z;
+    } else if (part.width < part.height && part.width < part.depth) {
+      // Extruded along X (rotateY(PI/2) maps shape (x, y) -> local (0, y, -x))
+      faceW = part.depth;
+      faceH = part.height;
+      fu = -local.z;
+      fv = local.y;
+    }
+
+    const hasOpenEdge = part.cutouts.some((c) => c.openEdge && c.openEdge !== 'none');
+    if (hasOpenEdge) {
+      const outer = getPanelOuterPolygonWithCutoutsMm(
+        faceW,
+        faceH,
+        part.cornerRadiusMm ?? 0,
+        part.cutouts,
+        24
+      ).map(([px, py]): [number, number] => [px - faceW / 2, py - faceH / 2]);
+      if (!isPointInPolygon2D(fu, fv, outer, toleranceMm)) {
+        return false;
+      }
+    }
+
+    const holeShrink = -Math.max(0.2, Math.min(0.8, Math.abs(toleranceMm)));
+    for (const c of part.cutouts) {
+      if (c.openEdge && c.openEdge !== 'none') continue;
+      const cPoly = getCutoutOutlinePointsMm(c, faceW, faceH, 20);
+      if (cPoly.length >= 3 && isPointInPolygon2D(fu, fv, cPoly, holeShrink)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -436,15 +585,83 @@ export function snapPartToNeighbors(
   };
 }
 
+interface PartObb {
+  center: THREE.Vector3;
+  axes: [THREE.Vector3, THREE.Vector3, THREE.Vector3];
+  half: [number, number, number];
+}
+
+function buildPartObb(part: FurniturePart): PartObb {
+  const q = getPartQuaternion(part);
+  return {
+    center: new THREE.Vector3(part.position[0], part.position[1], part.position[2]),
+    axes: [
+      new THREE.Vector3(1, 0, 0).applyQuaternion(q),
+      new THREE.Vector3(0, 1, 0).applyQuaternion(q),
+      new THREE.Vector3(0, 0, 1).applyQuaternion(q),
+    ],
+    half: [part.width * 0.5, part.height * 0.5, part.depth * 0.5],
+  };
+}
+
+/**
+ * Exact 15-axis 3D Separating Axis Theorem (SAT) overlap test for two Oriented Bounding Boxes.
+ * Returns minimum penetration depth in mm (> toleranceMm if colliding), or 0 if separated.
+ */
+function obbOverlapSatMm(a: PartObb, b: PartObb, toleranceMm: number): number {
+  const diff = new THREE.Vector3().subVectors(b.center, a.center);
+  let minOverlap = Infinity;
+
+  const testAxis = (axis: THREE.Vector3): boolean => {
+    const lenSq = axis.lengthSq();
+    if (lenSq < 1e-8) return true; // parallel cross-product axis -> skip
+    const invLen = 1 / Math.sqrt(lenSq);
+    const nx = axis.x * invLen;
+    const ny = axis.y * invLen;
+    const nz = axis.z * invLen;
+
+    const rA =
+      a.half[0] * Math.abs(a.axes[0].x * nx + a.axes[0].y * ny + a.axes[0].z * nz) +
+      a.half[1] * Math.abs(a.axes[1].x * nx + a.axes[1].y * ny + a.axes[1].z * nz) +
+      a.half[2] * Math.abs(a.axes[2].x * nx + a.axes[2].y * ny + a.axes[2].z * nz);
+    const rB =
+      b.half[0] * Math.abs(b.axes[0].x * nx + b.axes[0].y * ny + b.axes[0].z * nz) +
+      b.half[1] * Math.abs(b.axes[1].x * nx + b.axes[1].y * ny + b.axes[1].z * nz) +
+      b.half[2] * Math.abs(b.axes[2].x * nx + b.axes[2].y * ny + b.axes[2].z * nz);
+    const dist = Math.abs(diff.x * nx + diff.y * ny + diff.z * nz);
+    const overlap = rA + rB - dist;
+    if (overlap <= toleranceMm) return false;
+    if (overlap < minOverlap) minOverlap = overlap;
+    return true;
+  };
+
+  for (let i = 0; i < 3; i++) {
+    if (!testAxis(a.axes[i])) return 0;
+  }
+  for (let j = 0; j < 3; j++) {
+    if (!testAxis(b.axes[j])) return 0;
+  }
+  const cross = new THREE.Vector3();
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      cross.crossVectors(a.axes[i], b.axes[j]);
+      if (!testAxis(cross)) return 0;
+    }
+  }
+  return Number.isFinite(minOverlap) ? minOverlap : 0;
+}
+
 /**
  * Real-time collision detection between boards (> toleranceMm overlap in 3D).
- * Handles custom 2D shapes and sloped panels accurately without false positives in cutouts.
+ * Uses exact 15-axis 3D SAT for oriented boxes (zero false negatives on diagonal rafters/braces)
+ * and cutout-/polygon-aware narrow-phase refinement for custom shapes, sloped panels, and arch doorways.
  */
 export function detectPartCollisions(
   parts: FurniturePart[],
   toleranceMm = 2.0
 ): CollisionReport {
   const boxes = parts.map((p) => getPartWorldBox(p));
+  const obbs = parts.map((p) => buildPartObb(p));
   const collidingIds = new Set<string>();
   const pairs: CollisionPair[] = [];
   const samplePt = new THREE.Vector3();
@@ -485,23 +702,40 @@ export function detectPartCollisions(
         continue;
       }
 
-      // Check if either part is rotated non-orthogonally, sloped, or custom polygon
-      const needsExactSample =
+      // Exact 15-axis 3D SAT check for oriented bounding boxes (eliminates false positives & false negatives on angled beams!)
+      const satOverlap = obbOverlapSatMm(obbs[i], obbs[j], toleranceMm);
+      if (satOverlap <= toleranceMm) {
+        continue;
+      }
+
+      // Refine narrow-phase when either part has non-box geometry (custom polygon, sloped panel, miter cuts, or cutouts/arches)
+      const hasCutoutsA = Boolean(a.cutouts && a.cutouts.length > 0);
+      const hasCutoutsB = Boolean(b.cutouts && b.cutouts.length > 0);
+      const hasMiterA =
+        (a.kind === 'profile' || a.kind === 'panel') &&
+        (Math.abs(a.beamCutStartDeg ?? 0) > 0.2 || Math.abs(a.beamCutEndDeg ?? 0) > 0.2);
+      const hasMiterB =
+        (b.kind === 'profile' || b.kind === 'panel') &&
+        (Math.abs(b.beamCutStartDeg ?? 0) > 0.2 || Math.abs(b.beamCutEndDeg ?? 0) > 0.2);
+      const needsShapeNarrowPhase =
         a.kind === 'custom' ||
         b.kind === 'custom' ||
         a.kind === 'sloped' ||
         b.kind === 'sloped' ||
-        a.rotation.some((r) => Math.abs(r % 90) > 0.5) ||
-        b.rotation.some((r) => Math.abs(r % 90) > 0.5);
+        hasCutoutsA ||
+        hasCutoutsB ||
+        hasMiterA ||
+        hasMiterB;
 
-      if (needsExactSample) {
+      if (needsShapeNarrowPhase) {
         let hit = false;
-        const steps = [0.2, 0.5, 0.8];
+        // Symmetric 5x5x5 interior + near-rim grid inside overlap AABB (catches thin rim, miter & cutout overlaps)
+        const steps = [0.08, 0.28, 0.5, 0.72, 0.92];
         for (const fx of steps) {
           if (hit) break;
           for (const fy of steps) {
             if (hit) break;
-            for (const fz of [0.3, 0.7]) {
+            for (const fz of steps) {
               samplePt.set(
                 oxMin + dx * fx,
                 oyMin + dy * fy,
@@ -527,7 +761,7 @@ export function detectPartCollisions(
         bId: b.id,
         aName: a.name,
         bName: b.name,
-        overlapMm: Math.round(Math.min(dx, dy, dz)),
+        overlapMm: Math.round(Math.min(dx, dy, dz, satOverlap)),
       });
     }
   }
@@ -1769,24 +2003,51 @@ function orient2D(a: [number, number], b: [number, number], c: [number, number])
   return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 }
 
+function pointOnSegmentStrict2D(
+  p: [number, number],
+  a: [number, number],
+  b: [number, number],
+  tol = 1e-4
+): boolean {
+  const minX = Math.min(a[0], b[0]) - tol;
+  const maxX = Math.max(a[0], b[0]) + tol;
+  const minY = Math.min(a[1], b[1]) - tol;
+  const maxY = Math.max(a[1], b[1]) + tol;
+  return p[0] >= minX && p[0] <= maxX && p[1] >= minY && p[1] <= maxY;
+}
+
 function segmentsProperlyIntersect(
   a: [number, number],
   b: [number, number],
   c: [number, number],
   d: [number, number]
 ): boolean {
-  const eps = 1e-4;
+  const lenAB = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  const lenCD = Math.hypot(d[0] - c[0], d[1] - c[1]);
+  if (lenAB < 1e-7 || lenCD < 1e-7) return false;
+
+  // Scale-invariant relative tolerance for orientation predicates (mm²)
+  const eps = Math.max(1e-7, 1e-9 * lenAB * lenCD);
   const o1 = orient2D(a, b, c);
   const o2 = orient2D(a, b, d);
   const o3 = orient2D(c, d, a);
   const o4 = orient2D(c, d, b);
 
+  // Strict crossing intersection
   if (
     ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
     ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
   ) {
     return true;
   }
+
+  // Collinear overlap or T-junction (catches zero-area folded spikes and retracing edges)
+  const colTol = Math.max(1e-4, 1e-6 * lenAB * lenCD);
+  if (Math.abs(o1) <= colTol && pointOnSegmentStrict2D(c, a, b)) return true;
+  if (Math.abs(o2) <= colTol && pointOnSegmentStrict2D(d, a, b)) return true;
+  if (Math.abs(o3) <= colTol && pointOnSegmentStrict2D(a, c, d)) return true;
+  if (Math.abs(o4) <= colTol && pointOnSegmentStrict2D(b, c, d)) return true;
+
   return false;
 }
 
@@ -2520,16 +2781,26 @@ export function analyzeShelfDeflection(
     const dz = b.maxZ - b.minZ;
 
     // Only evaluate horizontal shelves/tops (not floor-resting base boards sitting on Y=0)
+    // Supports BOTH X-spanning shelves AND 90°-rotated Z-spanning shelves!
+    const spanAlongX = dx >= dz;
+    const primarySpan = spanAlongX ? dx : dz;
+    const crossWidth = spanAlongX ? dz : dx;
     const isHorizontalBoard =
+      Math.abs(p.rotation[0] % 90) < 2 &&
       Math.abs(p.rotation[2] % 90) < 2 &&
       dy <= 44 &&
-      dx >= 320 &&
-      dz >= 140 &&
+      primarySpan >= 320 &&
+      crossWidth >= 140 &&
       b.minY > 35;
 
     if (!isHorizontalBoard) continue;
 
-    // Collect X positions of all vertical structural supports underneath or abutting this shelf
+    const pMinS = spanAlongX ? b.minX : b.minZ;
+    const pMaxS = spanAlongX ? b.maxX : b.maxZ;
+    const pMinC = spanAlongX ? b.minZ : b.minX;
+    const pMaxC = spanAlongX ? b.maxZ : b.maxX;
+
+    // Collect support intervals along the true primary span axis (X or Z)
     const supportIntervals: Array<[number, number]> = [];
     let continuousPlinthUnderCount = 0;
 
@@ -2544,54 +2815,60 @@ export function analyzeShelfDeflection(
       }
       const ob = boxes.get(other.id)!;
       const ody = ob.maxY - ob.minY;
-      const odx = ob.maxX - ob.minX;
+      const oMinS = spanAlongX ? ob.minX : ob.minZ;
+      const oMaxS = spanAlongX ? ob.maxX : ob.maxZ;
+      const oMinC = spanAlongX ? ob.minZ : ob.minX;
+      const oMaxC = spanAlongX ? ob.maxZ : ob.maxX;
+      const oSpanS = oMaxS - oMinS;
+      const oSpanC = oMaxC - oMinC;
+
       // Ignore thin horizontal boards; keep vertical walls, dividers, posts, legs, plinths
       if (ody < 45) continue;
 
-      const zOverlap = Math.min(b.maxZ, ob.maxZ) - Math.max(b.minZ, ob.minZ);
-      if (zOverlap < 14) continue;
+      const crossOverlap = Math.min(pMaxC, oMaxC) - Math.max(pMinC, oMinC);
+      if (crossOverlap < 14) continue;
 
-      // Support either sits directly underneath (ob.maxY ≈ b.minY), suspends from above (vertical divider on bottom deck), OR flanks the shelf vertically
-      const supportsUnder = ob.maxY >= b.minY - 8 && ob.maxY <= b.minY + 12 && ob.minY < b.minY - 20;
+      const supportsUnder =
+        ob.maxY >= b.minY - 8 && ob.maxY <= b.minY + 12 && ob.minY < b.minY - 20;
       const supportsAbove =
         ob.minY >= b.maxY - 12 &&
         ob.minY <= b.maxY + 8 &&
         ob.maxY > b.maxY + 120 &&
-        odx <= 90 &&
-        ob.maxX >= b.minX - 8 &&
-        ob.minX <= b.maxX + 8;
+        oSpanS <= 90 &&
+        oMaxS >= pMinS - 8 &&
+        oMinS <= pMaxS + 8;
       const flanksVertical =
         ob.minY <= b.minY + 12 &&
         ob.maxY >= b.maxY - 12 &&
-        odx <= 90 &&
-        ob.maxX >= b.minX - 8 &&
-        ob.minX <= b.maxX + 8;
+        oSpanS <= 90 &&
+        oMaxS >= pMinS - 8 &&
+        oMinS <= pMaxS + 8;
 
       if (supportsUnder || supportsAbove || flanksVertical) {
-        // Ignore thin rear HDF/back wall (it does not prevent front-edge shelf sag)
-        const isRearBackWall =
-          ob.maxZ - ob.minZ <= 24 && ob.maxZ <= b.minZ + 32 && !supportsUnder;
-        if (isRearBackWall) continue;
+        // Ignore thin rear back wall running flush behind the shelf (does not prevent front-edge sag)
+        const isThinRearWall =
+          oSpanC <= 24 &&
+          (oMaxC <= pMinC + 32 || oMinC >= pMaxC - 32) &&
+          !supportsUnder;
+        if (isThinRearWall) continue;
 
-        // Full-width plinth board running directly underneath bottom deck stiffens it continuously along X
-        if (supportsUnder && odx >= dx * 0.7 && b.minY <= 220) {
+        if (supportsUnder && oSpanS >= primarySpan * 0.7 && b.minY <= 220) {
           continuousPlinthUnderCount += 1;
         }
 
-        const clampedMin = Math.max(b.minX, ob.minX);
-        const clampedMax = Math.min(b.maxX, ob.maxX);
+        const clampedMin = Math.max(pMinS, oMinS);
+        const clampedMax = Math.min(pMaxS, oMaxS);
         if (clampedMax >= clampedMin - 8) {
           supportIntervals.push([clampedMin, clampedMax]);
         }
       }
     }
 
-    // Bottom deck supported continuously by front+back plinths (or full-width plinth) does not sag as a free shelf
     if (continuousPlinthUnderCount >= 1) {
       continue;
     }
 
-    // Sort & merge overlapping support intervals along X to compute true longest clear unsupported gap
+    // Sort & merge overlapping support intervals along the primary span axis
     supportIntervals.sort((u, v) => u[0] - v[0]);
     const merged: Array<[number, number]> = [];
     for (const iv of supportIntervals) {
@@ -2602,32 +2879,65 @@ export function analyzeShelfDeflection(
       }
     }
 
-    let maxSpanMm = dx;
-    if (merged.length > 0) {
-      let longest = 0;
-      longest = Math.max(longest, merged[0][0] - b.minX);
-      for (let i = 0; i < merged.length - 1; i++) {
-        longest = Math.max(longest, merged[i + 1][0] - merged[i][1]);
+    // Evaluate BOTH interior simply-supported spans (5/384) AND unsupported end cantilevers (1/8 = 9.6x)
+    const E = getMaterialElasticModulusMpa(p.materialId);
+    const thicknessMm = Math.max(4, Math.round(dy));
+    const depthMm = Math.max(80, Math.round(crossWidth));
+    // Deduct largest internal cutout width across the cross-section from effective bending width
+    let maxCutoutCrossMm = 0;
+    if (p.cutouts && p.cutouts.length > 0) {
+      for (const c of p.cutouts) {
+        const cCross =
+          c.shape === 'circle' ? (c.diameterMm ?? c.widthMm) : Math.min(c.widthMm, c.heightMm);
+        if (cCross > maxCutoutCrossMm) maxCutoutCrossMm = cCross;
       }
-      longest = Math.max(longest, b.maxX - merged[merged.length - 1][1]);
-      maxSpanMm = Math.max(120, Math.round(longest));
-    } else {
-      maxSpanMm = Math.round(dx);
+    }
+    const effectiveSectionWidthMm = Math.max(depthMm * 0.35, depthMm - maxCutoutCrossMm);
+    const I = (effectiveSectionWidthMm * Math.pow(thicknessMm, 3)) / 12; // mm⁴
+    const wNPerMm = (loadKgPerM * 9.81) / 1000;
+    const creepFactor =
+      p.materialId.startsWith('steel') || p.materialId === 'glass_clear' ? 1.0 : 1.35;
+
+    let maxSpanMm = Math.round(primarySpan);
+    let rawDeflectionMm =
+      ((5 * wNPerMm * Math.pow(maxSpanMm, 4)) / (384 * E * I)) * creepFactor;
+    let isCantileverCritical = false;
+
+    if (merged.length > 0) {
+      let bestDefl = 0;
+      let governingSpan = 120;
+
+      // Interior simply-supported spans between consecutive supports
+      for (let i = 0; i < merged.length - 1; i++) {
+        const sLen = Math.max(120, Math.round(merged[i + 1][0] - merged[i][1]));
+        const sDefl = ((5 * wNPerMm * Math.pow(sLen, 4)) / (384 * E * I)) * creepFactor;
+        if (sDefl >= bestDefl) {
+          bestDefl = sDefl;
+          governingSpan = sLen;
+          isCantileverCritical = false;
+        }
+      }
+
+      // Left & right free cantilever overhangs: δ_cantilever = w * L⁴ / (8 * E * I)
+      const leftOverhang = merged[0][0] - pMinS;
+      const rightOverhang = pMaxS - merged[merged.length - 1][1];
+      for (const ov of [leftOverhang, rightOverhang]) {
+        if (ov > 40) {
+          const cLen = Math.round(ov);
+          const cDefl = ((wNPerMm * Math.pow(cLen, 4)) / (8 * E * I)) * creepFactor;
+          if (cDefl > bestDefl) {
+            bestDefl = cDefl;
+            governingSpan = cLen;
+            isCantileverCritical = true;
+          }
+        }
+      }
+
+      maxSpanMm = governingSpan;
+      rawDeflectionMm = bestDefl;
     }
 
-    // Euler-Bernoulli simply-supported beam deflection: δ = 5 * w * L⁴ / (384 * E * I)
-    // Units: N and mm (1 MPa = 1 N/mm²). w [N/mm] = (loadKgPerM * 9.81) / 1000
-    const E = getMaterialElasticModulusMpa(p.materialId);
-    const thicknessMm = Math.max(4, Math.round(p.height));
-    const depthMm = Math.max(80, Math.round(p.depth));
-    const I = (depthMm * Math.pow(thicknessMm, 3)) / 12; // mm⁴
-    const wNPerMm = (loadKgPerM * 9.81) / 1000;
     const L = maxSpanMm;
-
-    // Long-term wood creep factor (~1.35× immediate elastic sag for furniture boards)
-    const creepFactor = p.materialId.startsWith('steel') || p.materialId === 'glass_clear' ? 1.0 : 1.35;
-    const rawDeflectionMm =
-      ((5 * wNPerMm * Math.pow(L, 4)) / (384 * E * I)) * creepFactor;
     const deflectionMm = Math.round(rawDeflectionMm * 100) / 100;
     const spanLoadKg = Math.round((loadKgPerM * (L / 1000)) * 10) / 10;
 
@@ -2644,10 +2954,14 @@ export function analyzeShelfDeflection(
     let recommendation = `Sztywność OK — ugięcie ~${deflectionMm.toFixed(1)} mm przy ${spanLoadKg} kg (udźwig bezpieczny ok. ${safeMaxLoadKg} kg).`;
     if (deflectionMm >= limitCrit) {
       status = 'critical';
-      recommendation = `Ryzyko ugięcia (${deflectionMm.toFixed(1)} mm na rozpiętości ${L} mm)! Dodaj przegrodę pionową lub zwiększ grubość płyty do min. 22–25 mm.`;
+      recommendation = isCantileverCritical
+        ? `Ryzyko ugięcia wspornika (${deflectionMm.toFixed(1)} mm na przewieszeniu ${L} mm)! Podeprzyj wolny koniec lub skróć wysięg.`
+        : `Ryzyko ugięcia (${deflectionMm.toFixed(1)} mm na rozpiętości ${L} mm)! Dodaj przegrodę pionową lub zwiększ grubość płyty do min. 22–25 mm.`;
     } else if (deflectionMm >= limitWarn) {
       status = 'warning';
-      recommendation = `Graniczna rozpiętość (${L} mm, ugięcie ~${deflectionMm.toFixed(1)} mm). Pod ciężkie książki/narzędzia warto dodać podparcie pośrodku.`;
+      recommendation = isCantileverCritical
+        ? `Graniczne przewieszenie wspornikowe (${L} mm, ugięcie ~${deflectionMm.toFixed(1)} mm). Warto dodać wspornik pod wolnym końcem.`
+        : `Graniczna rozpiętość (${L} mm, ugięcie ~${deflectionMm.toFixed(1)} mm). Pod ciężkie książki/narzędzia warto dodać podparcie pośrodku.`;
     }
 
     result.set(p.id, {
@@ -2866,7 +3180,12 @@ export function auditRoomClearances(
       const ox = Math.min(b.maxX, db.maxX) - Math.max(b.minX, db.minX);
       const oy = Math.min(b.maxY, db.maxY) - Math.max(b.minY, db.minY);
       const oz = Math.min(b.maxZ, db.maxZ) - Math.max(b.minZ, db.minZ);
-      if (ox > 15 && oy > 15 && oz > 15) {
+      if (
+        ox > 15 &&
+        oy > 15 &&
+        oz > 15 &&
+        doesBoxIntersectRoomDoorSwing(b, op, wallSegments, 15)
+      ) {
         issues.push({
           partId: p.id,
           partName: p.name,
@@ -3733,35 +4052,36 @@ function resolveLocalDimMapForRotation(
     THREE.MathUtils.degToRad(rotationDeg[2]),
     'XYZ'
   );
-  const localAxes: Array<{ dim: 'width' | 'height' | 'depth'; vec: THREE.Vector3 }> = [
-    { dim: 'width', vec: new THREE.Vector3(1, 0, 0).applyEuler(euler) },
-    { dim: 'height', vec: new THREE.Vector3(0, 1, 0).applyEuler(euler) },
-    { dim: 'depth', vec: new THREE.Vector3(0, 0, 1).applyEuler(euler) },
+  const vecByDim: Record<'width' | 'height' | 'depth', THREE.Vector3> = {
+    width: new THREE.Vector3(1, 0, 0).applyEuler(euler),
+    height: new THREE.Vector3(0, 1, 0).applyEuler(euler),
+    depth: new THREE.Vector3(0, 0, 1).applyEuler(euler),
+  };
+
+  // Exhaustively evaluate all 6 axis permutations to find the globally optimal alignment
+  const perms: Array<['width' | 'height' | 'depth', 'width' | 'height' | 'depth', 'width' | 'height' | 'depth']> = [
+    ['width', 'height', 'depth'],
+    ['width', 'depth', 'height'],
+    ['height', 'width', 'depth'],
+    ['height', 'depth', 'width'],
+    ['depth', 'width', 'height'],
+    ['depth', 'height', 'width'],
   ];
 
-  const used = new Set<'width' | 'height' | 'depth'>();
-  const out: Partial<Record<'x' | 'y' | 'z', 'width' | 'height' | 'depth'>> = {};
-
-  for (const [wIdx, wAxis] of [
-    [0, 'x'],
-    [1, 'y'],
-    [2, 'z'],
-  ] as const) {
-    let bestDim: 'width' | 'height' | 'depth' = wIdx === 0 ? 'width' : wIdx === 1 ? 'height' : 'depth';
-    let bestAbs = -1;
-    for (const la of localAxes) {
-      if (used.has(la.dim)) continue;
-      const val = Math.abs(wIdx === 0 ? la.vec.x : wIdx === 1 ? la.vec.y : la.vec.z);
-      if (val > bestAbs) {
-        bestAbs = val;
-        bestDim = la.dim;
-      }
+  let bestPerm = perms[0];
+  let bestScore = -1;
+  for (const perm of perms) {
+    const score =
+      Math.abs(vecByDim[perm[0]].x) +
+      Math.abs(vecByDim[perm[1]].y) +
+      Math.abs(vecByDim[perm[2]].z);
+    if (score > bestScore + 1e-9) {
+      bestScore = score;
+      bestPerm = perm;
     }
-    used.add(bestDim);
-    out[wAxis] = bestDim;
   }
 
-  return out as Record<'x' | 'y' | 'z', 'width' | 'height' | 'depth'>;
+  return { x: bestPerm[0], y: bestPerm[1], z: bestPerm[2] };
 }
 
 // ============================================================================
@@ -3866,9 +4186,10 @@ function toClosedClipRing(pts: [number, number][]): [number, number][] {
 
 /**
  * Offsets a simple CCW 2D polygon outward by `offsetMm` (or inward if negative),
- * with miter clamping so acute corners never spike.
+ * with index-safe miter clamping AND topological self-intersection cleanup via
+ * boolean edge-capsule union/difference whenever concave or short edges collide.
  */
-function offsetPolygonOutward2D(
+export function offsetPolygonOutward2D(
   ring: [number, number][],
   offsetMm: number
 ): [number, number][] {
@@ -3878,8 +4199,18 @@ function offsetPolygonOutward2D(
   if (Math.abs(offsetMm) <= 0.05) return ccw;
 
   const n = ccw.length;
-  const edges: Array<{ ax: number; ay: number; dx: number; dy: number; nx: number; ny: number }> =
-    [];
+  const edges: Array<{
+    origX: number;
+    origY: number;
+    endX: number;
+    endY: number;
+    ax: number;
+    ay: number;
+    dx: number;
+    dy: number;
+    nx: number;
+    ny: number;
+  }> = [];
   for (let i = 0; i < n; i++) {
     const a = ccw[i];
     const b = ccw[(i + 1) % n];
@@ -3893,6 +4224,10 @@ function offsetPolygonOutward2D(
     const nx = uy;
     const ny = -ux;
     edges.push({
+      origX: a[0],
+      origY: a[1],
+      endX: b[0],
+      endY: b[1],
       ax: a[0] + nx * offsetMm,
       ay: a[1] + ny * offsetMm,
       dx: ux,
@@ -3909,27 +4244,82 @@ function offsetPolygonOutward2D(
   for (let i = 0; i < m; i++) {
     const e1 = edges[(i - 1 + m) % m];
     const e2 = edges[i];
-    const orig = ccw[i];
+    const origX = e2.origX;
+    const origY = e2.origY;
     const denom = e1.dx * e2.dy - e1.dy * e2.dx;
     if (Math.abs(denom) < 1e-4) {
       const mx = e1.nx + e2.nx;
       const my = e1.ny + e2.ny;
       const ml = Math.hypot(mx, my) || 1;
-      result.push([orig[0] + (mx / ml) * offsetMm, orig[1] + (my / ml) * offsetMm]);
+      result.push([origX + (mx / ml) * offsetMm, origY + (my / ml) * offsetMm]);
     } else {
       const t = ((e2.ax - e1.ax) * e2.dy - (e2.ay - e1.ay) * e2.dx) / denom;
       let ix = e1.ax + t * e1.dx;
       let iy = e1.ay + t * e1.dy;
-      const dist = Math.hypot(ix - orig[0], iy - orig[1]);
+      const dist = Math.hypot(ix - origX, iy - origY);
       if (dist > maxMiter) {
         const s = maxMiter / dist;
-        ix = orig[0] + (ix - orig[0]) * s;
-        iy = orig[1] + (iy - orig[1]) * s;
+        ix = origX + (ix - origX) * s;
+        iy = origY + (iy - origY) * s;
       }
       result.push([ix, iy]);
     }
   }
-  return result;
+
+  // Verify topological validity: no self-intersections and preserved CCW orientation
+  const signedArea = polygonSignedArea2D(result);
+  const hasSelfHit =
+    signedArea <= 1e-3 || findSelfIntersectingEdges(result, true).size > 0;
+  if (!hasSelfHit) {
+    return result;
+  }
+
+  // Topological fallback: exact Minkowski-style boolean edge-band + miter-cap union/difference
+  try {
+    const d = Math.abs(offsetMm);
+    const baseClip: [number, number][][] = [toClosedClipRing(ccw)];
+    const bands: [number, number][][][] = [];
+    for (const e of edges) {
+      const b0: [number, number] = [e.origX - e.nx * d, e.origY - e.ny * d];
+      const b1: [number, number] = [e.endX - e.nx * d, e.endY - e.ny * d];
+      const b2: [number, number] = [e.endX + e.nx * d, e.endY + e.ny * d];
+      const b3: [number, number] = [e.origX + e.nx * d, e.origY + e.ny * d];
+      bands.push([toClosedClipRing(ensurePolygonCCW([b0, b1, b2, b3]))]);
+
+      // Octagonal vertex cap prevents concave notches & keeps sharp miter bounded
+      const cap: [number, number][] = [];
+      for (let k = 0; k < 8; k++) {
+        const ang = (k / 8) * Math.PI * 2;
+        cap.push([e.origX + d * Math.cos(ang), e.origY + d * Math.sin(ang)]);
+      }
+      bands.push([toClosedClipRing(cap)]);
+    }
+
+    const res =
+      offsetMm > 0
+        ? polygonClipping.union(baseClip, ...bands)
+        : polygonClipping.difference(baseClip, ...bands);
+
+    let bestRing: [number, number][] = [];
+    let bestArea = 0;
+    for (const poly of res) {
+      if (!poly || poly.length === 0) continue;
+      const cand = ensurePolygonCCW(cleanAndSimplifyRing2D(poly[0], 0.25, 0.12));
+      if (cand.length < 3) continue;
+      const a = Math.abs(polygonSignedArea2D(cand));
+      if (a > bestArea) {
+        bestArea = a;
+        bestRing = cand;
+      }
+    }
+    if (bestRing.length >= 3) {
+      return bestRing;
+    }
+  } catch {
+    // Fall through to cleaned result below
+  }
+
+  return offsetMm < 0 ? [] : result;
 }
 
 function getWorldUVAxes(thinAxis: AxisKey): {
@@ -4431,14 +4821,29 @@ function solveWallCavitiesInPlaneCSG(
         ? cav.holeRings.map((hr) => toLocalRing(hr))
         : undefined;
 
+    // Derive width/height directly from the quantized customPolygon bounds (0.1 mm precision)
+    // so buildPartGeometry never introduces ±0.5 mm affine stretch drift!
+    let pMinX = Infinity;
+    let pMaxX = -Infinity;
+    let pMinY = Infinity;
+    let pMaxY = -Infinity;
+    for (const [px, py] of customPolygon) {
+      if (px < pMinX) pMinX = px;
+      if (px > pMaxX) pMaxX = px;
+      if (py < pMinY) pMinY = py;
+      if (py > pMaxY) pMaxY = py;
+    }
+    const exactPolyW = Math.max(12, r1(pMaxX - pMinX));
+    const exactPolyH = Math.max(12, r1(pMaxY - pMinY));
+
     return {
       label: shapeLabel,
       worldSize: { width: worldW, height: worldH, depth: worldD },
       patch: {
         kind: 'custom',
-        width: Math.round(cavW),
-        height: Math.round(cavH),
-        depth: Math.round(thickness),
+        width: exactPolyW,
+        height: exactPolyH,
+        depth: r1(thickness),
         rotation,
         position: pos,
         customPolygon,
@@ -4875,7 +5280,7 @@ export function detectWallArchOpeningForBoard(
   board: FurniturePart,
   allParts: FurniturePart[]
 ): { cutout: PartCutout; archName: string; coversBottomSill: boolean } | null {
-  if (board.kind !== 'panel' && board.kind !== 'sloped') return null;
+  if (board.kind !== 'panel' && board.kind !== 'sloped' && board.kind !== 'door') return null;
   if (board.archBeam || board.connectorKind) return null;
 
   const boardBox = getPartWorldBox(board);
@@ -4909,7 +5314,7 @@ export function detectWallArchOpeningForBoard(
 
     // Arch must sit within the board's face span
     if (aU.min < boardU.min - 12 || aU.max > boardU.max + 12) continue;
-    if (ab.maxY > boardBox.maxY - 5 || ab.minY < boardBox.minY + 10) continue;
+    if (ab.maxY > boardBox.maxY + 5 || ab.minY < boardBox.minY + 10) continue;
 
     if (!bestMatch || gapThin < bestMatch.gapThin) {
       bestMatch = { archPart: other, archBox: ab, gapThin };
@@ -4974,16 +5379,26 @@ export function detectWallArchOpeningForBoard(
   if (openWidthRaw < 40) return null;
   const openCenterU = (openMinU + openMaxU) / 2;
 
-  // Detect horizontal bottom sill ("podwalina") spanning beneath the doorway opening
+  // Detect horizontal bottom sill ("podwalina") OR floor platform ("podłoga") spanning beneath the doorway
   let sillTopY: number | null = null;
-  for (const wp of wallParts) {
-    const cU = getBoxSpan(wp.box, uAxis);
-    const cV = getBoxSpan(wp.box, 'y');
-    if (cV.size >= cU.size * 0.65) continue; // must be horizontal beam
-    if (cU.min > openMinU + 20 || cU.max < openMaxU - 20) continue;
+  for (const other of allParts) {
+    if (other.id === board.id || other.id === archPart.id || other.hidden) continue;
+    if (other.kind === 'appliance' || other.connectorKind) continue;
+    const ob = getPartWorldBox(other);
+    const oThin = getBoxSpan(ob, thinAxis);
+    // Must overlap the wall plane behind the cladding board (works for both 50mm sill beam AND deep floor slab!)
+    const overlapWithArch = Math.min(oThin.max, aThin.max) - Math.max(oThin.min, aThin.min);
+    const gapToBoard = Math.max(0, oThin.min - boardThin.max, boardThin.min - oThin.max);
+    if (overlapWithArch < 4 && gapToBoard > 60) continue;
+
+    const cU = getBoxSpan(ob, uAxis);
+    const cV = getBoxSpan(ob, 'y');
+    if (cV.size >= cU.size * 0.65) continue; // must be horizontal element
+    const overlapU = Math.min(cU.max, openMaxU) - Math.max(cU.min, openMinU);
+    if (overlapU < openWidthRaw * 0.5) continue;
     if (cV.max > archBox.minY - 20) continue;
-    if (cV.min > boardBox.minY + 40) continue;
-    if (sillTopY === null || cV.max > sillTopY) {
+    if (cV.min > boardBox.minY + 45) continue;
+    if (cV.max >= boardBox.minY + 12 && (sillTopY === null || cV.max > sillTopY)) {
       sillTopY = cV.max;
     }
   }
@@ -4992,7 +5407,7 @@ export function detectWallArchOpeningForBoard(
   const boardMinDim = Math.min(board.width, board.height, board.depth);
   const bevelMm = Math.min(1.4, boardMinDim * 0.14);
 
-  // If a bottom sill exists and sits at least 12 mm above board bottom, cover the sill cleanly!
+  // If a bottom sill / floor slab exists and sits at least 12 mm above board bottom, cover it cleanly!
   const coversBottomSill = sillTopY !== null && sillTopY >= boardBox.minY + 12;
   const openBottomY = coversBottomSill ? sillTopY! : boardBox.minY;
   const openHeightRaw = innerCrownY - openBottomY;
@@ -5002,7 +5417,7 @@ export function detectWallArchOpeningForBoard(
   const archRiseMm = Math.round((innerRiseRaw + bevelMm) * 10) / 10;
   const heightMm = Math.round((openHeightRaw + (coversBottomSill ? bevelMm * 2 : bevelMm)) * 10) / 10;
 
-  if (widthMm >= boardU.size - 16 || heightMm >= spanY - 12) {
+  if (widthMm >= boardU.size - 8 || heightMm >= spanY - 8) {
     return null;
   }
 
@@ -5713,31 +6128,109 @@ export function fitPartToTarget(
   );
 
   if (options.mode === 'surface_cover') {
-    const tSpanX = Math.max(10, targetBox.maxX - targetBox.minX);
-    const tSpanY = Math.max(10, targetBox.maxY - targetBox.minY);
-    const tSpanZ = Math.max(10, targetBox.maxZ - targetBox.minZ);
-    const tCenterX = (targetBox.minX + targetBox.maxX) / 2;
-    const tCenterY = (targetBox.minY + targetBox.maxY) / 2;
-    const tCenterZ = (targetBox.minZ + targetBox.maxZ) / 2;
+    const envelope = resolveSmartSurfaceCoverEnvelope(
+      part,
+      targetParts,
+      targetBox,
+      allParts,
+      axis,
+      sign,
+      boardThickness,
+      clearance
+    );
 
-    const worldW = axis === 'x' ? boardThickness : Math.max(12, Math.round(tSpanX - clearance * 2));
-    const worldH = axis === 'y' ? boardThickness : Math.max(12, Math.round(tSpanY - clearance * 2));
-    const worldD = axis === 'z' ? boardThickness : Math.max(12, Math.round(tSpanZ - clearance * 2));
+    const { uAxis, vAxis } = getWorldUVAxes(axis);
+    const uSpan = Math.max(12, Math.round((envelope.uMax - envelope.uMin) * 10) / 10);
+    const vSpan = Math.max(12, Math.round((envelope.vMax - envelope.vMin) * 10) / 10);
+    const uCenter = (envelope.uMin + envelope.uMax) / 2;
+    const vCenter = (envelope.vMin + envelope.vMax) / 2;
+    const axCenter =
+      sign === 1
+        ? envelope.planePos + boardThickness / 2
+        : envelope.planePos - boardThickness / 2;
 
-    let px = tCenterX;
-    let py = tCenterY;
-    let pz = tCenterZ;
+    const spanByAxis: Record<AxisKey, number> = {
+      x: axis === 'x' ? boardThickness : uAxis === 'x' ? uSpan : vSpan,
+      y: axis === 'y' ? boardThickness : uAxis === 'y' ? uSpan : vSpan,
+      z: axis === 'z' ? boardThickness : uAxis === 'z' ? uSpan : vSpan,
+    };
+    const centerByAxis: Record<AxisKey, number> = {
+      x: axis === 'x' ? axCenter : uAxis === 'x' ? uCenter : vCenter,
+      y: axis === 'y' ? axCenter : uAxis === 'y' ? uCenter : vCenter,
+      z: axis === 'z' ? axCenter : uAxis === 'z' ? uCenter : vCenter,
+    };
 
-    if (axis === 'x') {
-      px = sign === 1 ? targetBox.maxX + worldW / 2 : targetBox.minX - worldW / 2;
-    } else if (axis === 'y') {
-      py = sign === 1 ? targetBox.maxY + worldH / 2 : targetBox.minY - worldH / 2;
-    } else {
-      pz = sign === 1 ? targetBox.maxZ + worldD / 2 : targetBox.minZ - worldD / 2;
-    }
+    const worldW = Math.max(4, Math.round(spanByAxis.x));
+    const worldH = Math.max(4, Math.round(spanByAxis.y));
+    const worldD = Math.max(4, Math.round(spanByAxis.z));
 
-    py = Math.max(worldH / 2, py);
+    const px = Math.round(centerByAxis.x * 10) / 10;
+    const py = Math.round(Math.max(worldH / 2, centerByAxis.y) * 10) / 10;
+    const pz = Math.round(centerByAxis.z * 10) / 10;
+
     const oriented = buildOrientedBoardDimsAndRot(part, worldW, worldH, worldD, axis);
+
+    // Preserve existing cutouts in world space AND auto-re-sync arched doorway cutouts!
+    let nextCutouts = part.cutouts;
+    let archResynced = false;
+    if (part.cutouts && part.cutouts.length > 0) {
+      const prevSpanX = sourceBox.maxX - sourceBox.minX;
+      const prevSpanY = sourceBox.maxY - sourceBox.minY;
+      const prevSpanZ = sourceBox.maxZ - sourceBox.minZ;
+      const prevThinAxis: AxisKey =
+        prevSpanX <= prevSpanY && prevSpanX <= prevSpanZ
+          ? 'x'
+          : prevSpanY <= prevSpanX && prevSpanY <= prevSpanZ
+            ? 'y'
+            : 'z';
+
+      const prevCenterU = getBoxSpan(sourceBox, uAxis).center;
+      const prevCenterV = getBoxSpan(sourceBox, vAxis).center;
+      const newCenterU = uAxis === 'x' ? px : uAxis === 'y' ? py : pz;
+      const newCenterV = vAxis === 'x' ? px : vAxis === 'y' ? py : pz;
+      const deltaU = prevThinAxis === axis ? newCenterU - prevCenterU : 0;
+      const deltaV = prevThinAxis === axis ? newCenterV - prevCenterV : 0;
+
+      const isLocalXThin =
+        part.kind === 'panel' && oriented.width < oriented.height && oriented.width < oriented.depth;
+      const deltaFaceX = isLocalXThin ? -deltaU : deltaU;
+
+      const shiftedNonArch = part.cutouts
+        .filter((c) => c.shape !== 'arch')
+        .map((c) => ({
+          ...c,
+          xMm: Math.round((c.xMm - deltaFaceX) * 10) / 10,
+          yMm: Math.round((c.yMm - deltaV) * 10) / 10,
+        }));
+
+      const existingArchCutouts = part.cutouts.filter((c) => c.shape === 'arch');
+      if (existingArchCutouts.length > 0) {
+        const fittedCandidate: FurniturePart = {
+          ...part,
+          width: oriented.width,
+          height: oriented.height,
+          depth: oriented.depth,
+          rotation: oriented.rotation,
+          position: [px, py, pz],
+        };
+        const reDetected = detectWallArchOpeningForBoard(fittedCandidate, allParts);
+        if (reDetected) {
+          nextCutouts = [...shiftedNonArch, reDetected.cutout];
+          archResynced = true;
+        } else {
+          nextCutouts = [
+            ...shiftedNonArch,
+            ...existingArchCutouts.map((c) => ({
+              ...c,
+              xMm: Math.round((c.xMm - deltaFaceX) * 10) / 10,
+              yMm: Math.round((c.yMm - deltaV) * 10) / 10,
+            })),
+          ];
+        }
+      } else if (deltaFaceX !== 0 || deltaV !== 0) {
+        nextCutouts = shiftedNonArch;
+      }
+    }
 
     const sideName =
       axis === 'z'
@@ -5752,6 +6245,20 @@ export function fitPartToTarget(
             ? 'góra'
             : 'spód';
 
+    const notes: string[] = [];
+    if (envelope.wrappedExtraMm > 0) {
+      notes.push(`zakładka narożna +${Math.round(envelope.wrappedExtraMm)} mm`);
+    }
+    if (envelope.trimmedByMm > 0) {
+      notes.push(`przycięto styk -${Math.round(envelope.trimmedByMm)} mm`);
+    }
+    if (envelope.stackedLayer) {
+      notes.push('warstwa zewnętrzna');
+    }
+    if (archResynced) {
+      notes.push('dopasowano łuk i podwalinę');
+    }
+
     return {
       fitted: true,
       resolvedAxis: axis,
@@ -5763,13 +6270,12 @@ export function fitPartToTarget(
         height: oriented.height,
         depth: oriented.depth,
         rotation: oriented.rotation,
-        position: [
-          Math.round(px * 10) / 10,
-          Math.round(py * 10) / 10,
-          Math.round(pz * 10) / 10,
-        ],
+        position: [px, py, pz],
+        ...(nextCutouts !== part.cutouts ? { cutouts: nextCutouts } : {}),
       },
-      message: `Dopasowano do całej powierzchni „${targetLabel}” (${sideName}): ${worldW} × ${worldH} × ${worldD} mm`,
+      message: `Dopasowano do „${targetLabel}” (${sideName}): ${worldW} × ${worldH} × ${worldD} mm${
+        notes.length > 0 ? ` · ${notes.join(', ')}` : ''
+      }`,
     };
   }
 
@@ -5848,8 +6354,337 @@ export function fitPartToTarget(
 }
 
 /**
+ * Commercial-CAD Surface Cover Envelope Solver:
+ * Computes the intelligent exterior/interior panel envelope on face `(axis, sign)` of a target
+ * wall or frame, handling:
+ * 1. Multi-layer coplanar stacking (never Z-fights inside an existing outer panel on the same face)
+ * 2. Iterative corner lap-joint wrapping (automatically extends over perpendicular side panels,
+ *    corner posts, multi-layer insulation+cladding, and flush floor/ceiling edges!)
+ * 3. Anti-collision butt-trimming (if a perpendicular corner panel ALREADY wraps across our slab,
+ *    trims cleanly to its inner face with 0.0 mm collision and 0.0 mm gap)
+ */
+function resolveSmartSurfaceCoverEnvelope(
+  part: FurniturePart,
+  targetParts: FurniturePart[],
+  targetBox: WorldBox,
+  allParts: FurniturePart[],
+  axis: AxisKey,
+  sign: 1 | -1,
+  boardThickness: number,
+  clearance: number
+): {
+  uMin: number;
+  uMax: number;
+  vMin: number;
+  vMax: number;
+  planePos: number;
+  wrappedExtraMm: number;
+  trimmedByMm: number;
+  stackedLayer: boolean;
+} {
+  const { uAxis, vAxis } = getWorldUVAxes(axis);
+  const targetIdSet = new Set(targetParts.map((p) => p.id));
+
+  const isAxisAligned = (p: FurniturePart): boolean => {
+    for (let i = 0; i < 3; i++) {
+      const deg = ((p.rotation[i] % 90) + 90) % 90;
+      if (deg > 3 && deg < 87) return false;
+    }
+    return true;
+  };
+
+  const buildWorldBoxFromLocal = (
+    axMin: number,
+    axMax: number,
+    cUMin: number,
+    cUMax: number,
+    cVMin: number,
+    cVMax: number
+  ): WorldBox => {
+    const mins: Record<AxisKey, number> = { x: 0, y: 0, z: 0 };
+    const maxs: Record<AxisKey, number> = { x: 0, y: 0, z: 0 };
+    mins[axis] = axMin;
+    maxs[axis] = axMax;
+    mins[uAxis] = cUMin;
+    maxs[uAxis] = cUMax;
+    mins[vAxis] = cVMin;
+    maxs[vAxis] = cVMax;
+    return {
+      minX: mins.x,
+      maxX: maxs.x,
+      minY: mins.y,
+      maxY: maxs.y,
+      minZ: mins.z,
+      maxZ: maxs.z,
+    };
+  };
+
+  const sceneOthers: Array<{ part: FurniturePart; box: WorldBox; aligned: boolean }> = [];
+  for (const other of allParts) {
+    if (
+      other.id === part.id ||
+      other.hidden ||
+      other.kind === 'appliance' ||
+      other.connectorKind
+    ) {
+      continue;
+    }
+    sceneOthers.push({
+      part: other,
+      box: getPartWorldBox(other),
+      aligned: isAxisAligned(other),
+    });
+  }
+
+  const collidesAny = (cand: WorldBox, tolMm = 1.5): boolean => {
+    for (const ob of sceneOthers) {
+      const ox = Math.min(cand.maxX, ob.box.maxX) - Math.max(cand.minX, ob.box.minX);
+      if (ox <= tolMm) continue;
+      const oy = Math.min(cand.maxY, ob.box.maxY) - Math.max(cand.minY, ob.box.minY);
+      if (oy <= tolMm) continue;
+      const oz = Math.min(cand.maxZ, ob.box.maxZ) - Math.max(cand.minZ, ob.box.minZ);
+      if (oz <= tolMm) continue;
+      return true;
+    }
+    return false;
+  };
+
+  let planePos = sign === 1 ? getBoxSpan(targetBox, axis).max : getBoxSpan(targetBox, axis).min;
+  let uMin = getBoxSpan(targetBox, uAxis).min;
+  let uMax = getBoxSpan(targetBox, uAxis).max;
+  let vMin = getBoxSpan(targetBox, vAxis).min;
+  let vMax = getBoxSpan(targetBox, vAxis).max;
+
+  // Step A: Multi-layer coplanar stacking (avoid colliding inside an existing outer panel on this face)
+  let stackedLayer = false;
+  for (let pass = 0; pass < 3; pass++) {
+    let advanced = false;
+    const slabMin = sign === 1 ? planePos : planePos - boardThickness;
+    const slabMax = sign === 1 ? planePos + boardThickness : planePos;
+    const faceArea = Math.max(1, (uMax - uMin) * (vMax - vMin));
+
+    for (const ob of sceneOthers) {
+      if (targetIdSet.has(ob.part.id) || !ob.aligned) continue;
+      const oAx = getBoxSpan(ob.box, axis);
+      if (oAx.size > 120) continue;
+      const axOv = Math.min(slabMax, oAx.max) - Math.max(slabMin, oAx.min);
+      if (axOv < Math.min(4, boardThickness * 0.35, oAx.size * 0.35)) continue;
+
+      const oU = getBoxSpan(ob.box, uAxis);
+      const oV = getBoxSpan(ob.box, vAxis);
+      const ovU = Math.max(0, Math.min(uMax, oU.max) - Math.max(uMin, oU.min));
+      const ovV = Math.max(0, Math.min(vMax, oV.max) - Math.max(vMin, oV.min));
+      if (ovU * ovV >= faceArea * 0.52) {
+        const nextPlane = sign === 1 ? oAx.max : oAx.min;
+        if ((sign === 1 && nextPlane > planePos + 0.5) || (sign === -1 && nextPlane < planePos - 0.5)) {
+          planePos = nextPlane;
+          stackedLayer = true;
+          advanced = true;
+        }
+      }
+    }
+    if (!advanced) break;
+  }
+
+  const slabMin = sign === 1 ? planePos : planePos - boardThickness;
+  const slabMax = sign === 1 ? planePos + boardThickness : planePos;
+
+  // Step B: Iterative corner lap-joint extension (wraps perpendicular side panels, corner posts,
+  // multi-layer insulation + siding, and flush floor/ceiling edges!)
+  let wrappedExtraMm = 0;
+  const flushBehindPlane = (oAx: { min: number; max: number }): boolean =>
+    sign === 1
+      ? oAx.max >= planePos - 14 && oAx.max <= planePos + 3.5
+      : oAx.min <= planePos + 14 && oAx.min >= planePos - 3.5;
+
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    const currUSpan = Math.max(10, uMax - uMin);
+    const currVSpan = Math.max(10, vMax - vMin);
+
+    for (const ob of sceneOthers) {
+      if (!ob.aligned) continue;
+      const oAx = getBoxSpan(ob.box, axis);
+      if (!flushBehindPlane(oAx)) continue;
+
+      const oU = getBoxSpan(ob.box, uAxis);
+      const oV = getBoxSpan(ob.box, vAxis);
+      const vOv = Math.min(vMax, oV.max) - Math.max(vMin, oV.min);
+      const uOv = Math.min(uMax, oU.max) - Math.max(uMin, oU.min);
+
+      // +U lateral corner wrap (right side cladding / corner post)
+      if (
+        oU.size >= 4 &&
+        oU.size <= 145 &&
+        (oU.size <= oAx.size * 0.75 || oU.size <= 120) &&
+        oU.min >= uMax - 8 &&
+        oU.min <= uMax + 8 &&
+        oU.max > uMax + 1.5 &&
+        vOv >= Math.min(oV.size, currVSpan) * 0.55
+      ) {
+        const extBox = buildWorldBoxFromLocal(
+          slabMin + 1,
+          slabMax - 1,
+          uMax + 1,
+          oU.max - 0.5,
+          vMin + 1,
+          vMax - 1
+        );
+        if (!collidesAny(extBox)) {
+          wrappedExtraMm += oU.max - uMax;
+          uMax = oU.max;
+          changed = true;
+        }
+      }
+
+      // -U lateral corner wrap (left side cladding / corner post)
+      if (
+        oU.size >= 4 &&
+        oU.size <= 145 &&
+        (oU.size <= oAx.size * 0.75 || oU.size <= 120) &&
+        oU.max <= uMin + 8 &&
+        oU.max >= uMin - 8 &&
+        oU.min < uMin - 1.5 &&
+        vOv >= Math.min(oV.size, currVSpan) * 0.55
+      ) {
+        const extBox = buildWorldBoxFromLocal(
+          slabMin + 1,
+          slabMax - 1,
+          oU.min + 0.5,
+          uMin - 1,
+          vMin + 1,
+          vMax - 1
+        );
+        if (!collidesAny(extBox)) {
+          wrappedExtraMm += uMin - oU.min;
+          uMin = oU.min;
+          changed = true;
+        }
+      }
+
+      // +V perimeter wrap (e.g. horizontal ceiling/lid board flush behind wall)
+      if (
+        oV.size >= 4 &&
+        oV.size <= 120 &&
+        (oV.size <= oAx.size * 0.75 || oV.size <= 90) &&
+        oV.min >= vMax - 8 &&
+        oV.min <= vMax + 8 &&
+        oV.max > vMax + 1.5 &&
+        uOv >= Math.min(oU.size, currUSpan) * 0.55
+      ) {
+        const extBox = buildWorldBoxFromLocal(
+          slabMin + 1,
+          slabMax - 1,
+          uMin + 1,
+          uMax - 1,
+          vMax + 1,
+          oV.max - 0.5
+        );
+        if (!collidesAny(extBox)) {
+          wrappedExtraMm += oV.max - vMax;
+          vMax = oV.max;
+          changed = true;
+        }
+      }
+
+      // -V perimeter wrap (e.g. horizontal bottom floor board flush behind wall, clamped >= 0 on Y)
+      if (
+        oV.size >= 4 &&
+        oV.size <= 120 &&
+        (oV.size <= oAx.size * 0.75 || oV.size <= 90) &&
+        oV.max <= vMin + 8 &&
+        oV.max >= vMin - 8 &&
+        oV.min < vMin - 1.5 &&
+        uOv >= Math.min(oU.size, currUSpan) * 0.55
+      ) {
+        const targetVMin = vAxis === 'y' ? Math.max(0, oV.min) : oV.min;
+        if (targetVMin < vMin - 1.5) {
+          const extBox = buildWorldBoxFromLocal(
+            slabMin + 1,
+            slabMax - 1,
+            uMin + 1,
+            uMax - 1,
+            targetVMin + 0.5,
+            vMin - 1
+          );
+          if (!collidesAny(extBox)) {
+            wrappedExtraMm += vMin - targetVMin;
+            vMin = targetVMin;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (!changed) break;
+  }
+
+  // Step C: Anti-collision butt-trim against already-wrapped perpendicular panels intersecting our slab
+  let trimmedByMm = 0;
+  for (const ob of sceneOthers) {
+    if (!ob.aligned) continue;
+    const oAx = getBoxSpan(ob.box, axis);
+    const axOv = Math.min(slabMax, oAx.max) - Math.max(slabMin, oAx.min);
+    if (axOv < 2) continue;
+
+    const oU = getBoxSpan(ob.box, uAxis);
+    const oV = getBoxSpan(ob.box, vAxis);
+    const vOv = Math.min(vMax, oV.max) - Math.max(vMin, oV.min);
+    const uOv = Math.min(uMax, oU.max) - Math.max(uMin, oU.min);
+
+    if (oU.size <= 145 && vOv >= Math.min(oV.size, vMax - vMin) * 0.55) {
+      // Intrudes from +U corner
+      if (oU.min < uMax - 1.5 && oU.min > uMin + 40 && oU.max >= uMax - 4) {
+        trimmedByMm += uMax - oU.min;
+        uMax = oU.min;
+      }
+      // Intrudes from -U corner
+      if (oU.max > uMin + 1.5 && oU.max < uMax - 40 && oU.min <= uMin + 4) {
+        trimmedByMm += oU.max - uMin;
+        uMin = oU.max;
+      }
+    }
+
+    if (oV.size <= 120 && uOv >= Math.min(oU.size, uMax - uMin) * 0.55) {
+      if (oV.min < vMax - 1.5 && oV.min > vMin + 40 && oV.max >= vMax - 4) {
+        trimmedByMm += vMax - oV.min;
+        vMax = oV.min;
+      }
+      if (oV.max > vMin + 1.5 && oV.max < vMax - 40 && oV.min <= vMin + 4) {
+        trimmedByMm += oV.max - vMin;
+        vMin = oV.max;
+      }
+    }
+  }
+
+  if (clearance > 0) {
+    if (uMax - uMin > clearance * 2 + 12) {
+      uMin += clearance;
+      uMax -= clearance;
+    }
+    if (vMax - vMin > clearance * 2 + 12) {
+      vMin += clearance;
+      vMax -= clearance;
+    }
+  }
+
+  return {
+    uMin,
+    uMax,
+    vMin,
+    vMax,
+    planePos,
+    wrappedExtraMm,
+    trimmedByMm,
+    stackedLayer,
+  };
+}
+
+/**
  * 1-click "Cała powierzchnia (obok)": finds the closest wall/frame/part adjacent to the
- * selected board and covers its full outer face flush with zero collision.
+ * selected board (strongly preferring parallel wall frames overlapping our board's footprint so
+ * re-fitting NEVER jumps onto a touching perpendicular side panel!) and covers its full outer
+ * face flush with intelligent corner lap-joint wrapping and zero collision.
  */
 export function fitPartToAdjacentSurface(
   partId: string,
@@ -5870,12 +6705,18 @@ export function fitPartToAdjacentSurface(
   const pSpanZ = pBox.maxZ - pBox.minZ;
   const thinAxis: AxisKey =
     pSpanX <= pSpanY && pSpanX <= pSpanZ ? 'x' : pSpanY <= pSpanX && pSpanY <= pSpanZ ? 'y' : 'z';
+  const { uAxis, vAxis } = getWorldUVAxes(thinAxis);
+  const pThin = getBoxSpan(pBox, thinAxis);
+  const pU = getBoxSpan(pBox, uAxis);
+  const pV = getBoxSpan(pBox, vAxis);
 
   let bestTarget: FurniturePart | null = null;
   let bestScore = Infinity;
 
   for (const other of allParts) {
-    if (other.id === partId || other.hidden || other.kind === 'appliance') continue;
+    if (other.id === partId || other.hidden || other.kind === 'appliance' || other.connectorKind) {
+      continue;
+    }
     const ob = getPartWorldBox(other);
     const gapX = Math.max(0, ob.minX - pBox.maxX, pBox.minX - ob.maxX);
     const gapY = Math.max(0, ob.minY - pBox.maxY, pBox.minY - ob.maxY);
@@ -5887,7 +6728,27 @@ export function fitPartToAdjacentSurface(
       oCenter[1] - pCenter[1],
       oCenter[2] - pCenter[2]
     );
-    const score = dist * 3 + centerDist * 0.25;
+
+    // Strongly prefer parts directly behind/in front of our board's face (overlapping U×V)
+    // and penalize perpendicular side panels sitting off to the edge!
+    const oThin = getBoxSpan(ob, thinAxis);
+    const oU = getBoxSpan(ob, uAxis);
+    const oV = getBoxSpan(ob, vAxis);
+    const ovU = Math.max(0, Math.min(pU.max, oU.max) - Math.max(pU.min, oU.min));
+    const ovV = Math.max(0, Math.min(pV.max, oV.max) - Math.max(pV.min, oV.min));
+    const hasFaceOverlap = ovU > 8 && ovV > 8;
+    const isPerpSideCladding =
+      !hasFaceOverlap && oU.size <= 65 && oThin.size > Math.max(120, oU.size * 2.5);
+
+    let score = dist * 3 + centerDist * 0.25;
+    if (hasFaceOverlap) {
+      // Bonus for sitting right behind our board's broad face
+      const gapNormal = Math.max(0, oThin.min - pThin.max, pThin.min - oThin.max);
+      score = gapNormal * 2.5 + centerDist * 0.12 - 180;
+    } else if (isPerpSideCladding) {
+      score += 450;
+    }
+
     if (score < bestScore) {
       bestScore = score;
       bestTarget = other;
@@ -5994,9 +6855,16 @@ export function mirrorPartsGroup(
     };
 
     const nextPoly =
-      p.kind === 'custom' && p.customPolygon && axis === 'x'
+      p.customPolygon && p.customPolygon.length >= 3 && axis === 'x'
         ? p.customPolygon.map(([x, y]) => [-x, y] as [number, number]).reverse()
         : p.customPolygon;
+
+    const nextHoles =
+      p.customHoles && p.customHoles.length > 0 && axis === 'x'
+        ? p.customHoles.map((ring) =>
+            ring.map(([x, y]) => [-x, y] as [number, number]).reverse()
+          )
+        : p.customHoles;
 
     const nextCutouts =
       p.cutouts && axis === 'x'
@@ -6034,6 +6902,7 @@ export function mirrorPartsGroup(
       beamCutStartDeg: axis === 'x' ? p.beamCutEndDeg : p.beamCutStartDeg,
       beamCutEndDeg: axis === 'x' ? p.beamCutStartDeg : p.beamCutEndDeg,
       customPolygon: nextPoly,
+      customHoles: nextHoles,
       cutouts: nextCutouts,
     };
     mirroredList.push(mirrored);

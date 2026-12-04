@@ -1289,8 +1289,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-950/80 p-0.5 border border-zinc-800">
                     {(
                       [
-                        { id: 'surface_cover', label: 'Cała ściana' },
-                        { id: 'inner_cavity', label: 'Wewnątrz luki' },
+                        { id: 'surface_cover', label: 'Okładzina (zewn.)' },
+                        { id: 'inner_cavity', label: 'Wypełnij lukę' },
                         { id: 'attach_only', label: 'Przyklej' },
                       ] as { id: FitTargetMode; label: string }[]
                     ).map((m) => (
@@ -1445,7 +1445,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         onClick={() => onFitPartToAdjacentSurface(part.id, fitClearanceMm)}
                         className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
                       >
-                        Auto: Cała ściana obok
+                        Auto: Okładzina (zewn.)
                       </button>
                     )}
                     {onFitPartToSpace && (
@@ -1454,7 +1454,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         onClick={() => onFitPartToSpace(part.id, 'auto', fitClearanceMm)}
                         className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
                       >
-                        Auto: Wewnątrz luki
+                        Auto: Wypełnij lukę
                       </button>
                     )}
                   </div>
@@ -1905,11 +1905,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       label="Start (°)"
                       value={part.beamCutStartDeg ?? 0}
                       step={5}
-                      min={-45}
-                      max={45}
+                      min={-60}
+                      max={60}
                       onChange={(deg) =>
                         onUpdatePart(part.id, {
-                          beamCutStartDeg: Math.max(-45, Math.min(45, deg)),
+                          beamCutStartDeg: Math.max(-60, Math.min(60, deg)),
                         })
                       }
                     />
@@ -1917,11 +1917,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       label="Koniec (°)"
                       value={part.beamCutEndDeg ?? 0}
                       step={5}
-                      min={-45}
-                      max={45}
+                      min={-60}
+                      max={60}
                       onChange={(deg) =>
                         onUpdatePart(part.id, {
-                          beamCutEndDeg: Math.max(-45, Math.min(45, deg)),
+                          beamCutEndDeg: Math.max(-60, Math.min(60, deg)),
                         })
                       }
                     />

@@ -323,10 +323,12 @@ export interface FurniturePart {
   slopeBottomLeft?: number;
   /** Bottom-right corner vertical lift in mm (for sloped panels) */
   slopeBottomRight?: number;
-  /** Angled saw miter cut at start end of timber/steel profile (-45..45 deg) */
+  /** Angled saw miter cut at start end of timber/steel profile or roof deck (-60..60 deg) */
   beamCutStartDeg?: number;
-  /** Angled saw miter cut at far end of timber/steel profile (-45..45 deg) */
+  /** Angled saw miter cut at far end of timber/steel profile or roof deck (-60..60 deg) */
   beamCutEndDeg?: number;
+  /** Optional local axis sliced by beamCutStartDeg / beamCutEndDeg; defaults to longest axis for profiles or tilt axis for sloped panels */
+  beamCutAxis?: 'x' | 'y' | 'z';
   /** Handle placement for cabinet doors/drawers */
   handleSide?: HandleSide;
   /** Front opening style: classic bar handle, handleless Tip-On, Gola J-profile, or 45° chamfer pull */

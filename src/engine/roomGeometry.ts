@@ -443,7 +443,7 @@ export function pointInPolygonXZ(
     const zj = points[j].zMm;
     const intersect =
       zi > zMm !== zj > zMm &&
-      xMm < ((xj - xi) * (zMm - zi)) / (zj - zi + 1e-12) + xi;
+      xMm < ((xj - xi) * (zMm - zi)) / (zj - zi) + xi;
     if (intersect) inside = !inside;
   }
   return inside;
@@ -623,6 +623,125 @@ export function getRoomDoorSwingBox(
     minZ,
     maxZ,
   };
+}
+
+/**
+ * Clips a 2D polygon against half-plane `coord >= 0` (axis = 0 for X, 1 for Y) using Sutherland-Hodgman.
+ */
+function clipPolygonNonNegative2D(
+  poly: Array<[number, number]>,
+  axis: 0 | 1
+): Array<[number, number]> {
+  if (poly.length === 0) return [];
+  const out: Array<[number, number]> = [];
+  for (let i = 0; i < poly.length; i++) {
+    const curr = poly[i];
+    const next = poly[(i + 1) % poly.length];
+    const cIn = curr[axis] >= 0;
+    const nIn = next[axis] >= 0;
+    if (cIn) out.push(curr);
+    if (cIn !== nIn) {
+      const denom = next[axis] - curr[axis];
+      if (Math.abs(denom) > 1e-12) {
+        const t = -curr[axis] / denom;
+        out.push([
+          curr[0] + t * (next[0] - curr[0]),
+          curr[1] + t * (next[1] - curr[1]),
+        ]);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Exact geometric intersection test between a world-space AABB and the true 90-degree
+ * circular quarter-disk sweep(s) of an inward-swinging room door (single or double leaf).
+ * Works accurately for arbitrarily angled / chamfered walls without AABB false positives.
+ */
+export function doesBoxIntersectRoomDoorSwing(
+  box: {
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    minZ: number;
+    maxZ: number;
+  },
+  op: RoomOpening,
+  segments: WallSegment[],
+  clearanceMm = 15
+): boolean {
+  if ((op.type !== 'door_single' && op.type !== 'door_double') || !op.swingInward) {
+    return false;
+  }
+  const oy =
+    Math.min(box.maxY, op.sillHeightMm + op.heightMm) -
+    Math.max(box.minY, op.sillHeightMm);
+  if (oy <= clearanceMm) return false;
+
+  const seg = segments[op.wallIndex];
+  if (!seg) return false;
+
+  const u0 = Math.max(0, op.offsetMm);
+  const u1 = Math.min(seg.lengthMm, u0 + op.widthMm);
+  const openingSpan = u1 - u0;
+  if (openingSpan <= clearanceMm * 2) return false;
+
+  const boxCornersXZ: Array<[number, number]> = [
+    [box.minX, box.minZ],
+    [box.maxX, box.minZ],
+    [box.maxX, box.maxZ],
+    [box.minX, box.maxZ],
+  ];
+
+  const leaves: Array<{ hingeU: number; dirSign: 1 | -1; radius: number }> =
+    op.type === 'door_double'
+      ? [
+          { hingeU: u0, dirSign: 1, radius: openingSpan / 2 },
+          { hingeU: u1, dirSign: -1, radius: openingSpan / 2 },
+        ]
+      : op.hingeSide === 'right'
+        ? [{ hingeU: u1, dirSign: -1, radius: openingSpan }]
+        : [{ hingeU: u0, dirSign: 1, radius: openingSpan }];
+
+  for (const leaf of leaves) {
+    const effectiveR = leaf.radius - clearanceMm;
+    if (effectiveR <= 0) continue;
+
+    const hx = seg.start.xMm + seg.tx * leaf.hingeU;
+    const hz = seg.start.zMm + seg.tz * leaf.hingeU;
+    const sx = seg.tx * leaf.dirSign;
+    const sz = seg.tz * leaf.dirSign;
+
+    // Transform AABB corners into leaf-local frame (s along closed door, w inward normal)
+    const localQuad: Array<[number, number]> = boxCornersXZ.map(([px, pz]) => {
+      const dx = px - hx;
+      const dz = pz - hz;
+      return [dx * sx + dz * sz, dx * seg.inNx + dz * seg.inNz];
+    });
+
+    // Clip to first quadrant: s >= 0 AND w >= 0 (exact 90° swing sector)
+    const clipped = clipPolygonNonNegative2D(
+      clipPolygonNonNegative2D(localQuad, 0),
+      1
+    );
+    if (clipped.length < 3) continue;
+
+    // Check if origin (hinge) is inside clipped polygon or within effectiveR of any edge
+    let minDist = Infinity;
+    for (let i = 0; i < clipped.length; i++) {
+      const a = clipped[i];
+      const b = clipped[(i + 1) % clipped.length];
+      const d = distancePointToSegmentXZ(0, 0, a[0], a[1], b[0], b[1]);
+      if (d < minDist) minDist = d;
+    }
+    if (minDist < effectiveR) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**

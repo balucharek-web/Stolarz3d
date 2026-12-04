@@ -313,6 +313,112 @@ export function sampleArchCurve2D(
 }
 
 /**
+ * Computes a true constant-width inward parallel offset curve from an outer arch curve
+ * (left-to-right clockwise order, starting/ending on y = yBase) using unit inward normals
+ * with miter-limited bisectors at sharp joints (e.g. Gothic apex) and exact clipping to y >= yBase.
+ */
+function buildParallelInnerArchCurve2D(
+  outerPts: [number, number][],
+  offsetDist: number,
+  yBase: number,
+  fallbackInnerHw: number,
+  fallbackInnerRise: number,
+  style: ArchCutoutStyle,
+  segments: number
+): [number, number][] {
+  const n = outerPts.length;
+  if (n < 3 || offsetDist <= 1e-6) {
+    return sampleArchCurve2D(0, fallbackInnerHw, yBase, fallbackInnerRise, style, segments);
+  }
+
+  // Segment inward normals: for left-to-right clockwise arch curve, inward normal is (ty, -tx) / len
+  const segNormals: [number, number][] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dx = outerPts[i + 1][0] - outerPts[i][0];
+    const dy = outerPts[i + 1][1] - outerPts[i][1];
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-9) {
+      segNormals.push([dy / len, -dx / len]);
+    } else {
+      segNormals.push(segNormals.length > 0 ? segNormals[segNormals.length - 1] : [0, -1]);
+    }
+  }
+
+  const rawInner: [number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const [px, py] = outerPts[i];
+    if (i === 0) {
+      const [nx, ny] = segNormals[0];
+      rawInner.push([px + nx * offsetDist, py + ny * offsetDist]);
+    } else if (i === n - 1) {
+      const [nx, ny] = segNormals[n - 2];
+      rawInner.push([px + nx * offsetDist, py + ny * offsetDist]);
+    } else {
+      const [n1x, n1y] = segNormals[i - 1];
+      const [n2x, n2y] = segNormals[i];
+      const bx = n1x + n2x;
+      const by = n1y + n2y;
+      const dot = n1x * n2x + n1y * n2y;
+      const denom = Math.max(0.4, 1 + dot);
+      const scale = offsetDist / denom;
+      rawInner.push([px + bx * scale, py + by * scale]);
+    }
+  }
+
+  // Clip offset polyline to the half-plane y >= yBase so feet rest cleanly on y = yBase
+  const clipped: [number, number][] = [];
+  for (let i = 0; i < rawInner.length; i++) {
+    const curr = rawInner[i];
+    const currAbove = curr[1] >= yBase - 1e-9;
+    if (i > 0) {
+      const prev = rawInner[i - 1];
+      const prevAbove = prev[1] >= yBase - 1e-9;
+      if (prevAbove !== currAbove) {
+        const dy = curr[1] - prev[1];
+        const t = Math.abs(dy) > 1e-12 ? (yBase - prev[1]) / dy : 0;
+        const ix = prev[0] + (curr[0] - prev[0]) * Math.max(0, Math.min(1, t));
+        clipped.push([ix, yBase]);
+      }
+    }
+    if (currAbove) {
+      clipped.push([curr[0], Math.max(yBase, curr[1])]);
+    }
+  }
+
+  // Snap endpoints onto y = yBase cleanly if they started nearly flush (semicircle/ellipse/gothic)
+  if (clipped.length >= 2) {
+    const epsSnap = Math.max(1e-5, offsetDist * 0.03);
+    if (Math.abs(clipped[0][1] - yBase) <= epsSnap) {
+      clipped[0] = [clipped[0][0], yBase];
+    } else if (clipped[0][1] > yBase) {
+      clipped.unshift([clipped[0][0], yBase]);
+    }
+    const last = clipped[clipped.length - 1];
+    if (Math.abs(last[1] - yBase) <= epsSnap) {
+      clipped[clipped.length - 1] = [last[0], yBase];
+    } else if (last[1] > yBase) {
+      clipped.push([last[0], yBase]);
+    }
+  }
+
+  // Validate monotonicity in X (prevents cusp inversion when offsetDist exceeds minimum curvature radius)
+  let valid = clipped.length >= 3 && clipped[clipped.length - 1][0] > clipped[0][0] + 1e-5;
+  if (valid) {
+    for (let i = 1; i < clipped.length; i++) {
+      if (clipped[i][0] < clipped[i - 1][0] - 1e-4) {
+        valid = false;
+        break;
+      }
+    }
+  }
+
+  if (!valid) {
+    return sampleArchCurve2D(0, fallbackInnerHw, yBase, fallbackInnerRise, style, segments);
+  }
+  return clipped;
+}
+
+/**
  * Builds a hollow curved arch beam / rim polygon ("kantówka w łuku" / pałąk łukowy)
  * with outer span `spanMm`, outer arch height `riseMm`, and radial beam width `beamWidthMm`.
  * Both bottom feet sit flat on y = -rise/2 so it rests cleanly on vertical posts or a sill.
@@ -333,7 +439,10 @@ export function buildArchBeamPolygon2D(
   const outerPts = sampleArchCurve2D(0, hw, yBase, rise, style, segments);
   const innerHw = Math.max(6, hw - bw);
   const innerRise = Math.max(8, rise - bw);
-  const innerPts = sampleArchCurve2D(0, innerHw, yBase, innerRise, style, segments);
+  const innerPts =
+    style === 'semicircle' && Math.abs(rise - hw) <= hw * 0.02
+      ? sampleArchCurve2D(0, innerHw, yBase, innerRise, style, segments)
+      : buildParallelInnerArchCurve2D(outerPts, bw, yBase, innerHw, innerRise, style, segments);
 
   const r1 = (v: number) => Math.round(v * 10) / 10;
   const pts: [number, number][] = [];
@@ -894,69 +1003,119 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     const T = dims[1].val;
     const E = dims[2].val;
 
-    // Build 2D silhouette in (u along L in [-L/2..L/2], v along T in [-T/2..T/2])
-    // Carve top (+v) and bottom (-v) notches cleanly from the beam profile
+    const bevel = Math.min(0.001, T * 0.04, E * 0.04);
+    const innerL = Math.max(0.004, L - bevel * 2);
+    const innerT = Math.max(0.004, T - bevel * 2);
+    const innerE = Math.max(0.004, E - bevel * 2);
+
+    // Build 2D silhouette in (u along innerL in [-innerL/2..innerL/2], v along innerT in [-innerT/2..innerT/2])
+    // Compensate outer bounds and notch shoulders for bevelSize so final bounding box equals exact L x T x E
     type NotchInterval = { u0: number; u1: number; cutDepth: number; side: 'top' | 'bottom' };
     const notches: NotchInterval[] = [];
     for (const j of part.joinery) {
       const jLen = Math.min(L * 0.45, Math.max(0.008, j.lengthMm * MM_TO_M));
       const jDep = Math.min(T * 0.72, Math.max(0.004, j.depthMm * MM_TO_M));
-      let u0 = -L / 2;
-      let u1 = -L / 2 + jLen;
+      let u0 = -innerL / 2;
+      let u1 = -L / 2 + jLen + bevel;
       if (j.end === 'end') {
-        u0 = L / 2 - jLen;
-        u1 = L / 2;
+        u0 = L / 2 - jLen - bevel;
+        u1 = innerL / 2;
       } else if (j.end === 'middle') {
         const off = Math.max(-L / 2 + jLen / 2, Math.min(L / 2 - jLen / 2, (j.offsetMm ?? 0) * MM_TO_M));
-        u0 = off - jLen / 2;
-        u1 = off + jLen / 2;
+        u0 = Math.max(-innerL / 2, off - jLen / 2 - bevel);
+        u1 = Math.min(innerL / 2, off + jLen / 2 + bevel);
       }
       if (j.kind === 'tenon') {
         // Double-sided shoulder creating a centered tenon tongue!
-        const shoulder = Math.min(T * 0.34, jDep);
+        const shoulder = Math.min(innerT * 0.36, jDep);
         notches.push({ u0, u1, cutDepth: shoulder, side: 'top' });
         notches.push({ u0, u1, cutDepth: shoulder, side: 'bottom' });
       } else {
         const side: 'top' | 'bottom' =
           j.face === 'back' || j.face === 'bottom' ? 'bottom' : 'top';
-        notches.push({ u0, u1, cutDepth: jDep, side });
+        notches.push({ u0, u1, cutDepth: Math.min(innerT * 0.75, jDep), side });
       }
     }
 
     const topNotches = notches.filter((n) => n.side === 'top').sort((a, b) => a.u0 - b.u0);
     const botNotches = notches.filter((n) => n.side === 'bottom').sort((a, b) => a.u0 - b.u0);
 
-    const shape = new THREE.Shape();
-    // Bottom edge left -> right (-L/2 to +L/2)
-    shape.moveTo(-L / 2, -T / 2);
-    for (const bn of botNotches) {
-      const a0 = Math.max(-L / 2, bn.u0);
-      const a1 = Math.min(L / 2, bn.u1);
-      if (a1 - a0 < 0.002) continue;
-      shape.lineTo(a0, -T / 2);
-      shape.lineTo(a0, -T / 2 + bn.cutDepth);
-      shape.lineTo(a1, -T / 2 + bn.cutDepth);
-      shape.lineTo(a1, -T / 2);
-    }
-    shape.lineTo(L / 2, -T / 2);
-    shape.lineTo(L / 2, T / 2);
+    const rawContour: Array<[number, number]> = [];
+    const pushPt = (u: number, v: number) => {
+      const prev = rawContour[rawContour.length - 1];
+      if (!prev || Math.hypot(u - prev[0], v - prev[1]) > 1e-6) {
+        rawContour.push([u, v]);
+      }
+    };
 
-    // Top edge right -> left (+L/2 to -L/2)
+    // Bottom edge left -> right (-innerL/2 to +innerL/2)
+    pushPt(-innerL / 2, -innerT / 2);
+    for (const bn of botNotches) {
+      const a0 = Math.max(-innerL / 2, bn.u0);
+      const a1 = Math.min(innerL / 2, bn.u1);
+      if (a1 - a0 < 0.002) continue;
+      if (Math.abs(a0 - -innerL / 2) < 1e-6 && rawContour.length === 1) {
+        rawContour[0] = [a0, -innerT / 2 + bn.cutDepth];
+      } else {
+        pushPt(a0, -innerT / 2);
+        pushPt(a0, -innerT / 2 + bn.cutDepth);
+      }
+      pushPt(a1, -innerT / 2 + bn.cutDepth);
+      if (Math.abs(a1 - innerL / 2) > 1e-6) {
+        pushPt(a1, -innerT / 2);
+      }
+    }
+    if (
+      botNotches.length === 0 ||
+      Math.abs(Math.min(innerL / 2, botNotches[botNotches.length - 1].u1) - innerL / 2) > 1e-6
+    ) {
+      pushPt(innerL / 2, -innerT / 2);
+    }
+
+    // Top edge right -> left (+innerL/2 to -innerL/2)
+    const hasTopEndNotch =
+      topNotches.length > 0 &&
+      Math.abs(Math.min(innerL / 2, topNotches[topNotches.length - 1].u1) - innerL / 2) <= 1e-6;
+    if (!hasTopEndNotch) {
+      pushPt(innerL / 2, innerT / 2);
+    }
     for (let i = topNotches.length - 1; i >= 0; i--) {
       const tn = topNotches[i];
-      const a0 = Math.max(-L / 2, tn.u0);
-      const a1 = Math.min(L / 2, tn.u1);
+      const a0 = Math.max(-innerL / 2, tn.u0);
+      const a1 = Math.min(innerL / 2, tn.u1);
       if (a1 - a0 < 0.002) continue;
-      shape.lineTo(a1, T / 2);
-      shape.lineTo(a1, T / 2 - tn.cutDepth);
-      shape.lineTo(a0, T / 2 - tn.cutDepth);
-      shape.lineTo(a0, T / 2);
+      if (Math.abs(a1 - innerL / 2) > 1e-6) {
+        pushPt(a1, innerT / 2);
+      }
+      pushPt(a1, innerT / 2 - tn.cutDepth);
+      pushPt(a0, innerT / 2 - tn.cutDepth);
+      if (Math.abs(a0 - -innerL / 2) > 1e-6) {
+        pushPt(a0, innerT / 2);
+      }
     }
-    shape.lineTo(-L / 2, T / 2);
+    const hasTopStartNotch =
+      topNotches.length > 0 &&
+      Math.abs(Math.max(-innerL / 2, topNotches[0].u0) - -innerL / 2) <= 1e-6;
+    if (!hasTopStartNotch) {
+      pushPt(-innerL / 2, innerT / 2);
+    }
+    if (
+      rawContour.length > 2 &&
+      Math.hypot(
+        rawContour[0][0] - rawContour[rawContour.length - 1][0],
+        rawContour[0][1] - rawContour[rawContour.length - 1][1]
+      ) <= 1e-6
+    ) {
+      rawContour.pop();
+    }
+
+    const shape = new THREE.Shape();
+    rawContour.forEach(([u, v], idx) => {
+      if (idx === 0) shape.moveTo(u, v);
+      else shape.lineTo(u, v);
+    });
     shape.closePath();
 
-    const bevel = Math.min(0.001, T * 0.04, E * 0.04);
-    const innerE = Math.max(0.004, E - bevel * 2);
     const geo = new THREE.ExtrudeGeometry(shape, {
       depth: innerE,
       bevelEnabled: bevel > 0.0002,
@@ -1097,7 +1256,19 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     const innerRise = Math.max(0.003, Math.min(outerRise - 0.002, h - bwM));
 
     const outerPts = sampleArchCurve2D(0, outerHw, yBase, outerRise, part.archBeam.style, 40);
-    const innerPts = sampleArchCurve2D(0, innerHw, yBase, innerRise, part.archBeam.style, 40);
+    const innerOffsetM = Math.max(0.002, bwM - bevel * 2);
+    const innerPts =
+      part.archBeam.style === 'semicircle' && Math.abs(outerRise - outerHw) <= outerHw * 0.02
+        ? sampleArchCurve2D(0, innerHw, yBase, innerRise, part.archBeam.style, 40)
+        : buildParallelInnerArchCurve2D(
+            outerPts,
+            innerOffsetM,
+            yBase,
+            innerHw,
+            innerRise,
+            part.archBeam.style,
+            40
+          );
 
     const rawRing: [number, number][] = [];
     for (const pt of outerPts) rawRing.push(pt);
@@ -1149,12 +1320,34 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
 
-    const bevel = Math.min(0.0012, w * 0.04, h * 0.04, d * 0.12);
-    const innerD = Math.max(0.002, d - bevel * 2);
+    // Detect acute corners (< 35 deg) where ExtrudeGeometry miter bevel would spike/self-intersect,
+    // and disable radial bevel when CSG customHoles exist so hole dimensions stay exact to 0.00 mm.
+    let minCornerDeg = 180;
+    for (let i = 0; i < pts.length; i++) {
+      const pPrev = pts[(i - 1 + pts.length) % pts.length];
+      const pCurr = pts[i];
+      const pNext = pts[(i + 1) % pts.length];
+      const v1x = pPrev[0] - pCurr[0];
+      const v1y = pPrev[1] - pCurr[1];
+      const v2x = pNext[0] - pCurr[0];
+      const v2y = pNext[1] - pCurr[1];
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 > 1e-4 && l2 > 1e-4) {
+        const cosA = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (l1 * l2)));
+        const deg = (Math.acos(cosA) * 180) / Math.PI;
+        if (deg < minCornerDeg) minCornerDeg = deg;
+      }
+    }
+    const hasCustomHoles = Boolean(part.customHoles && part.customHoles.length > 0);
+    const disableBevel = hasCustomHoles || minCornerDeg < 35;
+
+    const bevel = disableBevel ? 0 : Math.min(0.0012, w * 0.04, h * 0.04, d * 0.12);
+    const innerD = disableBevel ? d : Math.max(0.002, d - bevel * 2);
 
     // Scale polygon proportionally to match part.width x part.height in meters
-    const scaleX = (Math.max(0.01, w - bevel * 2) / rawW);
-    const scaleY = (Math.max(0.01, h - bevel * 2) / rawH);
+    const scaleX = (disableBevel ? w : Math.max(0.01, w - bevel * 2)) / rawW;
+    const scaleY = (disableBevel ? h : Math.max(0.01, h - bevel * 2)) / rawH;
 
     const shape = new THREE.Shape();
     pts.forEach(([px, py], idx) => {
@@ -1187,12 +1380,17 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
       }
     }
     if (hasCutouts) {
-      appendCutoutHoles(shape, part.cutouts, Math.max(0.01, w - bevel * 2), Math.max(0.01, h - bevel * 2));
+      appendCutoutHoles(
+        shape,
+        part.cutouts,
+        disableBevel ? w : Math.max(0.01, w - bevel * 2),
+        disableBevel ? h : Math.max(0.01, h - bevel * 2)
+      );
     }
 
     const geo = new THREE.ExtrudeGeometry(shape, {
       depth: innerD,
-      bevelEnabled: bevel > 0.0002,
+      bevelEnabled: !disableBevel && bevel > 0.0002,
       bevelThickness: bevel,
       bevelSize: bevel,
       bevelSegments: 2,
@@ -1207,108 +1405,120 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     return geo;
   }
 
-  // Angled miter cuts on timber/steel profiles (zaciosy ciesielskie / cięcie skośne końców -45°..+45°)
-  const cutStartDeg =
-    part.kind === 'profile' ? Math.max(-45, Math.min(45, part.beamCutStartDeg ?? 0)) : 0;
-  const cutEndDeg =
-    part.kind === 'profile' ? Math.max(-45, Math.min(45, part.beamCutEndDeg ?? 0)) : 0;
+  // Angled miter / plumb cuts on timber/steel profiles and roof deck panels (-60°..+60°)
+  const canMiter =
+    part.kind === 'profile' ||
+    (part.kind === 'panel' &&
+      !(part.cutouts && part.cutouts.length > 0) &&
+      !(part.cornerRadiusMm && part.cornerRadiusMm > 0));
+  const cutStartDeg = canMiter
+    ? Math.max(-60, Math.min(60, part.beamCutStartDeg ?? 0))
+    : 0;
+  const cutEndDeg = canMiter
+    ? Math.max(-60, Math.min(60, part.beamCutEndDeg ?? 0))
+    : 0;
 
-  if (part.kind === 'profile' && (Math.abs(cutStartDeg) > 0.2 || Math.abs(cutEndDeg) > 0.2)) {
-    const bevel = Math.min(0.0014, w * 0.08, h * 0.08, d * 0.14);
+  if (canMiter && (Math.abs(cutStartDeg) > 0.2 || Math.abs(cutEndDeg) > 0.2)) {
     const tanStart = Math.tan((cutStartDeg * Math.PI) / 180);
     const tanEnd = Math.tan((cutEndDeg * Math.PI) / 180);
+    const isProfile = part.kind === 'profile';
 
-    // Determine longest axis of the beam so cuts always slice the two ends
-    if (w >= h && w >= d) {
-      // Horizontal beam along X: start = left (-w/2), end = right (+w/2)
-      const innerW = Math.max(0.006, w - bevel * 2);
-      const innerH = Math.max(0.006, h - bevel * 2);
-      const innerD = Math.max(0.004, d - bevel * 2);
-      const maxShift = innerW * 0.42;
-      const dxStart = Math.max(-maxShift, Math.min(maxShift, (innerH * 0.5) * tanStart));
-      const dxEnd = Math.max(-maxShift, Math.min(maxShift, (innerH * 0.5) * tanEnd));
+    // Resolve sliced axis: explicit beamCutAxis > tilt axis for flat panels > longest axis
+    let miterAxis: 'x' | 'y' | 'z';
+    if (part.beamCutAxis === 'x' || part.beamCutAxis === 'y' || part.beamCutAxis === 'z') {
+      miterAxis = part.beamCutAxis;
+    } else if (part.kind === 'panel' && h <= w && h <= d) {
+      const absRx = Math.abs(part.rotation?.[0] ?? 0);
+      const absRz = Math.abs(part.rotation?.[2] ?? 0);
+      miterAxis = absRz >= absRx ? 'x' : 'z';
+    } else if (w >= h && w >= d) {
+      miterAxis = 'x';
+    } else if (h >= w && h >= d) {
+      miterAxis = 'y';
+    } else {
+      miterAxis = 'z';
+    }
+
+    const panelThinAxis: 'x' | 'y' | 'z' | undefined = isProfile
+      ? undefined
+      : h <= w && h <= d
+        ? 'y'
+        : w <= h && w <= d
+          ? 'x'
+          : 'z';
+
+    if (miterAxis === 'x') {
+      // Beam or sloped deck along X: start = left (-w/2), end = right (+w/2), cut across full height h
+      const maxShift = w * 0.48;
+      const dxStart = Math.max(-maxShift, Math.min(maxShift, h * tanStart));
+      const dxEnd = Math.max(-maxShift, Math.min(maxShift, h * tanEnd));
 
       const shape = new THREE.Shape();
-      shape.moveTo(-innerW / 2 + Math.max(0, dxStart), -innerH / 2);
-      shape.lineTo(innerW / 2 - Math.max(0, dxEnd), -innerH / 2);
-      shape.lineTo(innerW / 2 - Math.max(0, -dxEnd), innerH / 2);
-      shape.lineTo(-innerW / 2 + Math.max(0, -dxStart), innerH / 2);
+      shape.moveTo(-w / 2 + Math.max(0, dxStart), -h / 2);
+      shape.lineTo(w / 2 - Math.max(0, dxEnd), -h / 2);
+      shape.lineTo(w / 2 - Math.max(0, -dxEnd), h / 2);
+      shape.lineTo(-w / 2 + Math.max(0, -dxStart), h / 2);
       shape.closePath();
 
       const geo = new THREE.ExtrudeGeometry(shape, {
-        depth: innerD,
-        bevelEnabled: bevel > 0.0002,
-        bevelThickness: bevel,
-        bevelSize: bevel,
-        bevelSegments: 2,
+        depth: d,
+        bevelEnabled: false,
         steps: 1,
       });
-      geo.translate(0, 0, -innerD / 2);
+      geo.translate(0, 0, -d / 2);
       geo.computeVertexNormals();
-      applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id, true);
-      assignFaceEdgeGroups(geo, [w, h, d], undefined, true);
+      applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], panelThinAxis, part.id, isProfile);
+      assignFaceEdgeGroups(geo, [w, h, d], panelThinAxis, isProfile);
       return geo;
     }
 
-    if (h >= w && h >= d) {
-      // Vertical post along Y: start = bottom (-h/2), end = top (+h/2)
-      const innerW = Math.max(0.006, w - bevel * 2);
-      const innerH = Math.max(0.006, h - bevel * 2);
-      const innerD = Math.max(0.004, d - bevel * 2);
-      const maxShift = innerH * 0.42;
-      const dyStart = Math.max(-maxShift, Math.min(maxShift, (innerW * 0.5) * tanStart));
-      const dyEnd = Math.max(-maxShift, Math.min(maxShift, (innerW * 0.5) * tanEnd));
+    if (miterAxis === 'y') {
+      // Vertical post along Y: start = bottom (-h/2), end = top (+h/2), cut across full width w
+      const maxShift = h * 0.48;
+      const dyStart = Math.max(-maxShift, Math.min(maxShift, w * tanStart));
+      const dyEnd = Math.max(-maxShift, Math.min(maxShift, w * tanEnd));
 
       const shape = new THREE.Shape();
-      shape.moveTo(-innerW / 2, -innerH / 2 + Math.max(0, dyStart));
-      shape.lineTo(innerW / 2, -innerH / 2 + Math.max(0, -dyStart));
-      shape.lineTo(innerW / 2, innerH / 2 - Math.max(0, -dyEnd));
-      shape.lineTo(-innerW / 2, innerH / 2 - Math.max(0, dyEnd));
+      shape.moveTo(-w / 2, -h / 2 + Math.max(0, dyStart));
+      shape.lineTo(w / 2, -h / 2 + Math.max(0, -dyStart));
+      shape.lineTo(w / 2, h / 2 - Math.max(0, -dyEnd));
+      shape.lineTo(-w / 2, h / 2 - Math.max(0, dyEnd));
       shape.closePath();
 
       const geo = new THREE.ExtrudeGeometry(shape, {
-        depth: innerD,
-        bevelEnabled: bevel > 0.0002,
-        bevelThickness: bevel,
-        bevelSize: bevel,
-        bevelSegments: 2,
+        depth: d,
+        bevelEnabled: false,
         steps: 1,
       });
-      geo.translate(0, 0, -innerD / 2);
+      geo.translate(0, 0, -d / 2);
       geo.computeVertexNormals();
-      applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id, true);
-      assignFaceEdgeGroups(geo, [w, h, d], undefined, true);
+      applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], panelThinAxis, part.id, isProfile);
+      assignFaceEdgeGroups(geo, [w, h, d], panelThinAxis, isProfile);
       return geo;
     }
 
-    // Horizontal beam along Z: start = back (-d/2), end = front (+d/2)
-    const innerD = Math.max(0.006, d - bevel * 2);
-    const innerH = Math.max(0.006, h - bevel * 2);
-    const innerW = Math.max(0.004, w - bevel * 2);
-    const maxShift = innerD * 0.42;
-    const dzStart = Math.max(-maxShift, Math.min(maxShift, (innerH * 0.5) * tanStart));
-    const dzEnd = Math.max(-maxShift, Math.min(maxShift, (innerH * 0.5) * tanEnd));
+    // Horizontal beam or sloped deck along Z: start = back (-d/2), end = front (+d/2), cut across full height h
+    const maxShift = d * 0.48;
+    const dzStart = Math.max(-maxShift, Math.min(maxShift, h * tanStart));
+    const dzEnd = Math.max(-maxShift, Math.min(maxShift, h * tanEnd));
 
     const shape = new THREE.Shape();
-    shape.moveTo(-innerD / 2 + Math.max(0, dzStart), -innerH / 2);
-    shape.lineTo(innerD / 2 - Math.max(0, dzEnd), -innerH / 2);
-    shape.lineTo(innerD / 2 - Math.max(0, -dzEnd), innerH / 2);
-    shape.lineTo(-innerD / 2 + Math.max(0, -dzStart), innerH / 2);
+    shape.moveTo(-d / 2 + Math.max(0, dzStart), -h / 2);
+    shape.lineTo(d / 2 - Math.max(0, dzEnd), -h / 2);
+    shape.lineTo(d / 2 - Math.max(0, -dzEnd), h / 2);
+    shape.lineTo(-d / 2 + Math.max(0, -dzStart), h / 2);
     shape.closePath();
 
     const geo = new THREE.ExtrudeGeometry(shape, {
-      depth: innerW,
-      bevelEnabled: bevel > 0.0002,
-      bevelThickness: bevel,
-      bevelSize: bevel,
-      bevelSegments: 2,
+      depth: w,
+      bevelEnabled: false,
       steps: 1,
     });
-    geo.translate(0, 0, -innerW / 2);
+    geo.translate(0, 0, -w / 2);
     geo.rotateY(-Math.PI / 2);
     geo.computeVertexNormals();
-    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id, true);
-    assignFaceEdgeGroups(geo, [w, h, d], undefined, true);
+    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], panelThinAxis, part.id, isProfile);
+    assignFaceEdgeGroups(geo, [w, h, d], panelThinAxis, isProfile);
     return geo;
   }
 

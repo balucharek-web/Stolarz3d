@@ -489,10 +489,19 @@ export default function App() {
     };
   }, []);
 
-  // Auto-save multi-project store & commercial quote settings locally
+  // Auto-save multi-project store & commercial quote settings locally (surface quota errors!)
+  const storageQuotaWarnedRef = useRef(false);
   useEffect(() => {
-    saveProjectStore(projectStore);
-  }, [projectStore]);
+    const ok = saveProjectStore(projectStore);
+    if (!ok && !storageQuotaWarnedRef.current) {
+      storageQuotaWarnedRef.current = true;
+      showToast(
+        'Brak miejsca w pamięci przeglądarki (limit ~5 MB) — zapisz projekt w chmurze lub wyeksportuj kopię JSON.'
+      );
+    } else if (ok) {
+      storageQuotaWarnedRef.current = false;
+    }
+  }, [projectStore, showToast]);
 
   useEffect(() => {
     saveQuoteSettings(quoteSettings);
@@ -577,6 +586,7 @@ export default function App() {
             setCloudSyncStatus('synced');
             setCloudSyncError(null);
 
+            const prevSyncedStamps = new Map(cloudSyncedProjectStampRef.current);
             for (const cp of cloudProjects) {
               cloudSyncedProjectStampRef.current.set(cp.id, cp.updatedAt ?? 0);
             }
@@ -602,6 +612,7 @@ export default function App() {
               }
             }
 
+            let conflictBackupName: string | null = null;
             setProjectStore((prev) => {
               const mergedMap = new Map<string, FurnitureProject>();
               for (const lp of prev.projects) {
@@ -611,7 +622,32 @@ export default function App() {
               let changed = false;
               for (const cp of cloudProjects) {
                 const existingLocal = mergedMap.get(cp.id);
-                if (!existingLocal || (cp.updatedAt ?? 0) > (existingLocal.updatedAt ?? 0)) {
+                const cloudTs = cp.updatedAt ?? 0;
+                const localTs = existingLocal?.updatedAt ?? 0;
+                if (!existingLocal) {
+                  mergedMap.set(cp.id, cp);
+                  changed = true;
+                } else if (cloudTs > localTs) {
+                  // Protect unsaved local edits made since last confirmed cloud sync on active project
+                  const prevConfirmedStamp = prevSyncedStamps.get(cp.id) ?? 0;
+                  const hasUnsavedLocalDraft =
+                    existingLocal.id === sanitizeFirestoreId(prev.activeProjectId) &&
+                    localTs > prevConfirmedStamp + 1500 &&
+                    existingLocal.parts.length > 0 &&
+                    JSON.stringify(existingLocal.parts) !== JSON.stringify(cp.parts);
+                  if (hasUnsavedLocalDraft) {
+                    const backupId = sanitizeFirestoreId(
+                      `${cp.id}_local_${Date.now().toString(36)}`
+                    );
+                    const backupName = `${existingLocal.name.slice(0, 58)} (kopia lokalna)`;
+                    mergedMap.set(backupId, {
+                      ...existingLocal,
+                      id: backupId,
+                      name: backupName,
+                      updatedAt: Date.now(),
+                    });
+                    conflictBackupName = backupName;
+                  }
                   mergedMap.set(cp.id, cp);
                   changed = true;
                 }
@@ -628,6 +664,12 @@ export default function App() {
                 : mergedList[0]?.id ?? prev.activeProjectId;
               return { activeProjectId: activeId, projects: mergedList };
             });
+
+            if (conflictBackupName) {
+              showToast(
+                `Wykryto nowszą wersję w chmurze — Twoje lokalne zmiany zachowano jako „${conflictBackupName}”.`
+              );
+            }
 
             if (toUploadOnFirstSync.length > 0) {
               setCloudSyncStatus('syncing');
@@ -3935,7 +3977,13 @@ export default function App() {
 
   const detectedArchCutoutForSelected = useMemo(() => {
     if (!selectedPart || selectedPartIds.length !== 1) return null;
-    if (selectedPart.kind !== 'panel' && selectedPart.kind !== 'sloped') return null;
+    if (
+      selectedPart.kind !== 'panel' &&
+      selectedPart.kind !== 'sloped' &&
+      selectedPart.kind !== 'door'
+    ) {
+      return null;
+    }
     if (selectedPart.archBeam || selectedPart.connectorKind) return null;
     return detectWallArchOpeningForBoard(selectedPart, project.parts);
   }, [project.parts, selectedPart, selectedPartIds.length]);
@@ -4987,8 +5035,8 @@ export default function App() {
               <div className="flex flex-1 min-w-[220px] rounded-xl bg-white/[0.05] p-0.5 border border-white/[0.08]">
                 {(
                   [
-                    ['surface_cover', 'Cała ściana'],
-                    ['inner_cavity', 'Wewnątrz luki'],
+                    ['surface_cover', 'Okładzina (zewn.)'],
+                    ['inner_cavity', 'Wypełnij lukę'],
                     ['attach_only', 'Przyklej'],
                   ] as const
                 ).map(([m, label]) => (
@@ -5011,7 +5059,7 @@ export default function App() {
               <div className="flex rounded-xl bg-white/[0.05] p-0.5 border border-white/[0.08]">
                 {(
                   [
-                    ['group', 'Cała ściana / grupa'],
+                    ['group', 'Cała grupa / ściana'],
                     ['part', '1 elem.'],
                   ] as const
                 ).map(([sc, label]) => (
@@ -5044,33 +5092,33 @@ export default function App() {
         !inspectorOpen &&
         lastFitAction &&
         selectedPartId === lastFitAction.sourcePartId && (
-          <div className="studio-glass animate-studio-pop fixed top-[104px] left-1/2 z-30 -translate-x-1/2 flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-zinc-950/88 px-2 py-1 text-zinc-100 shadow-lg">
+          <div className="animate-studio-pop fixed top-[58px] md:top-[104px] left-2.5 md:left-1/2 z-30 md:-translate-x-1/2 max-w-[calc(100vw-68px)] md:max-w-[calc(100vw-48px)] overflow-x-auto cad-scroll flex items-center gap-1.5 rounded-xl border border-amber-400/40 bg-zinc-950/95 px-2 py-1 text-zinc-100 shadow-xl">
             <button
               type="button"
               onClick={handleFlipLastFitSide}
-              className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 cursor-pointer whitespace-nowrap shrink-0"
             >
               <FlipHorizontal2 className="h-3.5 w-3.5" />
-              <span>Druga strona ściany</span>
+              <span>Druga strona</span>
             </button>
             {lastFitAction.mode === 'surface_cover' && (
               <button
                 type="button"
                 onClick={() => handleFitPartToSpace(lastFitAction.sourcePartId, 'auto', lastFitAction.clearanceMm)}
-                className="flex items-center gap-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 cursor-pointer whitespace-nowrap"
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Box className="h-3.5 w-3.5" />
-                <span>W lukę (między kantówki)</span>
+                <span>Wypełnij lukę</span>
               </button>
             )}
             {detectedArchCutoutForFitBar && (
               <button
                 type="button"
                 onClick={handleApplyDetectedArchCutout}
-                className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap"
+                className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Scissors className="h-3.5 w-3.5" />
-                <span>Wytnij wejście łukowe</span>
+                <span>Wytnij wejście</span>
               </button>
             )}
             <button
@@ -5083,7 +5131,7 @@ export default function App() {
                   lastFitAction.clearanceMm
                 )
               }
-              className="flex items-center gap-1 rounded-lg bg-white/[0.06] border border-white/[0.1] px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.12] cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1 rounded-lg bg-white/[0.06] border border-white/[0.1] px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.12] cursor-pointer whitespace-nowrap shrink-0"
             >
               <Crosshair className="h-3.5 w-3.5 text-sky-300" />
               <span>Inny cel</span>
@@ -5092,14 +5140,14 @@ export default function App() {
               type="button"
               onClick={() => setLastFitAction(null)}
               aria-label="Zamknij pasek dopasowania"
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer shrink-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
 
-      {/* 1-Tap Multi-Cavity Cycle Bar (after CSG "W lukę" finds multiple bays in a wall/frame) */}
+      {/* 1-Tap Multi-Cavity Cycle Bar (after CSG "Wypełnij lukę" finds multiple bays in a wall/frame) */}
       {!presentationMode &&
         viewMode === '3d' &&
         !fitPickState &&
@@ -5109,25 +5157,25 @@ export default function App() {
         cavityCycleState &&
         cavityCycleState.options.length > 1 &&
         selectedPartId === cavityCycleState.partId && (
-          <div className="studio-glass animate-studio-pop fixed top-[104px] left-1/2 z-30 -translate-x-1/2 flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-zinc-950/90 px-2 py-1 text-zinc-100 shadow-lg">
+          <div className="animate-studio-pop fixed top-[58px] md:top-[104px] left-2.5 md:left-1/2 z-30 md:-translate-x-1/2 max-w-[calc(100vw-68px)] md:max-w-[calc(100vw-48px)] overflow-x-auto cad-scroll flex items-center gap-1.5 rounded-xl border border-sky-400/45 bg-zinc-950/95 px-2 py-1 text-zinc-100 shadow-xl">
             <button
               type="button"
               onClick={handleCycleCavityAlternative}
-              className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/45 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap shrink-0"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>
                 Następna luka ({cavityCycleState.activeIndex + 1}/{cavityCycleState.options.length})
               </span>
             </button>
-            <span className="hidden sm:inline px-1.5 text-[11px] text-zinc-400 whitespace-nowrap">
+            <span className="hidden sm:inline px-1.5 text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
               {cavityCycleState.options[cavityCycleState.activeIndex]?.label}
             </span>
             <button
               type="button"
               onClick={() => setCavityCycleState(null)}
               aria-label="Zamknij przełącznik luk"
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 cursor-pointer shrink-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
