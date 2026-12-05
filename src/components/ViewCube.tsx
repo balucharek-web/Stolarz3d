@@ -1,10 +1,11 @@
 import React from 'react';
-import { Focus } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Focus } from 'lucide-react';
 import { CameraPreset } from '../types/furniture';
 
 interface ViewCubeProps {
   onSelectView: (preset: CameraPreset) => void;
   onFocusAll: () => void;
+  onOrbitStep?: (deltaAzimuthDeg: number, deltaPolarDeg: number) => void;
   cameraProjection?: 'perspective' | 'orthographic';
   onToggleProjection?: () => void;
   inspectorOpen?: boolean;
@@ -12,12 +13,13 @@ interface ViewCubeProps {
 
 /**
  * Architectural Studio Camera Compass (Desktop/Tablet) tucked cleanly in the top-right corner
- * for 1-click orthographic & isometric camera navigation. Automatically shifts beside
- * InspectorDrawer when open so it never collides or gets covered.
+ * for 1-click orthographic, isometric & smooth directional orbit navigation. Automatically shifts
+ * beside InspectorDrawer when open so it never collides or gets covered.
  */
 export const ViewCube: React.FC<ViewCubeProps> = ({
   onSelectView,
   onFocusAll,
+  onOrbitStep,
   cameraProjection = 'perspective',
   onToggleProjection,
   inspectorOpen = false,
@@ -32,7 +34,7 @@ export const ViewCube: React.FC<ViewCubeProps> = ({
         inspectorOpen ? 'right-[372px]' : 'right-3.5'
       }`}
     >
-      <div className="grid grid-cols-3 gap-1 w-[124px]">
+      <div className="grid grid-cols-3 gap-1 w-[132px]">
         <button
           type="button"
           onClick={() => onSelectView('iso')}
@@ -83,17 +85,24 @@ export const ViewCube: React.FC<ViewCubeProps> = ({
         >
           Prawy
         </button>
-      </div>
-      <div className="grid grid-cols-2 gap-1 w-[124px]">
+
         <button
           type="button"
           onClick={() => onSelectView('back')}
           className={`${btn} h-6 bg-white/[0.03] text-zinc-400`}
-          title="Widok z tyłu (plecy mebla)"
+          title="Widok z tyłu (plecy modelu)"
         >
           Tył
         </button>
-        {onToggleProjection && (
+        <button
+          type="button"
+          onClick={() => onSelectView('bottom')}
+          className={`${btn} h-6 bg-white/[0.03] text-zinc-400`}
+          title="Widok od dołu (spód / okapy)"
+        >
+          Dół
+        </button>
+        {onToggleProjection ? (
           <button
             type="button"
             onClick={onToggleProjection}
@@ -106,8 +115,51 @@ export const ViewCube: React.FC<ViewCubeProps> = ({
           >
             {cameraProjection === 'orthographic' ? 'Orto' : 'Persp'}
           </button>
+        ) : (
+          <div />
         )}
       </div>
+
+      {onOrbitStep && (
+        <div className="grid grid-cols-4 gap-1 w-[132px] pt-0.5 border-t border-white/[0.06]">
+          <button
+            type="button"
+            onClick={() => onOrbitStep(-22.5, 0)}
+            className={`${btn} h-6 bg-white/[0.04]`}
+            title="Obróć widok w lewo (strzałka ←)"
+            aria-label="Obróć kamerę w lewo"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onOrbitStep(0, -15)}
+            className={`${btn} h-6 bg-white/[0.04]`}
+            title="Pochyl widok w górę (strzałka ↑)"
+            aria-label="Obróć kamerę w górę"
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onOrbitStep(0, 15)}
+            className={`${btn} h-6 bg-white/[0.04]`}
+            title="Pochyl widok w dół (strzałka ↓)"
+            aria-label="Obróć kamerę w dół"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onOrbitStep(22.5, 0)}
+            className={`${btn} h-6 bg-white/[0.04]`}
+            title="Obróć widok w prawo (strzałka →)"
+            aria-label="Obróć kamerę w prawo"
+          >
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

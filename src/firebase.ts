@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, type User } from 'firebase/auth';
 import {
   doc,
   enableNetwork,
@@ -65,20 +65,56 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export class FirestoreOfflineError extends Error {
+  readonly code = 'unavailable';
+  constructor(message = 'Failed to reach Cloud Firestore because the client is offline.') {
+    super(message);
+    this.name = 'FirestoreOfflineError';
+  }
+}
+
 export function isFirestoreOfflineError(error: unknown): boolean {
   if (!error) return false;
+  if (error instanceof FirestoreOfflineError) return true;
   const code =
     typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code?: unknown }).code ?? '')
+      ? String((error as { code?: unknown }).code ?? '').toLowerCase()
       : '';
   const msg = error instanceof Error ? error.message : String(error);
   const lower = msg.toLowerCase();
   return (
     code === 'unavailable' ||
+    code === 'auth/network-request-failed' ||
     lower.includes('client is offline') ||
     lower.includes('could not reach cloud firestore') ||
-    lower.includes('code=unavailable')
+    lower.includes('code=unavailable') ||
+    lower.includes('auth/network-request-failed') ||
+    lower.includes('fetching auth token failed') ||
+    lower.includes('network-request-failed') ||
+    lower.includes('failed to fetch')
   );
+}
+
+/**
+ * Verifies the browser is online and (when signed in) that Firebase Auth can provide a valid
+ * ID token before opening Firestore requests, preventing Firestore SDK from logging unhandled
+ * "Fetching auth token failed: auth/network-request-failed" errors during transient drops.
+ */
+export async function ensureFreshAuthToken(user?: User | null): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const targetUser = user ?? auth.currentUser;
+  if (!targetUser) return true;
+  try {
+    await targetUser.getIdToken();
+    return true;
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 export function handleFirestoreError(
@@ -114,15 +150,32 @@ async function testConnection() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
     return;
   }
+  try {
+    await auth.authStateReady();
+  } catch {
+    return;
+  }
+  // If a cached user session exists, verify token availability first so a transient network drop
+  // during boot does not force Firestore into offline mode with "Fetching auth token failed".
+  try {
+    const tokenReady = await ensureFreshAuthToken(auth.currentUser);
+    if (!tokenReady) {
+      return;
+    }
+  } catch {
+    return;
+  }
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));
       return;
     } catch (error) {
-      if (error instanceof Error && error.message.includes('the client is offline')) {
+      if (isFirestoreOfflineError(error)) {
         if (attempt === 1) {
           await enableNetwork(db).catch(() => {});
           await new Promise((resolve) => setTimeout(resolve, 2000));
+          const tokenStillReady = await ensureFreshAuthToken(auth.currentUser).catch(() => false);
+          if (!tokenStillReady) return;
           continue;
         }
         // Only log config warning if browser still reports online after retry

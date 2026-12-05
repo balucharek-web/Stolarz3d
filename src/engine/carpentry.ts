@@ -2733,6 +2733,15 @@ function getMaterialElasticModulusMpa(materialId: string): number {
       return 200_000;
     case 'glass_clear':
       return 70_000;
+    case 'larch_impregnated':
+    case 'larch_wood':
+      return 12_000; // European larch C27 structural timber
+    case 'pine_timber':
+    case 'spruce_c24':
+      return 11_000; // EN 338 C24 structural pine/spruce mean E0,mean = 11 000 MPa
+    case 'spruce_plank':
+    case 'pine_wood':
+      return 10_500;
     case 'birch_plywood':
       return 7200;
     case 'osb3':
@@ -2746,6 +2755,158 @@ function getMaterialElasticModulusMpa(materialId: string): number {
       // EN 312 P2 melamine-faced furniture board / MDF short-term elastic modulus (creep applied once below)
       return 2800;
   }
+}
+
+export interface TimberDeflectionAudit {
+  partId: string;
+  partName: string;
+  memberKind: 'rafter' | 'joist' | 'beam';
+  spanMm: number;
+  sectionWidthMm: number;
+  sectionHeightMm: number;
+  tributarySpacingMm: number;
+  designLoadKnM2: number;
+  deflectionMm: number;
+  limitWarnMm: number;
+  limitCritMm: number;
+  status: ShelfLoadStatus;
+  recommendation: string;
+}
+
+const TIMBER_MEMBER_MATERIALS = new Set<string>([
+  'pine_timber',
+  'spruce_plank',
+  'larch_impregnated',
+  'spruce_c24',
+  'pine_wood',
+  'larch_wood',
+]);
+
+/**
+ * Eurocode 5 (PN-EN 1995-1-1) timber structural beam / rafter / floor joist deflection analyzer.
+ * Evaluates sloped rafters, horizontal purlins/headers, and floor joists under roof snow + dead load
+ * (default 1.2 kN/m² snow + 0.35 kN/m² deck self-weight) against L/250 (warning) and L/200 (critical).
+ */
+export function analyzeTimberMemberDeflection(
+  parts: FurniturePart[],
+  snowLoadKnM2 = 1.2
+): Map<string, TimberDeflectionAudit> {
+  const result = new Map<string, TimberDeflectionAudit>();
+  const timberMembers = parts.filter((p) => {
+    if (p.hidden || p.kind === 'appliance' || p.hardwareTag === 'timber_connector') return false;
+    const isTimber = TIMBER_MEMBER_MATERIALS.has(p.materialId);
+    if (!isTimber) return false;
+    return p.kind === 'profile' || p.stockMode === 'linear' || /krokiew|legar|kalenic|belka|oczep|jętka/i.test(p.name);
+  });
+
+  if (timberMembers.length === 0) return result;
+
+  const boxes = new Map<string, WorldBox>();
+  for (const p of timberMembers) {
+    boxes.set(p.id, getPartWorldBox(p));
+  }
+
+  for (const p of timberMembers) {
+    const b = boxes.get(p.id)!;
+    const dx = b.maxX - b.minX;
+    const dy = b.maxY - b.minY;
+    const dz = b.maxZ - b.minZ;
+    const horizSpan = Math.hypot(dx, dz);
+
+    // Skip vertical posts, knee braces, and short blocking pieces
+    if (/słupek|miecz|zastrzał|podwalina|przewiązka/i.test(p.name)) continue;
+    if (dy > horizSpan * 1.15) continue;
+
+    // Identify clear span L and bending cross-section (b × h)
+    const dims = [
+      { axis: 'x', val: p.width },
+      { axis: 'y', val: p.height },
+      { axis: 'z', val: p.depth },
+    ];
+    const longest = dims.reduce((a, c) => (c.val > a.val ? c : a), dims[0]);
+    const L = Math.round(longest.val);
+    if (L < 600) continue;
+
+    // Section height h resists vertical bending (typically local Y for rafters/beams/joists)
+    const sectionHeightMm = Math.round(
+      longest.axis === 'y' ? Math.max(p.width, p.depth) : p.height
+    );
+    const sectionWidthMm = Math.round(
+      longest.axis === 'x' ? p.depth : longest.axis === 'z' ? p.width : Math.min(p.width, p.depth)
+    );
+    if (sectionHeightMm < 35 || sectionWidthMm < 24) continue;
+
+    const lowerName = p.name.toLowerCase();
+    const memberKind: TimberDeflectionAudit['memberKind'] = lowerName.includes('krokiew')
+      ? 'rafter'
+      : lowerName.includes('legar')
+        ? 'joist'
+        : 'beam';
+
+    // Estimate tributary spacing from nearest parallel sibling member
+    let nearestSpacing = 600;
+    for (const other of timberMembers) {
+      if (other.id === p.id) continue;
+      const sameFamily =
+        (memberKind === 'rafter' && /krokiew/i.test(other.name)) ||
+        (memberKind === 'joist' && /legar/i.test(other.name)) ||
+        (memberKind === 'beam' && other.groupId === p.groupId);
+      if (!sameFamily) continue;
+      if (Math.abs(other.position[1] - p.position[1]) > 180) continue;
+      const dist =
+        longest.axis === 'x'
+          ? Math.abs(other.position[2] - p.position[2])
+          : Math.abs(other.position[0] - p.position[0]);
+      if (dist >= 160 && dist < nearestSpacing) {
+        nearestSpacing = dist;
+      }
+    }
+    const tributarySpacingMm = Math.round(Math.max(250, Math.min(1200, nearestSpacing)));
+
+    // Characteristic load: roof snow + deck self-weight OR residential floor live load (1.5 kN/m²)
+    const designLoadKnM2 =
+      memberKind === 'joist'
+        ? Math.max(1.5, snowLoadKnM2) + 0.3
+        : Math.max(0.7, snowLoadKnM2) + 0.35;
+    // Uniformly distributed line load w [N/mm] = q [kN/m²] * spacing [m] (1 kN/m = 1 N/mm)
+    const wNPerMm = designLoadKnM2 * (tributarySpacingMm / 1000);
+    const E = getMaterialElasticModulusMpa(p.materialId);
+    const I = (sectionWidthMm * Math.pow(sectionHeightMm, 3)) / 12; // mm⁴
+    const creepFactor = 1.25; // Eurocode 5 serviceability instantaneous + moderate creep
+    const rawDefl = ((5 * wNPerMm * Math.pow(L, 4)) / (384 * E * I)) * creepFactor;
+    const deflectionMm = Math.round(rawDefl * 100) / 100;
+
+    const limitWarnMm = Math.round((L / 250) * 10) / 10;
+    const limitCritMm = Math.round((L / 200) * 10) / 10;
+
+    let status: ShelfLoadStatus = 'ok';
+    let recommendation = `Eurokod 5 OK — ugięcie ${deflectionMm.toFixed(1)} mm ≤ L/250 (${limitWarnMm.toFixed(1)} mm) dla rozpiętości ${L} mm (przekrój ${sectionWidthMm}×${sectionHeightMm} mm, rozstaw ${tributarySpacingMm} mm).`;
+    if (deflectionMm >= limitCritMm) {
+      status = 'critical';
+      recommendation = `Przekroczony limit Eurokod 5 L/200 (${deflectionMm.toFixed(1)} mm > ${limitCritMm.toFixed(1)} mm na rozpiętości ${L} mm)! Zwiększ wysokość przekroju (obecnie ${sectionWidthMm}×${sectionHeightMm} mm) lub zagęść rozstaw.`;
+    } else if (deflectionMm >= limitWarnMm) {
+      status = 'warning';
+      recommendation = `Ugięcie bliskie granicy L/250 (${deflectionMm.toFixed(1)} mm przy rozpiętości ${L} mm). Rozważ większy przekrój lub dodanie jętki / podparcia pośredniego.`;
+    }
+
+    result.set(p.id, {
+      partId: p.id,
+      partName: p.name,
+      memberKind,
+      spanMm: L,
+      sectionWidthMm,
+      sectionHeightMm,
+      tributarySpacingMm,
+      designLoadKnM2: Math.round(designLoadKnM2 * 100) / 100,
+      deflectionMm,
+      limitWarnMm,
+      limitCritMm,
+      status,
+      recommendation,
+    });
+  }
+
+  return result;
 }
 
 /**
@@ -3445,44 +3606,33 @@ export interface CountertopBridgeIssue {
 }
 
 /**
- * Merges horizontally adjacent aligned kitchen countertops (same Y ±10 mm, depth ±30 mm, gap <= 40 mm)
- * into a single continuous shared countertop, preserving & re-centering any existing cutouts.
+ * Merges horizontally adjacent aligned kitchen countertops along BOTH X-runs (rotY ≈ 0°/180°)
+ * and Z-runs (rotY ≈ ±90° for L-shaped and U-shaped kitchens), preserving & re-projecting
+ * cutouts in local countertop coordinates.
  */
 export function mergeCountertopsForRow(parts: FurniturePart[]): {
   parts: FurniturePart[];
   mergedCount: number;
   needsMiterJoint: boolean;
 } {
-  const countertops = parts.filter(
-    (p) => p.kind === 'countertop' && Math.abs(p.rotation[1] % 180) < 2
-  );
-  if (countertops.length < 2) {
+  const normMod180 = (deg: number) => {
+    const m = ((deg % 180) + 180) % 180;
+    return m;
+  };
+
+  const xCountertops = parts.filter((p) => {
+    if (p.kind !== 'countertop') return false;
+    const m = normMod180(p.rotation[1]);
+    return m < 2 || m > 178;
+  });
+  const zCountertops = parts.filter((p) => {
+    if (p.kind !== 'countertop') return false;
+    const m = normMod180(p.rotation[1]);
+    return Math.abs(m - 90) < 2;
+  });
+
+  if (xCountertops.length < 2 && zCountertops.length < 2) {
     return { parts, mergedCount: 0, needsMiterJoint: false };
-  }
-
-  // Group countertops into contiguous horizontal runs
-  const sorted = [...countertops].sort((a, b) => a.position[0] - b.position[0]);
-  const clusters: FurniturePart[][] = [];
-
-  for (const ct of sorted) {
-    const b = getPartWorldBox(ct);
-    let addedToCluster = false;
-    for (const cluster of clusters) {
-      const last = cluster[cluster.length - 1];
-      const lb = getPartWorldBox(last);
-      const sameY = Math.abs(ct.position[1] - last.position[1]) <= 12;
-      const sameZ = Math.abs(ct.position[2] - last.position[2]) <= 35;
-      const sameD = Math.abs(ct.depth - last.depth) <= 35;
-      const xGap = b.minX - lb.maxX;
-      if (sameY && sameZ && sameD && xGap >= -25 && xGap <= 45) {
-        cluster.push(ct);
-        addedToCluster = true;
-        break;
-      }
-    }
-    if (!addedToCluster) {
-      clusters.push([ct]);
-    }
   }
 
   const removeIds = new Set<string>();
@@ -3490,66 +3640,115 @@ export function mergeCountertopsForRow(parts: FurniturePart[]): {
   let mergedCount = 0;
   let needsMiterJoint = false;
 
-  for (const cluster of clusters) {
-    if (cluster.length < 2) continue;
-    mergedCount += cluster.length;
+  const mergeAxisGroup = (items: FurniturePart[], runAxis: 'x' | 'z') => {
+    if (items.length < 2) return;
+    const sorted = [...items].sort((a, b) =>
+      runAxis === 'x' ? a.position[0] - b.position[0] : a.position[2] - b.position[2]
+    );
+    const clusters: FurniturePart[][] = [];
 
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    let sumY = 0;
-    let maxH = 38;
-
-    for (const ct of cluster) {
+    for (const ct of sorted) {
       const b = getPartWorldBox(ct);
-      minX = Math.min(minX, b.minX);
-      maxX = Math.max(maxX, b.maxX);
-      minZ = Math.min(minZ, b.minZ);
-      maxZ = Math.max(maxZ, b.maxZ);
-      sumY += ct.position[1];
-      maxH = Math.max(maxH, ct.height);
-      removeIds.add(ct.id);
-    }
-
-    const totalW = Math.round(maxX - minX);
-    const totalD = Math.round(maxZ - minZ);
-    const centerX = Math.round((minX + maxX) / 2);
-    const centerY = Math.round(sumY / cluster.length);
-    const centerZ = Math.round((minZ + maxZ) / 2);
-    const base = cluster[0];
-
-    if (totalW > 3050) needsMiterJoint = true;
-
-    // Preserve and re-center existing cutouts onto the shared countertop coordinate frame
-    const mergedCutouts: import('../types/furniture').PartCutout[] = [];
-    for (const ct of cluster) {
-      if (!ct.cutouts) continue;
-      for (const cut of ct.cutouts) {
-        mergedCutouts.push({
-          ...cut,
-          xMm: Math.round(cut.xMm + (ct.position[0] - centerX)),
-          yMm: Math.round(cut.yMm + (ct.position[2] - centerZ)),
-        });
+      let addedToCluster = false;
+      for (const cluster of clusters) {
+        const last = cluster[cluster.length - 1];
+        const lb = getPartWorldBox(last);
+        const sameY = Math.abs(ct.position[1] - last.position[1]) <= 12;
+        const sameCross =
+          runAxis === 'x'
+            ? Math.abs(ct.position[2] - last.position[2]) <= 35
+            : Math.abs(ct.position[0] - last.position[0]) <= 35;
+        const sameD = Math.abs(ct.depth - last.depth) <= 35;
+        const gap = runAxis === 'x' ? b.minX - lb.maxX : b.minZ - lb.maxZ;
+        if (sameY && sameCross && sameD && gap >= -25 && gap <= 45) {
+          cluster.push(ct);
+          addedToCluster = true;
+          break;
+        }
+      }
+      if (!addedToCluster) {
+        clusters.push([ct]);
       }
     }
 
-    mergedParts.push({
-      ...base,
-      id: `ct_shared_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name:
-        totalW > 3050
-          ? `Blat wspólny ${totalW} mm (łączenie na śruby rzymskie)`
-          : `Blat wspólny ciągu (${totalW}×${totalD} mm)`,
-      width: totalW,
-      height: maxH,
-      depth: totalD,
-      position: [centerX, centerY, centerZ],
-      rotation: [0, 0, 0],
-      cutouts: mergedCutouts.length > 0 ? mergedCutouts : undefined,
-      groupId: undefined,
-    });
-  }
+    for (const cluster of clusters) {
+      if (cluster.length < 2) continue;
+      mergedCount += cluster.length;
+
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      let sumY = 0;
+      let maxH = 38;
+
+      for (const ct of cluster) {
+        const b = getPartWorldBox(ct);
+        minX = Math.min(minX, b.minX);
+        maxX = Math.max(maxX, b.maxX);
+        minZ = Math.min(minZ, b.minZ);
+        maxZ = Math.max(maxZ, b.maxZ);
+        sumY += ct.position[1];
+        maxH = Math.max(maxH, ct.height);
+        removeIds.add(ct.id);
+      }
+
+      const spanX = Math.round(maxX - minX);
+      const spanZ = Math.round(maxZ - minZ);
+      const totalRun = runAxis === 'x' ? spanX : spanZ;
+      const totalDepth = runAxis === 'x' ? spanZ : spanX;
+      const centerX = Math.round((minX + maxX) / 2);
+      const centerY = Math.round(sumY / cluster.length);
+      const centerZ = Math.round((minZ + maxZ) / 2);
+      const base = cluster[0];
+      const targetRotY = runAxis === 'x' ? 0 : base.rotation[1] >= 0 ? 90 : -90;
+      const targetRot: [number, number, number] = [0, targetRotY, 0];
+
+      if (totalRun > 3050) needsMiterJoint = true;
+
+      // Re-project existing cutouts accurately through world space into the merged countertop's local XZ frame
+      const targetInvQuat = new THREE.Quaternion()
+        .setFromEuler(new THREE.Euler(0, THREE.MathUtils.degToRad(targetRotY), 0, 'XYZ'))
+        .invert();
+      const mergedCutouts: import('../types/furniture').PartCutout[] = [];
+      for (const ct of cluster) {
+        if (!ct.cutouts) continue;
+        const srcQuat = getPartQuaternion(ct);
+        for (const cut of ct.cutouts) {
+          const localVec = new THREE.Vector3(cut.xMm, 0, cut.yMm).applyQuaternion(srcQuat);
+          const worldX = ct.position[0] + localVec.x;
+          const worldZ = ct.position[2] + localVec.z;
+          const relWorld = new THREE.Vector3(worldX - centerX, 0, worldZ - centerZ).applyQuaternion(
+            targetInvQuat
+          );
+          mergedCutouts.push({
+            ...cut,
+            xMm: Math.round(relWorld.x),
+            yMm: Math.round(relWorld.z),
+          });
+        }
+      }
+
+      mergedParts.push({
+        ...base,
+        id: `ct_shared_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name:
+          totalRun > 3050
+            ? `Blat wspólny ${totalRun} mm (łączenie na śruby rzymskie)`
+            : `Blat wspólny ciągu (${totalRun}×${totalDepth} mm)`,
+        width: totalRun,
+        height: maxH,
+        depth: totalDepth,
+        position: [centerX, centerY, centerZ],
+        rotation: targetRot,
+        cutouts: mergedCutouts.length > 0 ? mergedCutouts : undefined,
+        groupId: undefined,
+      });
+    }
+  };
+
+  mergeAxisGroup(xCountertops, 'x');
+  mergeAxisGroup(zCountertops, 'z');
 
   if (mergedCount === 0) {
     return { parts, mergedCount: 0, needsMiterJoint: false };
@@ -3559,12 +3758,128 @@ export function mergeCountertopsForRow(parts: FurniturePart[]): {
     ...parts.filter((p) => !removeIds.has(p.id)),
     ...mergedParts,
   ];
+
+  // Detect L/U corner miter joints where an X-run countertop meets a Z-run countertop
+  if (!needsMiterJoint) {
+    const finalCts = nextParts.filter((p) => p.kind === 'countertop');
+    for (let i = 0; i < finalCts.length; i++) {
+      for (let j = i + 1; j < finalCts.length; j++) {
+        const a = finalCts[i];
+        const b = finalCts[j];
+        const dRot = Math.abs(normMod180(a.rotation[1]) - normMod180(b.rotation[1]));
+        if (Math.abs(dRot - 90) < 5 && Math.abs(a.position[1] - b.position[1]) <= 15) {
+          const ba = getPartWorldBox(a);
+          const bb = getPartWorldBox(b);
+          const gapX = Math.max(0, Math.max(ba.minX - bb.maxX, bb.minX - ba.maxX));
+          const gapZ = Math.max(0, Math.max(ba.minZ - bb.maxZ, bb.minZ - ba.maxZ));
+          if (gapX <= 60 && gapZ <= 60) {
+            needsMiterJoint = true;
+          }
+        }
+      }
+    }
+  }
+
   return { parts: nextParts, mergedCount, needsMiterJoint };
 }
 
 /**
+ * Merges adjacent clip-on kitchen plinth boards (`hardwareTag === 'plinth_clip'`)
+ * along aligned X-runs and Z-runs into one continuous front plinth strip.
+ */
+export function mergePlinthsForRow(parts: FurniturePart[]): {
+  parts: FurniturePart[];
+  mergedCount: number;
+} {
+  const normMod180 = (deg: number) => ((deg % 180) + 180) % 180;
+  const plinths = parts.filter((p) => p.hardwareTag === 'plinth_clip');
+  if (plinths.length < 2) return { parts, mergedCount: 0 };
+
+  const xPlinths = plinths.filter((p) => {
+    const m = normMod180(p.rotation[1]);
+    return m < 2 || m > 178;
+  });
+  const zPlinths = plinths.filter((p) => Math.abs(normMod180(p.rotation[1]) - 90) < 2);
+
+  const removeIds = new Set<string>();
+  const mergedParts: FurniturePart[] = [];
+  let mergedCount = 0;
+
+  const mergeAxis = (items: FurniturePart[], runAxis: 'x' | 'z') => {
+    if (items.length < 2) return;
+    const sorted = [...items].sort((a, b) =>
+      runAxis === 'x' ? a.position[0] - b.position[0] : a.position[2] - b.position[2]
+    );
+    const clusters: FurniturePart[][] = [];
+    for (const pl of sorted) {
+      const b = getPartWorldBox(pl);
+      let added = false;
+      for (const c of clusters) {
+        const last = c[c.length - 1];
+        const lb = getPartWorldBox(last);
+        const sameY = Math.abs(pl.position[1] - last.position[1]) <= 8;
+        const sameH = Math.abs(pl.height - last.height) <= 8;
+        const sameCross =
+          runAxis === 'x'
+            ? Math.abs(pl.position[2] - last.position[2]) <= 15
+            : Math.abs(pl.position[0] - last.position[0]) <= 15;
+        const gap = runAxis === 'x' ? b.minX - lb.maxX : b.minZ - lb.maxZ;
+        if (sameY && sameH && sameCross && gap >= -10 && gap <= 30) {
+          c.push(pl);
+          added = true;
+          break;
+        }
+      }
+      if (!added) clusters.push([pl]);
+    }
+
+    for (const c of clusters) {
+      if (c.length < 2) continue;
+      mergedCount += c.length;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const pl of c) {
+        const b = getPartWorldBox(pl);
+        minX = Math.min(minX, b.minX);
+        maxX = Math.max(maxX, b.maxX);
+        minZ = Math.min(minZ, b.minZ);
+        maxZ = Math.max(maxZ, b.maxZ);
+        removeIds.add(pl.id);
+      }
+      const base = c[0];
+      const totalRun = Math.round(runAxis === 'x' ? maxX - minX : maxZ - minZ);
+      mergedParts.push({
+        ...base,
+        id: `plinth_shared_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: `Cokół ciągły ciągu (${totalRun}×${base.height} mm)`,
+        width: totalRun,
+        position: [
+          Math.round((minX + maxX) / 2),
+          base.position[1],
+          Math.round((minZ + maxZ) / 2),
+        ],
+        rotation: [0, runAxis === 'x' ? 0 : base.rotation[1] >= 0 ? 90 : -90, 0],
+        groupId: undefined,
+      });
+    }
+  };
+
+  mergeAxis(xPlinths, 'x');
+  mergeAxis(zPlinths, 'z');
+
+  if (mergedCount === 0) return { parts, mergedCount: 0 };
+  return {
+    parts: [...parts.filter((p) => !removeIds.has(p.id)), ...mergedParts],
+    mergedCount,
+  };
+}
+
+/**
  * Automatically creates or updates exact rectangular cutouts on countertops
- * underneath placed kitchen sinks (`kitchen_sink`) and induction hobs (`induction_hob`).
+ * underneath placed kitchen sinks (`kitchen_sink`) and induction hobs (`induction_hob`),
+ * accurately transforming offsets into the countertop's local XZ frame (works for 0°, 90°, 180°, -90° L/U kitchens).
  */
 export function syncApplianceCutoutsOnCountertops(parts: FurniturePart[]): {
   parts: FurniturePart[];
@@ -3582,6 +3897,7 @@ export function syncApplianceCutoutsOnCountertops(parts: FurniturePart[]): {
   const nextParts = parts.map((part) => {
     if (part.kind !== 'countertop') return part;
     const ctBox = getPartWorldBox(part);
+    const invQuat = getPartQuaternion(part).invert();
     const manualCutouts = (part.cutouts ?? []).filter((c) => !c.id.startsWith('auto_app_'));
     const autoCutouts: import('../types/furniture').PartCutout[] = [];
 
@@ -3593,11 +3909,23 @@ export function syncApplianceCutoutsOnCountertops(parts: FurniturePart[]): {
       if (xOverlap < 120 || zOverlap < 120 || yDist > 360) continue;
 
       const isHob = app.applianceModel === 'induction_hob';
-      const cutW = isHob ? Math.min(560, Math.round(app.width - 30)) : Math.round(app.width - 30);
-      const cutH = isHob ? Math.min(490, Math.round(app.depth - 30)) : Math.round(app.depth - 30);
+      const rawCutW = isHob ? Math.min(560, Math.round(app.width - 30)) : Math.round(app.width - 30);
+      const rawCutH = isHob ? Math.min(490, Math.round(app.depth - 30)) : Math.round(app.depth - 30);
 
-      const relX = Math.round(app.position[0] - part.position[0]);
-      const relY = Math.round(app.position[2] - part.position[2]);
+      // Project appliance world offset into the countertop's local XZ coordinate space
+      const worldDelta = new THREE.Vector3(
+        app.position[0] - part.position[0],
+        0,
+        app.position[2] - part.position[2]
+      ).applyQuaternion(invQuat);
+      const relX = Math.round(worldDelta.x);
+      const relY = Math.round(worldDelta.z);
+
+      // Swap cutout width/depth if appliance is oriented 90° relative to countertop
+      const relRot = Math.abs((((app.rotation[1] - part.rotation[1]) % 180) + 180) % 180);
+      const isSwapped = Math.abs(relRot - 90) < 15;
+      const cutW = isSwapped ? rawCutH : rawCutW;
+      const cutH = isSwapped ? rawCutW : rawCutH;
 
       autoCutouts.push({
         id: `auto_app_${app.id}`,

@@ -152,6 +152,9 @@ async function buildExportSceneGroup(
             textures.push(tex);
           }
         } else if (
+          matId === 'pine_timber' ||
+          matId === 'spruce_plank' ||
+          matId === 'larch_impregnated' ||
           matId === 'pine_wood' ||
           matId === 'spruce_c24' ||
           matId === 'larch_wood'

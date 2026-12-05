@@ -51,6 +51,7 @@ import {
 } from '../engine/carpentry';
 import {
   getCarpentryCutSpec,
+  isCatalogHardwarePart,
   isLinearStockPart,
   nestLinearProfiles,
   nestMaterialSheets,
@@ -176,6 +177,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<ModalTab>('list');
   const [kerfMm, setKerfMm] = useState<number>(4);
+  const [preMilling08mm, setPreMilling08mm] = useState<boolean>(true);
   const [linearStockOverrideMm, setLinearStockOverrideMm] = useState<number | undefined>(undefined);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [selectedNestKey, setSelectedNestKey] = useState<string | null>(null);
@@ -218,15 +220,21 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     void materialsVersion;
     const map = new Map<string, CarpentryCutSpec>();
     for (const part of project.parts) {
-      map.set(part.id, getCarpentryCutSpec(part));
+      map.set(part.id, getCarpentryCutSpec(part, preMilling08mm));
     }
     return map;
-  }, [project.parts, materialsVersion]);
+  }, [project.parts, materialsVersion, preMilling08mm]);
 
   const nestingResults = useMemo(() => {
     void materialsVersion;
-    return nestMaterialSheets(project.parts, kerfMm, 10, useOffcuts ? offcuts : []);
-  }, [project.parts, kerfMm, materialsVersion, useOffcuts, offcuts]);
+    return nestMaterialSheets(
+      project.parts,
+      kerfMm,
+      10,
+      useOffcuts ? offcuts : [],
+      preMilling08mm
+    );
+  }, [project.parts, kerfMm, materialsVersion, useOffcuts, offcuts, preMilling08mm]);
 
   const weightSummary = useMemo(() => {
     void materialsVersion;
@@ -264,7 +272,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   const drillingMaps = useMemo(() => {
     if (!open || activeTab !== 'drilling') return [];
     return project.parts
-      .filter((p) => p.kind !== 'appliance')
+      .filter((p) => !isCatalogHardwarePart(p))
       .map((part, idx) => ({
         index: idx + 1,
         map: extractBoardDrillingMap(part, project.parts, project.fasteners),
@@ -278,7 +286,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     let totalSheetCostPln = 0;
 
     for (const part of project.parts) {
-      if (isLinearStockPart(part) || part.kind === 'appliance' || part.hardwareTag === 'timber_connector') continue;
+      if (isLinearStockPart(part) || isCatalogHardwarePart(part)) continue;
       const spec = cutSpecs.get(part.id);
       if (!spec) continue;
       totalAreaM2 += spec.areaM2;
@@ -605,7 +613,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     onChangeQuoteSettings({ ...quoteSettings, [key]: val });
   };
 
-  const boardParts = project.parts.filter((p) => p.kind !== 'appliance');
+  const boardParts = project.parts.filter((p) => !isCatalogHardwarePart(p));
   const screwWarnings = summary.screwsThrough + summary.screwsAir;
   const sagWarnings = Array.from(shelfDeflectionMap.values()).filter(
     (a) => a.status === 'critical' || a.status === 'warning'
@@ -618,8 +626,10 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     hw.handlesCount > 0 ||
     hw.tipOnCount > 0 ||
     hw.golaLinearM > 0 ||
+    hw.wallHangerPairs > 0 ||
     hw.slidingDoorsCount > 0 ||
     hw.legsCount > 0 ||
+    hw.adjustableLegsCount > 0 ||
     hw.timberConnectorsCount > 0 ||
     hw.appliancesCount > 0;
 
@@ -1001,14 +1011,18 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     )}
                     {hw.drawerSlidePairs > 0 && (
                       <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
-                        <div className="text-[11px] text-zinc-400">Prowadnice szuflad</div>
+                        <div className="text-[11px] text-zinc-400">Systemy / prowadnice szuflad</div>
                         <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
                           {hw.drawerSlidePairs} kpl.
                         </div>
-                        <div className="text-[10px] text-zinc-500">
-                          {hw.ballSlidePairs > 0 ? `Kulkowe: ${hw.ballSlidePairs}` : ''}
-                          {hw.ballSlidePairs > 0 && hw.undermountSlidePairs > 0 ? ' · ' : ''}
-                          {hw.undermountSlidePairs > 0 ? `Dolne: ${hw.undermountSlidePairs}` : ''}
+                        <div className="text-[10px] text-zinc-400">
+                          {[
+                            hw.ballSlidePairs > 0 ? `Kulkowe: ${hw.ballSlidePairs}` : '',
+                            hw.undermountSlidePairs > 0 ? `Dolne: ${hw.undermountSlidePairs}` : '',
+                            hw.tandemboxSetsCount > 0 ? `Tandembox: ${hw.tandemboxSetsCount}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </div>
                       </div>
                     )}
@@ -1030,9 +1044,17 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     )}
                     {hw.golaLinearM > 0 && (
                       <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
-                        <div className="text-[11px] text-zinc-400">Listwa alum. Gola (J)</div>
+                        <div className="text-[11px] text-zinc-400">Listwa alum. Gola (L/J)</div>
                         <div className="mt-0.5 text-sm font-semibold text-emerald-300 font-mono-num">
                           {hw.golaLinearM} mb
+                        </div>
+                      </div>
+                    )}
+                    {hw.wallHangerPairs > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Zawieszki szafek + szyna</div>
+                        <div className="mt-0.5 text-sm font-semibold text-emerald-300 font-mono-num">
+                          {hw.wallHangerPairs} par · {hw.mountingRailLinearM} mb
                         </div>
                       </div>
                     )}
@@ -1044,12 +1066,17 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         </div>
                       </div>
                     )}
-                    {hw.legsCount > 0 && (
+                    {(hw.legsCount > 0 || hw.adjustableLegsCount > 0) && (
                       <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
-                        <div className="text-[11px] text-zinc-400">Nóżki regulowane</div>
+                        <div className="text-[11px] text-zinc-400">Nóżki meblowe / kuchenne</div>
                         <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
-                          {hw.legsCount} szt.
+                          {hw.legsCount + hw.adjustableLegsCount} szt.
                         </div>
+                        {hw.adjustableLegsCount > 0 && (
+                          <div className="text-[10px] text-zinc-400">
+                            Kuchenne reg.: {hw.adjustableLegsCount} szt.
+                          </div>
+                        )}
                       </div>
                     )}
                     {hw.timberConnectorsCount > 0 && (
@@ -1188,22 +1215,36 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                   })}
                 </div>
 
-                <div className="flex items-center gap-1.5 text-xs">
-                  <span className="text-zinc-400">Rzaz piły:</span>
-                  {KERF_OPTIONS.map((k) => (
-                    <button
-                      key={k}
-                      type="button"
-                      onClick={() => setKerfMm(k)}
-                      className={`rounded-md border px-2 py-1 text-xs font-mono-num cursor-pointer ${
-                        kerfMm === k
-                          ? 'border-amber-500 bg-amber-500/15 text-amber-300 font-semibold'
-                          : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {k} mm
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <label
+                    className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 cursor-pointer"
+                    title="Gdy okleiniarka ma wstępne frezowanie (lub docinamy dokładnie pod ABS 0.8 mm), potrącaj dokładnie 0.8 mm na krawędź"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={preMilling08mm}
+                      onChange={(e) => setPreMilling08mm(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-amber-500"
+                    />
+                    <span>Potrącaj ABS 0.8 mm</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-zinc-400">Rzaz piły:</span>
+                    {KERF_OPTIONS.map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setKerfMm(k)}
+                        className={`rounded-md border px-2 py-1 text-xs font-mono-num cursor-pointer ${
+                          kerfMm === k
+                            ? 'border-amber-500 bg-amber-500/15 text-amber-300 font-semibold'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {k} mm
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
@@ -1535,7 +1576,11 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                           <span className="font-mono-num text-sky-300">{lr.profileSectionLabel}</span>
                         </span>
                         <span className="font-mono-num text-zinc-400">
-                          {lr.totalBars} sztang × {lr.stockLengthMm} mm · Odpad {lr.wastePercent}% · ~{lr.estimatedCostPln} zł
+                          {lr.totalBars} sztang × {lr.stockLengthMm} mm
+                          {lr.totalStockVolumeM3 !== undefined && lr.pricePerM3Pln
+                            ? ` (${lr.totalStockVolumeM3.toFixed(3)} m³ · ${lr.pricePerM3Pln} zł/m³)`
+                            : ''}{' '}
+                          · Odpad {lr.wastePercent}% · ~{lr.estimatedCostPln} zł
                         </span>
                       </div>
 
@@ -1742,6 +1787,13 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                           {activeDrillEntry.map.thicknessMm} mm
                         </span>
                       </div>
+                      {activeDrillEntry.map.warnings && activeDrillEntry.map.warnings.length > 0 && (
+                        <div className="rounded-lg border border-amber-500/35 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200 space-y-0.5">
+                          {activeDrillEntry.map.warnings.map((w, wi) => (
+                            <div key={wi}>⚠ {w}</div>
+                          ))}
+                        </div>
+                      )}
 
                       {(() => {
                         const m = activeDrillEntry.map;
@@ -2132,20 +2184,25 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     {(
                       [
-                        { key: 'cuttingPricePerMbPln', label: 'Cięcie [zł/mb]' },
-                        { key: 'edgeBandingPricePerMbPln', label: 'Oklejanie [zł/mb]' },
-                        { key: 'hingePricePln', label: 'Zawias Ø35 [zł/szt]' },
-                        { key: 'flapLiftPricePln', label: 'Podnośnik klapy [zł/kpl]' },
-                        { key: 'slidePairPricePln', label: 'Prow. szuflad [zł/kpl]' },
-                        { key: 'handlePricePln', label: 'Uchwyt [zł/szt]' },
-                        { key: 'legPricePln', label: 'Nóżka reg. [zł/szt]' },
-                        { key: 'connectorPricePln', label: 'Złącze cieśl. [zł/szt]' },
-                        { key: 'fastenerPricePln', label: 'Łącznik [zł/szt]' },
-                        { key: 'laborHours', label: 'Robocizna [godz.]' },
-                        { key: 'laborRatePln', label: 'Stawka [zł/godz.]' },
-                        { key: 'marginPercent', label: 'Marża [%]' },
+                        { key: 'cuttingPricePerMbPln', label: 'Cięcie [zł/mb]', def: 6 },
+                        { key: 'edgeBandingPricePerMbPln', label: 'Oklejanie [zł/mb]', def: 9 },
+                        { key: 'edgeBandingWastePct', label: 'Naddatek okleiny [%]', def: 15 },
+                        { key: 'hingePricePln', label: 'Zawias Ø35 [zł/szt]', def: 18 },
+                        { key: 'flapLiftPricePln', label: 'Podnośnik klapy [zł/kpl]', def: 145 },
+                        { key: 'slideBallPricePln', label: 'Prow. kulkowa [zł/kpl]', def: 28 },
+                        { key: 'slideUndermountPricePln', label: 'Prow. dolna/Movento [zł]', def: 160 },
+                        { key: 'slideTandemboxPricePln', label: 'Tandembox kpl [zł]', def: 240 },
+                        { key: 'handlePricePln', label: 'Uchwyt [zł/szt]', def: 24 },
+                        { key: 'legPricePln', label: 'Nóżka meb. [zł/szt]', def: 14 },
+                        { key: 'cutoutPricePln', label: 'Wycięcie CNC [zł/szt]', def: 45 },
+                        { key: 'cncDrillingPerBoardPln', label: 'Wiercenie CNC [zł/form.]', def: 12 },
+                        { key: 'connectorPricePln', label: 'Złącze cieśl. [zł/szt]', def: 8.5 },
+                        { key: 'fastenerPricePln', label: 'Łącznik [zł/szt]', def: 0.45 },
+                        { key: 'laborHours', label: 'Robocizna [godz.]', def: 8 },
+                        { key: 'laborRatePln', label: 'Stawka [zł/godz.]', def: 120 },
+                        { key: 'marginPercent', label: 'Marża [%]', def: 25 },
                       ] as const
-                    ).map(({ key, label }) => (
+                    ).map(({ key, label, def }) => (
                       <div key={key}>
                         <label className="block text-[10px] text-zinc-400 mb-1 truncate">
                           {label}
@@ -2154,7 +2211,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                           min={0}
                           step={key === 'fastenerPricePln' ? 0.05 : 1}
                           allowDecimal
-                          value={quoteSettings[key] ?? (key === 'flapLiftPricePln' ? 145 : 0)}
+                          value={quoteSettings[key] ?? def}
                           onChange={(v) => updateQuoteField(key, v)}
                           className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
                         />
@@ -2222,12 +2279,22 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     </div>
                     <div className="flex justify-between">
                       <span className="text-zinc-400">
-                        Oklejanie krawędzi ABS ({quote.edgeBandingLinearM} mb)
+                        Oklejanie ABS ({quote.edgeBandingLinearM} mb netto → {quote.edgeBandingOrderLinearM} mb +{quote.edgeBandingWastePct}%)
                       </span>
                       <span className="font-mono-num text-zinc-100">
                         {quote.edgeBandingCostPln.toLocaleString('pl-PL')} zł
                       </span>
                     </div>
+                    {quote.cncMachiningCostPln > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-400">
+                          Usługi CNC ({quote.cncMachining.cutoutsCount} wyc., {quote.cncMachining.dadoGrooveM} mb nut, {quote.cncMachining.cncDrilledBoardsCount} form.)
+                        </span>
+                        <span className="font-mono-num text-sky-300">
+                          {quote.cncMachiningCostPln.toLocaleString('pl-PL')} zł
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span className="text-zinc-400">
                         Okucia i łączniki ({hw.hingeCupsCount} zaw., {hw.drawerSlidePairs} prow.,{' '}

@@ -12,7 +12,11 @@ import {
 } from './documentation';
 import { getCutoutOutlinePointsMm } from './geometry';
 import { offsetPolygonOutward2D } from './carpentry';
-import { isMaterialGrainDirectional, type CarpentryCutSpec } from './nesting';
+import {
+  isCatalogHardwarePart,
+  isMaterialGrainDirectional,
+  type CarpentryCutSpec,
+} from './nesting';
 
 function ringSignedArea2(pts: [number, number][]): number {
   let s = 0;
@@ -212,6 +216,10 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
   const D = map.thicknessMm;
   const lines: string[] = [];
 
+  const hasTwoSides =
+    map.holes.some((h) => h.face === 'Lico') &&
+    map.holes.some((h) => h.face === 'Tył/Wnętrze');
+
   lines.push('[H');
   lines.push('VERSION="4.0 Alpha"');
   lines.push('WW="6.0"');
@@ -220,6 +228,9 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
   lines.push('ML="2000"');
   lines.push('MAT="WEEKE"');
   lines.push(`IN="${projectName.replace(/"/g, '')} - ${map.part.name.replace(/"/g, '')}"`);
+  if (hasTwoSides) {
+    lines.push('KM="UWAGA: OBROBKA DWUSTRONNA - OTWORY NA STRONIE LICO ORAZ TYL/WNETRZE (WYMAGA OBROTU PLYTY!)"');
+  }
   lines.push('');
   lines.push('[001');
   lines.push(`L="${fmt(L)}"`);
@@ -454,6 +465,10 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
 
   let opIdx = 1;
 
+  const hasTwoSidesBiesse =
+    map.holes.some((h) => h.face === 'Lico') &&
+    map.holes.some((h) => h.face === 'Tył/Wnętrze');
+
   for (const h of map.holes) {
     const isEdge = h.face === 'Krawędź';
     if (isEdge) {
@@ -479,10 +494,12 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
       lines.push('END MACRO');
       lines.push('');
     } else {
+      // Biesse SIDE=0 (top face) vs SIDE=5 (bottom face) when two-sided boring is required!
+      const biesseSide = hasTwoSidesBiesse && h.face === 'Tył/Wnętrze' ? 5 : 0;
       lines.push('BEGIN MACRO');
       lines.push('  NAME=BG');
       lines.push(`  PARAM,NAME=ID,VALUE="BG_${opIdx++}"`);
-      lines.push('  PARAM,NAME=SIDE,VALUE=0');
+      lines.push(`  PARAM,NAME=SIDE,VALUE=${biesseSide}`);
       lines.push('  PARAM,NAME=CRN,VALUE="1"');
       lines.push(`  PARAM,NAME=X,VALUE=${fmt(h.xMm)}`);
       lines.push(`  PARAM,NAME=Y,VALUE=${fmt(h.yMm)}`);
@@ -702,90 +719,180 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
   const retractZ = 5;
   const lines: string[] = [];
 
+  const frontFaceHoles = map.holes.filter((h) => h.face === 'Lico');
+  const backFaceHoles = map.holes.filter((h) => h.face === 'Tył/Wnętrze');
+  const edgeHolesCount = map.holes.filter((h) => h.face === 'Krawędź').length;
+  const hasTwoSides = frontFaceHoles.length > 0 && backFaceHoles.length > 0;
+
   lines.push('%');
   lines.push(`(STOLARZ3D PROJEKT - ISO G-CODE CNC)`);
   lines.push(`(PROJEKT: ${projectName.toUpperCase().replace(/[()]/g, '')})`);
   lines.push(`(FORMATKA: ${map.part.name.replace(/[()]/g, '')} | ${fmt(L)}x${fmt(B)}x${fmt(D)} mm)`);
   lines.push(`(ZERO DETALU G54: LEWY DOLNY ROG X0 Y0, GORA PLYTY Z0)`);
+  if (hasTwoSides) {
+    lines.push(`(UWAGA: OBROBKA DWUSTRONNA! PROGRAM ZATRZYMA SIE PRZEZ M00 DO OBROTU PLYTY)`);
+  }
+  if (edgeHolesCount > 0) {
+    lines.push(`(UWAGA OPERATORA: POMINIETO ${edgeHolesCount} OTW. KRAWEDZIOWYCH - FREZARKA 3-OSIOWA WYMAGA WIERTARKI POZIOMEJ LUB PRZYRZADU)`);
+  }
+  if (map.part.kind === 'sloped' || map.part.kind === 'custom') {
+    lines.push(`(UWAGA MOCOWANIE: KONTUR ZEWNETRZNY BEZ MOSTKOW - ZAPEWNIJ PRZYSSAWKI LUB STOL PROZNIOWY)`);
+  }
   lines.push('G21 G90 G17 G40 G49 G80');
   lines.push('G54');
   lines.push(`G00 Z${fmt(safeZ)}`);
   lines.push('');
 
-  // Group vertical holes by diameter so tool changes are minimized
-  const verticalByDia = new Map<number, typeof map.holes>();
-  for (const h of map.holes) {
-    if (h.face === 'Krawędź') continue;
-    const d = Math.round(h.diameterMm * 10) / 10;
-    const arr = verticalByDia.get(d) ?? [];
-    arr.push(h);
-    verticalByDia.set(d, arr);
+  let toolNum = 1;
+  const emitVerticalDrillGroup = (groupHoles: typeof map.holes, faceLabel: string) => {
+    const verticalByDia = new Map<number, typeof map.holes>();
+    for (const h of groupHoles) {
+      const d = Math.round(h.diameterMm * 10) / 10;
+      const arr = verticalByDia.get(d) ?? [];
+      arr.push(h);
+      verticalByDia.set(d, arr);
+    }
+    for (const [dia, holes] of Array.from(verticalByDia.entries()).sort((a, b) => a[0] - b[0])) {
+      const rpm = dia >= 25 ? 6000 : dia >= 12 ? 9000 : 14000;
+      const feed = dia >= 25 ? 600 : 1200;
+      lines.push(`(WIERCENIE PIONOWE [${faceLabel}] FI ${fmt(dia)} mm - ${holes.length} OTW.)`);
+      lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
+      lines.push(`S${rpm} M03`);
+      lines.push(`G00 Z${fmt(safeZ)}`);
+
+      for (const h of holes) {
+        const zDepth = -Math.min(D + 1.5, h.depthMm);
+        lines.push(`(OTWOR: ${h.label.replace(/[()]/g, '')})`);
+        lines.push(`G00 X${fmt(h.xMm)} Y${fmt(h.yMm)}`);
+        lines.push(`G83 X${fmt(h.xMm)} Y${fmt(h.yMm)} Z${fmt(zDepth)} R${fmt(retractZ)} Q6 F${feed}`);
+      }
+      lines.push('G80');
+      lines.push(`G00 Z${fmt(safeZ)}`);
+      lines.push('M05');
+      lines.push('');
+      toolNum++;
+    }
+  };
+
+  if (hasTwoSides) {
+    emitVerticalDrillGroup(backFaceHoles, 'STRONA 1: TYL/WNETRZE');
+    lines.push('(--- PAUZA TECHNOLOGICZNA: OBROC FORMATKE NA STRONE LICO I ZBAZUJ G54 ---)');
+    lines.push(`G00 Z${fmt(safeZ + 20)}`);
+    lines.push('M00');
+    lines.push('');
+    emitVerticalDrillGroup(frontFaceHoles, 'STRONA 2: LICO');
+  } else if (backFaceHoles.length > 0) {
+    emitVerticalDrillGroup(backFaceHoles, 'TYL/WNETRZE');
+  } else if (frontFaceHoles.length > 0) {
+    emitVerticalDrillGroup(frontFaceHoles, 'LICO');
   }
 
-  let toolNum = 1;
-  for (const [dia, holes] of Array.from(verticalByDia.entries()).sort((a, b) => a[0] - b[0])) {
-    const rpm = dia >= 25 ? 6000 : dia >= 12 ? 9000 : 14000;
-    const feed = dia >= 25 ? 600 : 1200;
-    lines.push(`(WIERCENIE PIONOWE FI ${fmt(dia)} mm - ${holes.length} OTW.)`);
-    lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
-    lines.push(`S${rpm} M03`);
-    lines.push(`G00 Z${fmt(safeZ)}`);
+  // Grooves (Dado + LED) & Cutouts via properly sized endmills
+  const dado = getDadoGrooveLine2D(map.part, map.thinAxis, L, B);
+  const led = getLedGrooveLine2D(map.part, map.thinAxis, L, B);
 
-    for (const h of holes) {
-      const zDepth = -Math.min(D + 1.5, h.depthMm);
-      lines.push(`(OTWOR: ${h.label.replace(/[()]/g, '')})`);
-      lines.push(`G00 X${fmt(h.xMm)} Y${fmt(h.yMm)}`);
-      lines.push(`G83 X${fmt(h.xMm)} Y${fmt(h.yMm)} Z${fmt(zDepth)} R${fmt(retractZ)} Q6 F${feed}`);
+  const emitSlotExactWidth = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    depth: number,
+    slotWidthMm: number,
+    toolDiaMm: number,
+    comment: string
+  ) => {
+    lines.push(`(${comment} | SZER. ${fmt(slotWidthMm)} mm, FREZ FI ${fmt(toolDiaMm)} mm)`);
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy) || 1;
+    // Unit perpendicular vector for multi-pass pocketing when slotWidthMm > toolDiaMm (e.g. 10 mm LED groove with Ø6 cutter!)
+    const nx = -dy / len;
+    const ny = dx / len;
+    const extraW = Math.max(0, slotWidthMm - toolDiaMm);
+    const offsets =
+      extraW <= 0.2
+        ? [0]
+        : extraW <= toolDiaMm * 0.9
+          ? [-extraW / 2, extraW / 2]
+          : [-extraW / 2, 0, extraW / 2];
+
+    const passes = Math.max(1, Math.ceil(depth / 5));
+    for (const off of offsets) {
+      const sx1 = x1 + nx * off;
+      const sy1 = y1 + ny * off;
+      const sx2 = x2 + nx * off;
+      const sy2 = y2 + ny * off;
+      lines.push(`G00 X${fmt(sx1)} Y${fmt(sy1)}`);
+      lines.push(`G00 Z${fmt(retractZ)}`);
+      for (let p = 1; p <= passes; p++) {
+        const z = -(depth * p) / passes;
+        const rev = p % 2 === 0;
+        lines.push(`G01 Z${fmt(z)} F900`);
+        lines.push(`G01 X${fmt(rev ? sx1 : sx2)} Y${fmt(rev ? sy1 : sy2)} F2400`);
+      }
+      lines.push(`G00 Z${fmt(safeZ)}`);
     }
-    lines.push('G80');
+  };
+
+  // Dedicated Ø4 mm endmill for narrow 4 mm HDF dado grooves (never over-cut 4 mm dado with a Ø6 mm cutter!)
+  if (dado && map.part.dadoGroove?.enabled && dado.widthMm <= 5.5) {
+    const dadoToolDia = Math.min(4, Math.max(3, dado.widthMm));
+    lines.push(`(FREZOWANIE NUTU HDF - DEDYKOWANY FREZ PALCOWY FI ${fmt(dadoToolDia)} mm)`);
+    lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
+    lines.push('S18000 M03');
     lines.push(`G00 Z${fmt(safeZ)}`);
+    emitSlotExactWidth(
+      dado.x1,
+      dado.y1,
+      dado.x2,
+      dado.y2,
+      dado.depthMm,
+      dado.widthMm,
+      dadoToolDia,
+      `NUT HDF ${dado.widthMm}x${dado.depthMm} mm`
+    );
     lines.push('M05');
     lines.push('');
     toolNum++;
   }
 
-  // Grooves (Dado + LED) & Cutouts via Endmill
-  const dado = getDadoGrooveLine2D(map.part, map.thinAxis, L, B);
-  const led = getLedGrooveLine2D(map.part, map.thinAxis, L, B);
+  const hasWideDado = Boolean(dado && map.part.dadoGroove?.enabled && dado.widthMm > 5.5);
   const hasRouting =
-    (dado && map.part.dadoGroove?.enabled) ||
+    hasWideDado ||
     (led && map.part.ledGroove?.enabled) ||
     map.cutouts.length > 0 ||
     map.part.kind === 'sloped' ||
     map.part.kind === 'custom';
 
   if (hasRouting) {
-    lines.push(`(FREZOWANIE NUTOW, LED I WYCINANIE KONTUROW - FREZ PALCOWY FI 6 mm)`);
+    lines.push(`(FREZOWANIE KANALOW LED I WYCINANIE KONTUROW - FREZ PALCOWY FI 6 mm)`);
     lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
     lines.push('S18000 M03');
     lines.push(`G00 Z${fmt(safeZ)}`);
 
-    const emitSlot = (
-      x1: number,
-      y1: number,
-      x2: number,
-      y2: number,
-      depth: number,
-      comment: string
-    ) => {
-      lines.push(`(${comment})`);
-      lines.push(`G00 X${fmt(x1)} Y${fmt(y1)}`);
-      lines.push(`G00 Z${fmt(retractZ)}`);
-      const passes = Math.max(1, Math.ceil(depth / 5));
-      for (let p = 1; p <= passes; p++) {
-        const z = -(depth * p) / passes;
-        const rev = p % 2 === 0;
-        lines.push(`G01 Z${fmt(z)} F900`);
-        lines.push(`G01 X${fmt(rev ? x1 : x2)} Y${fmt(rev ? y1 : y2)} F2400`);
-      }
-      lines.push(`G00 Z${fmt(safeZ)}`);
-    };
-
-    if (dado && map.part.dadoGroove?.enabled) {
-      emitSlot(dado.x1, dado.y1, dado.x2, dado.y2, dado.depthMm, `NUT HDF ${dado.widthMm}x${dado.depthMm} mm`);
+    if (hasWideDado && dado) {
+      emitSlotExactWidth(
+        dado.x1,
+        dado.y1,
+        dado.x2,
+        dado.y2,
+        dado.depthMm,
+        dado.widthMm,
+        6,
+        `NUT SZEROKI ${dado.widthMm}x${dado.depthMm} mm`
+      );
     }
     if (led && map.part.ledGroove?.enabled) {
-      emitSlot(led.x1, led.y1, led.x2, led.y2, led.depthMm, `FREZ PROFIL LED ${led.widthMm}x${led.depthMm} mm`);
+      emitSlotExactWidth(
+        led.x1,
+        led.y1,
+        led.x2,
+        led.y2,
+        led.depthMm,
+        led.widthMm,
+        6,
+        `FREZ PROFIL LED ${led.widthMm}x${led.depthMm} mm`
+      );
     }
 
     const toolRadiusMm = 3; // Ø6 mm endmill centerline offset (G40 active)
@@ -913,7 +1020,9 @@ export function exportProjectCncZip(
   project: FurnitureProject,
   format: CncMachineFormat
 ): { filename: string; boardCount: number } {
-  const boards = project.parts.filter((p) => p.kind !== 'appliance' && p.kind !== 'profile');
+  const boards = project.parts.filter(
+    (p) => p.kind !== 'profile' && !isCatalogHardwarePart(p)
+  );
   const entries: Array<{ name: string; content: string }> = [];
 
   const manifestLines: string[] = [
@@ -941,8 +1050,9 @@ export function exportProjectCncZip(
           : generateIsoGCode(map, project.name);
     const fileName = `${String(idx + 1).padStart(2, '0')}_${sanitizeFileSlug(part.name)}_${map.faceWidthMm}x${map.faceHeightMm}.${format}`;
     entries.push({ name: fileName, content: code });
+    const warnStr = map.warnings && map.warnings.length > 0 ? `  [UWAGA: ${map.warnings.join('; ')}]` : '';
     manifestLines.push(
-      `  ${fileName}  |  ${getMaterialMeta(part.materialId).shortName} ${map.thicknessMm} mm  |  ${map.holes.length} otw., ${map.cutouts.length} wyc.`
+      `  ${fileName}  |  ${getMaterialMeta(part.materialId).shortName} ${map.thicknessMm} mm  |  ${map.holes.length} otw., ${map.cutouts.length} wyc.${warnStr}`
     );
   });
 
@@ -961,7 +1071,9 @@ export function exportPanelSawCsv(
   cutSpecs: Map<string, CarpentryCutSpec>,
   format: SawOptimizerFormat
 ): string {
-  const boards = project.parts.filter((p) => p.kind !== 'appliance' && p.kind !== 'profile');
+  const boards = project.parts.filter(
+    (p) => p.kind !== 'profile' && !isCatalogHardwarePart(p)
+  );
   const slug = sanitizeFileSlug(project.name);
 
   if (format === 'cutlist_optimizer') {
@@ -983,14 +1095,14 @@ export function exportPanelSawCsv(
   }
 
   if (format === 'opticut') {
-    // OptiCut / PRO100 Rozkrój compatible semicolon CSV
-    const header = 'Nazwa;Material;Grubosc;Dlugosc;Szerokosc;Ilosc;Obrot;Okleina_G;Okleina_D;Okleina_L;Okleina_P';
+    // OptiCut / PRO100 Rozkrój compatible semicolon CSV (uses grain-resolved L1/L2/W1/W2 edgeFlags!)
+    const header = 'Nazwa;Material;Grubosc;Dlugosc;Szerokosc;Ilosc;Obrot;Okleina_L1;Okleina_L2;Okleina_W1;Okleina_W2';
     const rows = boards.map((p, idx) => {
       const spec = cutSpecs.get(p.id);
       const meta = getMaterialMeta(p.materialId);
       const grainLocked = isMaterialGrainDirectional(p.materialId);
-      const eb = p.edgeBanding;
-      const t = eb && eb.thicknessMm > 0 ? String(eb.thicknessMm) : '';
+      const ef = spec?.edgeFlags;
+      const t = ef && ef.thicknessMm > 0 ? String(ef.thicknessMm) : '';
       return [
         `"#${idx + 1} ${p.name.replace(/"/g, '""')}"`,
         `"${meta.name.replace(/"/g, '""')}"`,
@@ -999,10 +1111,10 @@ export function exportPanelSawCsv(
         spec?.sawWidMm ?? Math.round(p.height),
         1,
         grainLocked ? 'N' : 'T',
-        eb?.top ? t : '',
-        eb?.bottom ? t : '',
-        eb?.left ? t : '',
-        eb?.right ? t : '',
+        ef?.L1 ? t : '',
+        ef?.L2 ? t : '',
+        ef?.W1 ? t : '',
+        ef?.W2 ? t : '',
       ].join(';');
     });
     const csv = '\uFEFF' + [header, ...rows].join('\r\n');
@@ -1011,15 +1123,15 @@ export function exportPanelSawCsv(
     return filename;
   }
 
-  // Rozkrój.pl / eRozkrój / Kronospan / Egger Polish saw-service order sheet
+  // Rozkrój.pl / eRozkrój / Kronospan / Egger Polish saw-service order sheet (grain-resolved L1/L2/W1/W2!)
   const header =
-    'Lp;Nazwa formatki;Material;Grubosc [mm];Dlugosc pila [mm];Szerokosc pila [mm];Szt;Sloj;Okleina L1 (gora);Okleina L2 (dol);Okleina W1 (lewo);Okleina W2 (prawo);Uwagi CNC';
+    'Lp;Nazwa formatki;Material;Grubosc [mm];Dlugosc pila [mm];Szerokosc pila [mm];Szt;Sloj;Okleina L1 (dlugosc);Okleina L2 (dlugosc);Okleina W1 (szerokosc);Okleina W2 (szerokosc);Uwagi CNC';
   const rows = boards.map((p, idx) => {
     const spec = cutSpecs.get(p.id);
     const meta = getMaterialMeta(p.materialId);
     const grainLocked = isMaterialGrainDirectional(p.materialId);
-    const eb = p.edgeBanding;
-    const ebVal = eb && eb.thicknessMm > 0 ? `ABS ${eb.thicknessMm}mm` : '';
+    const ef = spec?.edgeFlags;
+    const ebVal = ef && ef.thicknessMm > 0 ? `ABS ${ef.thicknessMm}mm` : '';
     const notes: string[] = [];
     if (p.dadoGroove?.enabled) notes.push(`Nut ${p.dadoGroove.widthMm}x${p.dadoGroove.depthMm}`);
     if (p.ledGroove?.enabled) notes.push(`Frez LED ${p.ledGroove.widthMm}x${p.ledGroove.depthMm}`);
@@ -1035,10 +1147,10 @@ export function exportPanelSawCsv(
       spec?.sawWidMm ?? Math.round(p.height),
       1,
       grainLocked ? 'TAK' : 'NIE',
-      eb?.top ? ebVal : '',
-      eb?.bottom ? ebVal : '',
-      eb?.left ? ebVal : '',
-      eb?.right ? ebVal : '',
+      ef?.L1 ? ebVal : '',
+      ef?.L2 ? ebVal : '',
+      ef?.W1 ? ebVal : '',
+      ef?.W2 ? ebVal : '',
       `"${notes.join(', ')}"`,
     ].join(';');
   });

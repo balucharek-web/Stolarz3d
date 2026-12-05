@@ -711,11 +711,11 @@ export const CabinetBuilderModal: React.FC<CabinetBuilderModalProps> = ({
                   )}
 
                   {/* Plinth / Legs */}
-                  {plinthH > 0 && cfg.plinthStyle === 'plinth_board' && (
+                  {plinthH > 0 && (cfg.plinthStyle === 'plinth_board' || cfg.plinthStyle === 'kitchen_legs') && (
                     <rect
-                      x={pad + cfg.boardThicknessMm}
+                      x={cfg.plinthStyle === 'kitchen_legs' ? pad : pad + cfg.boardThicknessMm}
                       y={pad + topOffset + bodyH}
-                      width={cfg.widthMm - cfg.boardThicknessMm * 2}
+                      width={cfg.plinthStyle === 'kitchen_legs' ? cfg.widthMm : cfg.widthMm - cfg.boardThicknessMm * 2}
                       height={plinthH}
                       fill="#52525B"
                       fillOpacity={0.45}
@@ -912,8 +912,9 @@ export const CabinetBuilderModal: React.FC<CabinetBuilderModalProps> = ({
                     }
                     className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
                   >
-                    <option value="plinth_board">Cokół</option>
-                    <option value="legs">4 nóżki</option>
+                    <option value="kitchen_legs">Nóżki kuch. + cokół klips</option>
+                    <option value="plinth_board">Cokół z płyty</option>
+                    <option value="legs">4 nóżki meblowe</option>
                     <option value="none">Wisząca / brak</option>
                   </select>
                 </label>

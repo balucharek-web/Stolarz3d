@@ -97,7 +97,9 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
     rafterMaterial: 'pine_timber',
     includeDeck: true,
     deckThicknessMm: 18,
-    deckMaterial: 'roof_shingle',
+    deckMaterial: 'osb3',
+    includeRoofCovering: true,
+    includeCollarTies: false,
     includeGables: true,
     gableThicknessMm: 18,
     gableMaterial: 'osb3',
@@ -1138,6 +1140,30 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                         </>
                       )}
 
+                    {roofCfg.roofType === 'gable' && roofCfg.includeRafters && (
+                      <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={roofCfg.includeCollarTies ?? roofSummary.gableSpan >= 1600}
+                          onChange={(e) => updateRoof('includeCollarTies', e.target.checked)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                        <span>Jętki dachowe (poziome stężenie krokwi przy rozpiętości ≥110 cm)</span>
+                      </label>
+                    )}
+
+                    {roofCfg.includeDeck && roofCfg.deckMaterial !== 'roof_shingle' && (
+                      <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(roofCfg.includeRoofCovering)}
+                          onChange={(e) => updateRoof('includeRoofCovering', e.target.checked)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                        <span>Warstwa pokrycia: gont bitumiczny 4 mm (na poszyciu nośnym)</span>
+                      </label>
+                    )}
+
                     {roofCfg.roofType === 'gable' && roofCfg.includeDeck && (
                       <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-200 pt-0.5">
                         <input
@@ -1490,7 +1516,7 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                           />
                         </label>
                         <label className={cfg.roofType === 'flat' ? 'col-span-2' : ''}>
-                          <span className="text-[10px] text-zinc-400">Pokrycie dachu</span>
+                          <span className="text-[10px] text-zinc-400">Poszycie nośne dachu</span>
                           <select
                             value={cfg.roofMaterial}
                             onChange={(e) => update('roofMaterial', e.target.value as MaterialId)}
@@ -1503,6 +1529,34 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                             ))}
                           </select>
                         </label>
+                      </div>
+                    )}
+                    {cfg.roofType !== 'none' && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-1.5 pt-1 text-xs">
+                        {cfg.roofMaterial !== 'roof_shingle' && (
+                          <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
+                            <input
+                              type="checkbox"
+                              checked={cfg.roofCovering === 'roof_shingle'}
+                              onChange={(e) =>
+                                update('roofCovering', e.target.checked ? 'roof_shingle' : 'none')
+                              }
+                              className="h-4 w-4 accent-amber-500"
+                            />
+                            <span>Pokrycie wierzchnie: gont bitumiczny 4 mm</span>
+                          </label>
+                        )}
+                        {cfg.roofType === 'gable' && (
+                          <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
+                            <input
+                              type="checkbox"
+                              checked={cfg.addCollarTies ?? cfg.widthMm >= 1500}
+                              onChange={(e) => update('addCollarTies', e.target.checked)}
+                              className="h-4 w-4 accent-amber-500"
+                            />
+                            <span>Jętki dachowe (≥110 cm)</span>
+                          </label>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1618,7 +1672,38 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
                           onChange={(e) => update('addFloor', e.target.checked)}
                           className="h-4 w-4 accent-amber-500"
                         />
-                        <span>Dodaj podłogę OSB 18 mm</span>
+                        <span>Podłoga OSB 18 mm</span>
+                      </label>
+                      {cfg.addFloor && (
+                        <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
+                          <input
+                            type="checkbox"
+                            checked={cfg.addFloorJoists ?? true}
+                            onChange={(e) => update('addFloorJoists', e.target.checked)}
+                            className="h-4 w-4 accent-amber-500"
+                          />
+                          <span>Legary modrzewiowe (dylatacja od gruntu)</span>
+                        </label>
+                      )}
+                      {!cfg.addFloor && (
+                        <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(cfg.addPostAnchors)}
+                            onChange={(e) => update('addPostAnchors', e.target.checked)}
+                            className="h-4 w-4 accent-amber-500"
+                          />
+                          <span>Kotwy słupowe H (ocynk)</span>
+                        </label>
+                      )}
+                      <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(cfg.addKneeBraces)}
+                          onChange={(e) => update('addKneeBraces', e.target.checked)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                        <span>Miecze / zastrzały wiatrowe 45°</span>
                       </label>
                       <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
                         <input

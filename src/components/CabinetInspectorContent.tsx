@@ -68,6 +68,7 @@ const BACK_OPTIONS: Array<{ id: ParametricCabinetConfig['backType']; label: stri
 ];
 
 const PLINTH_OPTIONS: Array<{ id: ParametricCabinetConfig['plinthStyle']; label: string }> = [
+  { id: 'kitchen_legs', label: 'Nóżki + cokół klips' },
   { id: 'plinth_board', label: 'Cokół z płyty' },
   { id: 'legs', label: 'Nóżki meblowe' },
   { id: 'none', label: 'Brak / wisząca' },

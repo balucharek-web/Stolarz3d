@@ -32,7 +32,7 @@ export const CABINET_PRESETS: Record<
       boardThicknessMm: 18,
       plinthHeightMm: 100,
       elevationYmm: 0,
-      plinthStyle: 'plinth_board',
+      plinthStyle: 'kitchen_legs',
       topType: 'stretchers',
       verticalDividers: 0,
       shelfCount: 1,
@@ -68,7 +68,7 @@ export const CABINET_PRESETS: Record<
       boardThicknessMm: 18,
       plinthHeightMm: 100,
       elevationYmm: 0,
-      plinthStyle: 'plinth_board',
+      plinthStyle: 'kitchen_legs',
       topType: 'stretchers',
       verticalDividers: 0,
       shelfCount: 1,
@@ -1570,7 +1570,34 @@ export function buildParametricCabinet(
   // Sliding wardrobe reserves 90 mm at the front for double aluminum tracks + overlapping doors
   const trackRecessMm = isSliding ? 90 : 0;
 
-  // 1. Left & Right side walls (full body height)
+  // Real recessed Gola L-profile channel under countertop on lower base cabinets
+  const isWallMountedCab =
+    cfg.preset === 'wall_cabinet' || cfg.preset === 'wall_corner_l' || baseY >= 900;
+  const useGolaTopProfile =
+    handleStyle === 'gola_j' &&
+    !isSliding &&
+    !isWallMountedCab &&
+    !isHybridCabinet &&
+    cfg.frontType === 'overlay' &&
+    bodyH <= 1050 &&
+    (effectiveDrawerCount > 0 || cfg.doorMode !== 'none');
+  const golaTopDropMm = useGolaTopProfile ? 30 : 0;
+  const golaNotchCutouts = useGolaTopProfile
+    ? [
+        {
+          id: uid('gola_notch'),
+          shape: 'rect' as const,
+          xMm: Math.round(D / 2 - 13),
+          yMm: Math.round(bodyH / 2 - 16),
+          widthMm: 26,
+          heightMm: 32,
+          openEdge: 'top' as const,
+          label: 'Podcięcie CNC pod profil Gola L (26×32 mm)',
+        },
+      ]
+    : undefined;
+
+  // 1. Left & Right side walls (full body height, with optional Gola L-profile top-front notch)
   parts.push({
     id: uid('cab_side_l'),
     name: `${cfg.name} — Bok lewy`,
@@ -1584,6 +1611,7 @@ export function buildParametricCabinet(
     grainRotated: true,
     edgeBanding: frontEdge2mm,
     dadoGroove: backGroove,
+    cutouts: golaNotchCutouts ? golaNotchCutouts.map((c) => ({ ...c, id: uid('gola_notch_l') })) : undefined,
     system32ShelfHoles: Boolean(cfg.system32Holes),
     groupId,
   });
@@ -1601,9 +1629,27 @@ export function buildParametricCabinet(
     grainRotated: true,
     edgeBanding: frontEdge2mm,
     dadoGroove: backGroove,
+    cutouts: golaNotchCutouts ? golaNotchCutouts.map((c) => ({ ...c, id: uid('gola_notch_r') })) : undefined,
     system32ShelfHoles: Boolean(cfg.system32Holes),
     groupId,
   });
+
+  // Recessed aluminum Gola L-profile bar (catalog hardware — excluded from sheet/steel stock nesting)
+  if (useGolaTopProfile) {
+    parts.push({
+      id: uid('cab_gola_top'),
+      name: `${cfg.name} — Profil aluminiowy Gola L (górny)`,
+      kind: 'profile',
+      materialId: 'steel_galv',
+      width: W,
+      height: 28,
+      depth: 22,
+      position: [offsetXmm, bodyBottomY + bodyH - 14, offsetZmm + D / 2 - 12],
+      rotation: [0, 0, 0],
+      hardwareTag: 'gola_profile',
+      groupId,
+    });
+  }
 
   // 2. Bottom deck + Top deck (or 2 kitchen upper stretchers / trawersy)
   parts.push({
@@ -1625,6 +1671,7 @@ export function buildParametricCabinet(
   if (topType === 'stretchers' && !isSliding) {
     const stretcherDepth = Math.min(100, Math.max(70, Math.round(D * 0.2)));
     const topY = bodyBottomY + bodyH - t / 2;
+    const golaStretcherSetback = useGolaTopProfile ? 26 : 0;
     parts.push({
       id: uid('cab_stretcher_f'),
       name: `${cfg.name} — Trawers górny przedni`,
@@ -1633,7 +1680,7 @@ export function buildParametricCabinet(
       width: innerW,
       height: t,
       depth: stretcherDepth,
-      position: [offsetXmm, topY, offsetZmm + D / 2 - stretcherDepth / 2],
+      position: [offsetXmm, topY, offsetZmm + D / 2 - stretcherDepth / 2 - golaStretcherSetback],
       rotation: [0, 0, 0],
       edgeBanding: frontEdge2mm,
       groupId,
@@ -1720,7 +1767,39 @@ export function buildParametricCabinet(
     }
   }
 
-  // 4. Plinth board or 4 adjustable furniture legs
+  // 3b. Wall cabinet mounting hanger brackets (Zawieszki Camar / Libra + wycięcie w HDF)
+  if (isWallMountedCab) {
+    const hangerY = bodyBottomY + bodyH - t - 28;
+    const hangerZ = offsetZmm - D / 2 + (cfg.backType === 'hdf_grooved' ? 28 : 16);
+    parts.push({
+      id: uid('cab_hanger_l'),
+      name: `${cfg.name} — Zawieszka meblowa L (Camar/Libra)`,
+      kind: 'profile',
+      materialId: 'steel_galv',
+      width: 18,
+      height: 44,
+      depth: 38,
+      position: [offsetXmm - W / 2 + t + 9, hangerY, hangerZ],
+      rotation: [0, 0, 0],
+      hardwareTag: 'wall_hanger',
+      groupId,
+    });
+    parts.push({
+      id: uid('cab_hanger_r'),
+      name: `${cfg.name} — Zawieszka meblowa P (Camar/Libra)`,
+      kind: 'profile',
+      materialId: 'steel_galv',
+      width: 18,
+      height: 44,
+      depth: 38,
+      position: [offsetXmm + W / 2 - t - 9, hangerY, hangerZ],
+      rotation: [0, 0, 0],
+      hardwareTag: 'wall_hanger',
+      groupId,
+    });
+  }
+
+  // 4. Plinth board, adjustable kitchen H100/H150 legs + clip-on plinth, or steel legs
   if (plinthH >= 20 && cfg.plinthStyle === 'plinth_board') {
     parts.push({
       id: uid('cab_plinth_f'),
@@ -1745,6 +1824,54 @@ export function buildParametricCabinet(
       depth: t,
       position: [offsetXmm, baseY + plinthH / 2, offsetZmm - D / 2 + 40 + t / 2],
       rotation: [0, 0, 0],
+      groupId,
+    });
+  } else if (plinthH >= 20 && cfg.plinthStyle === 'kitchen_legs') {
+    const legSize = 32;
+    const insetX = Math.min(68, W * 0.14);
+    const insetFrontZ = Math.min(82, D * 0.18);
+    const insetBackZ = Math.min(65, D * 0.15);
+    const legCoords: [string, number, number][] = [
+      [`Nóżka regulowana kuchenna H${plinthH} PL`, -W / 2 + insetX, D / 2 - insetFrontZ],
+      [`Nóżka regulowana kuchenna H${plinthH} PP`, W / 2 - insetX, D / 2 - insetFrontZ],
+      [`Nóżka regulowana kuchenna H${plinthH} TL`, -W / 2 + insetX, -D / 2 + insetBackZ],
+      [`Nóżka regulowana kuchenna H${plinthH} TP`, W / 2 - insetX, -D / 2 + insetBackZ],
+    ];
+    if (W >= 950) {
+      legCoords.push(
+        [`Nóżka regulowana kuchenna H${plinthH} ŚP`, 0, D / 2 - insetFrontZ],
+        [`Nóżka regulowana kuchenna H${plinthH} ŚT`, 0, -D / 2 + insetBackZ]
+      );
+    }
+    for (const [label, lx, lz] of legCoords) {
+      parts.push({
+        id: uid('cab_kleg'),
+        name: `${cfg.name} — ${label}`,
+        kind: 'profile',
+        materialId: 'anthracite_matte',
+        width: legSize,
+        height: plinthH,
+        depth: legSize,
+        position: [offsetXmm + lx, baseY + plinthH / 2, offsetZmm + lz],
+        rotation: [0, 0, 0],
+        hardwareTag: 'leg',
+        groupId,
+      });
+    }
+    // Clip-on full-width front kitchen plinth (aligns flush with adjacent cabinets for continuous plinth!)
+    parts.push({
+      id: uid('cab_plinth_clip'),
+      name: `${cfg.name} — Cokół kuchenny na klipsy`,
+      kind: 'panel',
+      materialId: cfg.frontMaterialId,
+      surfaceFinish: cfg.frontFinish,
+      width: W,
+      height: Math.max(24, plinthH - 2),
+      depth: t,
+      position: [offsetXmm, baseY + (plinthH - 2) / 2, offsetZmm + D / 2 - insetFrontZ + legSize / 2 + t / 2 + 2],
+      rotation: [0, 0, 0],
+      edgeBanding: { thicknessMm: 0.8, top: true, bottom: true },
+      hardwareTag: 'plinth_clip',
       groupId,
     });
   } else if (plinthH >= 20 && cfg.plinthStyle === 'legs') {
@@ -2002,7 +2129,10 @@ export function buildParametricCabinet(
     }
   }
 
-  // 8. Full Multi-Part Drawers (with exact Blum/GTV −10 mm + recessed grooved HDF bottom +13 mm OR Ball −26 mm)
+  // 8. Full Multi-Part Drawers with real commercial slide Nominal Lengths (NL 250–550 mm):
+  // - Blum Movento/Tandem: boxOuterW = LW − 10 mm, boxDepth = NL − 10 mm, recessed HDF +13 mm, +14 mm bottom locking clearance
+  // - Blum Tandembox Antaro/Merivobox: bottomW = LW − 75 mm, backW = LW − 87 mm, bottomL = NL − 24 mm, metal sides tagged 'tandembox_side' (never nested as sheet steel!)
+  // - Ball 26 mm: boxOuterW = LW − 26 mm, boxDepth = NL
   let topDrawerFrontTopY: number | null = null;
   if (effectiveDrawerCount > 0) {
     const drawerCols = !isHybridCabinet && dividersCount > 0 ? bayCount : 1;
@@ -2013,21 +2143,28 @@ export function buildParametricCabinet(
       ? 10
       : cfg.slideType === 'ball_26mm'
         ? 26
-        : 14;
-    const boxThickness = isTandembox ? 13 : 16;
+        : 37.5 * 2; // Blum Tandembox inner steel carrier + rail space -> bottom = LW - 75 mm
+    const boxThickness = isTandembox ? 14 : 16;
     const boxSideMat = isTandembox ? 'steel_black' : 'birch_plywood';
     const boxBackMat = isTandembox ? cfg.corpusMaterialId : 'birch_plywood';
     const frontZ =
       cfg.frontType === 'overlay'
         ? offsetZmm + D / 2 + t / 2 + 1
         : offsetZmm + D / 2 - t / 2 - 1;
-    // Drawer box front sits flush 1 mm behind the inner face of the drawer front (no 9 mm air gap!)
+    // Drawer box front sits flush 1 mm behind the inner face of the drawer front
     const frontInnerFaceZ = frontZ - t / 2;
-    const maxBoxDepth = Math.max(
-      150,
+    const maxAvailDepth = Math.max(
+      180,
       Math.floor(frontInnerFaceZ - 1 - (offsetZmm - D / 2 + backInsetForInterior + 14))
     );
-    const boxDepth = Math.min(500, maxBoxDepth);
+    // Snap to real commercial nominal slide length NL (Blum/GTV/Hettich catalog lengths)
+    const NOMINAL_SLIDE_LENGTHS = [250, 270, 300, 350, 400, 450, 500, 550];
+    const nominalSlideLengthMm =
+      [...NOMINAL_SLIDE_LENGTHS].reverse().find((nl) => nl + 6 <= maxAvailDepth) ??
+      Math.max(150, Math.min(250, maxAvailDepth));
+    const boxDepth = isUndermount
+      ? Math.max(140, nominalSlideLengthMm - 10)
+      : Math.min(nominalSlideLengthMm, maxAvailDepth);
     const boxCenterZ = Math.round((frontInnerFaceZ - 1 - boxDepth / 2) * 10) / 10;
 
     const drawerZoneExternalH = isHybridCabinet
@@ -2035,7 +2172,7 @@ export function buildParametricCabinet(
         ? drawerInteriorZoneH + t + separatorT / 2 - gap
         : drawerInteriorZoneH - gap
       : cfg.frontType === 'overlay'
-        ? bodyH - gap
+        ? bodyH - golaTopDropMm - gap
         : innerH - gap;
     const eachFrontH = Math.max(
       80,
@@ -2044,7 +2181,7 @@ export function buildParametricCabinet(
     const drawerZoneCeilingY =
       isHybridCabinet && separatorCenterY !== null
         ? separatorCenterY - separatorT / 2
-        : bodyBottomY + bodyH - topDeckT;
+        : bodyBottomY + bodyH - topDeckT - (useGolaTopProfile ? 14 : 0);
     const drawerZoneFloorY = bodyBottomY + t;
     const nominalBoxH = isTandembox
       ? Math.max(68, Math.min(eachFrontH - 42, 115))
@@ -2058,19 +2195,25 @@ export function buildParametricCabinet(
     for (let col = 0; col < drawerCols; col++) {
       const bayCenterX = drawerCols > 1 ? bayCentersX[col] : offsetXmm;
       const bayClearW = drawerCols > 1 ? bayW : innerW;
-      const boxOuterW = Math.max(100, bayClearW - slideClearanceTotal);
-      const boxInnerW = Math.max(60, boxOuterW - 2 * boxThickness);
+      const boxOuterW = isTandembox
+        ? Math.max(100, bayClearW - 47) // Visual outer envelope of Tandembox metal walls
+        : Math.max(100, bayClearW - slideClearanceTotal);
+      const boxInnerW = isTandembox
+        ? Math.max(60, bayClearW - 75) // Real Blum Tandembox bottom width = LW - 75 mm
+        : Math.max(60, boxOuterW - 2 * boxThickness);
+      const tandemBackW = Math.max(50, bayClearW - 87); // Real Blum Tandembox back width = LW - 87 mm
+      // Consistent outer reveals (gap/2 on left & right outer edges, full gap between columns — matches base_kitchen & sink_cabinet!)
       const frontW =
         drawerCols > 1
           ? cfg.frontType === 'overlay'
-            ? Math.floor((W - (drawerCols + 1) * gap) / drawerCols)
+            ? Math.floor((W - drawerCols * gap) / drawerCols)
             : bayW - gap * 2
           : cfg.frontType === 'overlay'
             ? W - gap
             : innerW - gap * 2;
       const frontCenterX =
         drawerCols > 1 && cfg.frontType === 'overlay'
-          ? Math.round(offsetXmm - W / 2 + gap + frontW / 2 + col * (frontW + gap))
+          ? Math.round(offsetXmm - W / 2 + gap / 2 + frontW / 2 + col * (frontW + gap))
           : bayCenterX;
 
       for (let i = 0; i < rowsPerCol; i++) {
@@ -2083,8 +2226,12 @@ export function buildParametricCabinet(
         const frontCenterY = Math.round(frontBottomY + eachFrontH / 2);
         topDrawerFrontTopY = Math.max(topDrawerFrontTopY ?? 0, frontCenterY + eachFrontH / 2);
 
-        // Strictly keep drawer box clear of both bottom deck and top/separator deck (zero collisions even with 28 mm top)
-        const minBoxBottomY = Math.max(drawerZoneFloorY + 6, Math.round(frontBottomY + 18));
+        // Real Blum Movento/Tandem needs >= 14 mm under lowest box for locking devices (sprzęgła) + slide body
+        const minBottomClearance = isUndermount ? 14 : isTandembox ? 12 : 8;
+        const minBoxBottomY = Math.max(
+          drawerZoneFloorY + minBottomClearance,
+          Math.round(frontBottomY + 18)
+        );
         const maxBoxTopY = Math.min(
           Math.round(frontBottomY + eachFrontH - 12),
           Math.round(drawerZoneCeilingY - 8)
@@ -2108,16 +2255,17 @@ export function buildParametricCabinet(
           handleStyle,
           edgeBanding: allEdge08,
           drawerSlideType: cfg.slideType === 'none' ? 'ball_26mm' : cfg.slideType,
+          drawerNominalLengthMm: nominalSlideLengthMm,
           hardwareTag: 'drawer_front',
           groupId,
         });
 
-        // Drawer Box Left & Right sides (slim steel profiles for Tandembox, 16 mm birch plywood for wooden drawers)
+        // Drawer Box Left & Right sides (catalog metal walls tagged 'tandembox_side' so never cut from steel sheet, OR 16 mm birch plywood)
         parts.push({
           id: uid(`cab_drw_l_${drawerIdx}`),
           name: isTandembox
-            ? `${cfg.name} — Szuflada ${drawerIdx} (bok metalowy Tandembox L)`
-            : `${cfg.name} — Szuflada ${drawerIdx} (bok L)`,
+            ? `${cfg.name} — Szuflada ${drawerIdx} (bok metalowy Tandembox NL${nominalSlideLengthMm} L)`
+            : `${cfg.name} — Szuflada ${drawerIdx} (bok L, NL${nominalSlideLengthMm})`,
           kind: 'panel',
           materialId: boxSideMat,
           width: boxThickness,
@@ -2130,14 +2278,15 @@ export function buildParametricCabinet(
           ],
           rotation: [0, 0, 0],
           dadoGroove: undermountGroove,
-          hardwareTag: 'drawer_box',
+          drawerNominalLengthMm: nominalSlideLengthMm,
+          hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
           groupId,
         });
         parts.push({
           id: uid(`cab_drw_r_${drawerIdx}`),
           name: isTandembox
-            ? `${cfg.name} — Szuflada ${drawerIdx} (bok metalowy Tandembox P)`
-            : `${cfg.name} — Szuflada ${drawerIdx} (bok P)`,
+            ? `${cfg.name} — Szuflada ${drawerIdx} (bok metalowy Tandembox NL${nominalSlideLengthMm} P)`
+            : `${cfg.name} — Szuflada ${drawerIdx} (bok P, NL${nominalSlideLengthMm})`,
           kind: 'panel',
           materialId: boxSideMat,
           width: boxThickness,
@@ -2150,19 +2299,24 @@ export function buildParametricCabinet(
           ],
           rotation: [0, 0, 0],
           dadoGroove: undermountGroove,
-          hardwareTag: 'drawer_box',
+          drawerNominalLengthMm: nominalSlideLengthMm,
+          hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
           groupId,
         });
 
-        // Drawer Back (and Inner Front Stretcher for wooden boxes; Tandembox clips directly onto drawer front!)
+        // Drawer Back (real Blum Tandembox LW − 87 mm; Undermount includes rear hook notch label)
         const backH = isTandembox && eachFrontH >= 200 ? Math.min(maxBoxTopY - minBoxBottomY, thisBoxH + 54) : thisBoxH;
         const backCenterY = Math.round(minBoxBottomY + backH / 2);
         parts.push({
           id: uid(`cab_drw_bk_${drawerIdx}`),
-          name: `${cfg.name} — Szuflada ${drawerIdx} (tył)`,
+          name: isTandembox
+            ? `${cfg.name} — Szuflada ${drawerIdx} (tył Tandembox 16mm LW−87)`
+            : isUndermount
+              ? `${cfg.name} — Szuflada ${drawerIdx} (tył + wycięcie hak NL${nominalSlideLengthMm})`
+              : `${cfg.name} — Szuflada ${drawerIdx} (tył)`,
           kind: 'panel',
           materialId: boxBackMat,
-          width: boxInnerW,
+          width: isTandembox ? tandemBackW : boxInnerW,
           height: backH,
           depth: 16,
           position: [
@@ -2172,6 +2326,7 @@ export function buildParametricCabinet(
           ],
           rotation: [0, 0, 0],
           dadoGroove: undermountGroove,
+          drawerNominalLengthMm: nominalSlideLengthMm,
           hardwareTag: 'drawer_box',
           groupId,
         });
@@ -2192,27 +2347,30 @@ export function buildParametricCabinet(
             ],
             rotation: [0, 0, 0],
             dadoGroove: undermountGroove,
+            drawerNominalLengthMm: nominalSlideLengthMm,
             hardwareTag: 'drawer_box',
             groupId,
           });
         }
 
-        // Drawer Bottom: 16 mm melamine for Tandembox, recessed HDF 3 mm (+13 mm dado) for Blum, or bottom HDF for ball slides
+        // Drawer Bottom: 16 mm melamine (LW − 75 × NL − 24) for Tandembox, recessed HDF 3 mm (+13 mm dado) for Blum, or bottom HDF for ball slides
         if (isTandembox) {
+          const tandemBottomLen = Math.max(120, nominalSlideLengthMm - 24);
           parts.push({
             id: uid(`cab_drw_btm_${drawerIdx}`),
-            name: `${cfg.name} — Szuflada ${drawerIdx} (dno płyta 16mm Tandembox)`,
+            name: `${cfg.name} — Szuflada ${drawerIdx} (dno 16mm Tandembox LW−75)`,
             kind: 'panel',
             materialId: cfg.corpusMaterialId,
             width: boxInnerW,
             height: 16,
-            depth: boxDepth - 16,
+            depth: tandemBottomLen,
             position: [
               bayCenterX,
               Math.round(minBoxBottomY + 8),
-              Math.round(boxCenterZ + 8),
+              Math.round(boxCenterZ + (boxDepth - tandemBottomLen) / 2),
             ],
             rotation: [0, 0, 0],
+            drawerNominalLengthMm: nominalSlideLengthMm,
             hardwareTag: 'drawer_box',
             groupId,
           });
@@ -2231,6 +2389,7 @@ export function buildParametricCabinet(
               boxCenterZ,
             ],
             rotation: [0, 0, 0],
+            drawerNominalLengthMm: nominalSlideLengthMm,
             hardwareTag: 'drawer_box',
             groupId,
           });
@@ -2249,6 +2408,7 @@ export function buildParametricCabinet(
               boxCenterZ,
             ],
             rotation: [0, 0, 0],
+            drawerNominalLengthMm: nominalSlideLengthMm,
             hardwareTag: 'drawer_box',
             groupId,
           });
@@ -2453,11 +2613,11 @@ export function buildParametricCabinet(
     const doorH = isHybridCabinet
       ? Math.max(180, Math.round(hybridDoorTopY - hybridDoorBottomY))
       : cfg.frontType === 'overlay'
-        ? bodyH - gap
+        ? Math.max(120, bodyH - golaTopDropMm - gap)
         : innerH - gap * 2;
     const doorCenterY = isHybridCabinet
       ? Math.round(hybridDoorBottomY + doorH / 2)
-      : bodyCenterY;
+      : Math.round(bodyCenterY - golaTopDropMm / 2);
     const doorZ =
       cfg.frontType === 'overlay'
         ? offsetZmm + D / 2 + t / 2 + 1

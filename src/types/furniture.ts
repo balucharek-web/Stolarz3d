@@ -86,7 +86,7 @@ export type DrawerSlideType = 'none' | 'ball_26mm' | 'undermount_blum' | 'tandem
 
 export type EditorTool = 'select' | 'move' | 'rotate' | 'resize' | 'screw' | 'measure';
 
-export type CameraPreset = 'iso' | 'front' | 'back' | 'left' | 'right' | 'side' | 'top';
+export type CameraPreset = 'iso' | 'front' | 'back' | 'left' | 'right' | 'side' | 'top' | 'bottom';
 
 export type StudioLighting = 'daylight' | 'studio' | 'warm' | 'photoreal';
 
@@ -112,10 +112,14 @@ export interface MaterialMeta {
   swatchFallbackHex: string;
   isCustom?: boolean;
   grainDirectional?: boolean;
-  /** Standard stock bar length for linear profiles (e.g. 6000 mm steel, 3000 mm timber) */
+  /** Standard stock bar length for linear profiles (e.g. 6000 mm steel, 4000 mm timber) */
   barLengthMm?: number;
-  /** Price per linear meter (PLN/mb) for 1D linear profile cutting */
+  /** Available commercial lengths (mm) for 1D optimization, e.g. [3000, 4000, 5000, 6000] */
+  commercialBarLengthsMm?: number[];
+  /** Price per linear meter (PLN/mb) for 1D linear profile cutting (steel / fixed-section) */
   pricePerLinearMPln?: number;
+  /** Volume-based price per cubic meter (PLN/m³) for structural timber C24/KVH (scales automatically with cross-section) */
+  pricePerM3Pln?: number;
 }
 
 export interface BuiltInMaterialOverride {
@@ -125,6 +129,7 @@ export interface BuiltInMaterialOverride {
   defaultThicknessMm?: number;
   barLengthMm?: number;
   pricePerLinearMPln?: number;
+  pricePerM3Pln?: number;
 }
 
 export interface MaterialsCatalogConfig {
@@ -365,11 +370,17 @@ export interface FurniturePart {
   hingeCount?: number;
   /** Drawer slide hardware specification (counted on drawer front/box) */
   drawerSlideType?: DrawerSlideType;
-  /** Optional hardware role tag for BOM counting */
+  /** Nominal commercial drawer slide length NL in mm (250, 270, 300, 350, 400, 450, 500, 550) */
+  drawerNominalLengthMm?: number;
+  /** Optional hardware role tag for BOM counting & nesting exclusion */
   hardwareTag?:
     | 'leg'
     | 'drawer_front'
     | 'drawer_box'
+    | 'tandembox_side'
+    | 'gola_profile'
+    | 'wall_hanger'
+    | 'plinth_clip'
     | 'door_overlay'
     | 'door_inset'
     | 'sliding_door'
@@ -431,13 +442,38 @@ export interface QuoteSettings {
   hideMarginOnClientOffer?: boolean;
   cuttingPricePerMbPln: number;
   edgeBandingPricePerMbPln: number;
+  /** Technological waste allowance (%) for edgebanding machine lead-in/lead-out (default 15%) */
+  edgeBandingWastePct?: number;
   hingePricePln: number;
+  /** Legacy fallback slide pair price */
   slidePairPricePln: number;
+  /** Ball-bearing side slide 26/45 mm (PLN/pair) */
+  slideBallPricePln?: number;
+  /** Blum Movento / Tandem undermount slide (PLN/pair) */
+  slideUndermountPricePln?: number;
+  /** Full Blum Tandembox / Merivobox metal drawer kit (PLN/set) */
+  slideTandemboxPricePln?: number;
   handlePricePln: number;
   legPricePln: number;
+  /** Adjustable plastic kitchen plinth leg H100/H150 (PLN/pc) */
+  adjustableLegPricePln?: number;
+  /** Wall cabinet hanger bracket pair Camar/Libra/Blum (PLN/pair) */
+  wallHangerPairPricePln?: number;
+  /** Galvanized wall hanging rail (PLN/mb) */
+  mountingRailPerMPln?: number;
   fastenerPricePln: number;
   flapLiftPricePln?: number;
   connectorPricePln?: number;
+  /** CNC / workshop cutout fee (sink, hob, vent grille, grommet) in PLN/cutout */
+  cutoutPricePln?: number;
+  /** Dado groove (nut HDF) milling rate in PLN/mb */
+  dadoGroovePerMPln?: number;
+  /** Recessed aluminum LED channel milling rate in PLN/mb */
+  ledGroovePerMPln?: number;
+  /** CNC System 32 / multi-bore machining fee per bored board in PLN/board */
+  cncDrillingPerBoardPln?: number;
+  /** Countertop miter joint with tension bolts (śruby rzymskie) in PLN/joint */
+  countertopMiterJointPricePln?: number;
   laborHours: number;
   laborRatePln: number;
   marginPercent: number;
@@ -457,18 +493,30 @@ export const DEFAULT_QUOTE_SETTINGS: QuoteSettings = {
   hideMarginOnClientOffer: true,
   cuttingPricePerMbPln: 3.5,
   edgeBandingPricePerMbPln: 7.5,
+  edgeBandingWastePct: 15,
   hingePricePln: 18,
   slidePairPricePln: 85,
+  slideBallPricePln: 28,
+  slideUndermountPricePln: 160,
+  slideTandemboxPricePln: 240,
   handlePricePln: 24,
   legPricePln: 8,
+  adjustableLegPricePln: 4.5,
+  wallHangerPairPricePln: 26,
+  mountingRailPerMPln: 22,
   fastenerPricePln: 0.45,
   flapLiftPricePln: 145,
   connectorPricePln: 9.5,
+  cutoutPricePln: 45,
+  dadoGroovePerMPln: 8,
+  ledGroovePerMPln: 18,
+  cncDrillingPerBoardPln: 12,
+  countertopMiterJointPricePln: 120,
   laborHours: 8,
   laborRatePln: 110,
   marginPercent: 20,
   vatPercent: 23,
-  notes: 'Cena obejmuje materiał, rozkrój, okleinowanie ABS, okucia oraz montaż próbny na warsztacie.',
+  notes: 'Cena obejmuje materiał, rozkrój, okleinowanie ABS (+15% zapas), obróbki CNC, okucia oraz montaż próbny na warsztacie.',
 };
 
 export type RoomObstacleType = 'socket' | 'pipe' | 'radiator' | 'window';
@@ -693,7 +741,7 @@ export interface ParametricCabinetConfig {
   plinthHeightMm: number;
   /** Elevation from floor (e.g. 1400mm for hanging wall cabinet) */
   elevationYmm: number;
-  plinthStyle: 'plinth_board' | 'legs' | 'none';
+  plinthStyle: 'plinth_board' | 'legs' | 'kitchen_legs' | 'none';
   /** Full top deck vs 2 upper stretchers (trawersy) for kitchen base cabinets */
   topType: 'full_panel' | 'stretchers';
   /** Internal vertical dividers (0, 1, or 2 bays) */
@@ -881,13 +929,15 @@ export const MATERIAL_CATALOG: MaterialMeta[] = [
     shortName: 'Kantówka C24',
     category: 'Budowa i ogród',
     defaultThicknessMm: 50,
-    sheetWidthMm: 3000,
+    sheetWidthMm: 4000,
     sheetHeightMm: 100,
     pricePerM2Pln: 95,
     swatchFallbackHex: '#DAB57E',
     grainDirectional: true,
-    barLengthMm: 3000,
+    barLengthMm: 4000,
+    commercialBarLengthsMm: [3000, 4000, 5000, 6000],
     pricePerLinearMPln: 14,
+    pricePerM3Pln: 1650,
   },
   {
     id: 'spruce_plank',
@@ -895,13 +945,15 @@ export const MATERIAL_CATALOG: MaterialMeta[] = [
     shortName: 'Deska / Boaz.',
     category: 'Budowa i ogród',
     defaultThicknessMm: 19,
-    sheetWidthMm: 2400,
+    sheetWidthMm: 4000,
     sheetHeightMm: 145,
     pricePerM2Pln: 68,
     swatchFallbackHex: '#CCA068',
     grainDirectional: true,
-    barLengthMm: 2400,
+    barLengthMm: 4000,
+    commercialBarLengthsMm: [3000, 4000, 5000],
     pricePerLinearMPln: 11,
+    pricePerM3Pln: 1450,
   },
   {
     id: 'larch_impregnated',
@@ -909,13 +961,15 @@ export const MATERIAL_CATALOG: MaterialMeta[] = [
     shortName: 'Impregnowane',
     category: 'Budowa i ogród',
     defaultThicknessMm: 28,
-    sheetWidthMm: 3000,
+    sheetWidthMm: 4000,
     sheetHeightMm: 140,
     pricePerM2Pln: 115,
     swatchFallbackHex: '#9C6D3E',
     grainDirectional: true,
-    barLengthMm: 3000,
+    barLengthMm: 4000,
+    commercialBarLengthsMm: [3000, 4000, 5000, 6000],
     pricePerLinearMPln: 19,
+    pricePerM3Pln: 2350,
   },
   {
     id: 'styrofoam_eps',
@@ -971,9 +1025,17 @@ export const MATERIAL_MAP: Record<string, MaterialMeta> = MATERIAL_CATALOG.reduc
   {} as Record<string, MaterialMeta>
 );
 
-/** Safe material metadata lookup (handles built-in, custom warehouse boards, and unknown fallbacks) */
+/** Maps legacy/aliased material IDs (e.g. spruce_c24 -> pine_timber) to canonical catalog IDs */
+export function normalizeMaterialId(id: MaterialId): MaterialId {
+  if (id === 'spruce_c24' || id === 'pine_wood') return 'pine_timber';
+  if (id === 'larch_wood') return 'larch_impregnated';
+  return id;
+}
+
+/** Safe material metadata lookup (handles built-in, legacy timber aliases, custom warehouse boards, and unknown fallbacks) */
 export function getMaterialMeta(id: MaterialId): MaterialMeta {
-  return MATERIAL_MAP[id] ?? MATERIAL_MAP['osb3'];
+  const normalized = normalizeMaterialId(id);
+  return MATERIAL_MAP[normalized] ?? MATERIAL_MAP['osb3'];
 }
 
 /** Synchronizes in-place MATERIAL_CATALOG and MATERIAL_MAP with user warehouse overrides & custom boards */
@@ -989,6 +1051,7 @@ export function syncCatalogMaterials(config: MaterialsCatalogConfig): void {
           defaultThicknessMm: ov.defaultThicknessMm ?? base.defaultThicknessMm,
           barLengthMm: ov.barLengthMm ?? base.barLengthMm,
           pricePerLinearMPln: ov.pricePerLinearMPln ?? base.pricePerLinearMPln,
+          pricePerM3Pln: ov.pricePerM3Pln ?? base.pricePerM3Pln,
         }
       : { ...base };
   });

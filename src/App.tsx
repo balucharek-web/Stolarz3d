@@ -90,6 +90,7 @@ import {
   analyzeDoorSwingCollisions,
   analyzeFasteners,
   analyzeShelfDeflection,
+  analyzeTimberMemberDeflection,
   applyCarpentryJoinery,
   auditRoomClearances,
   bindFastenerToJoint,
@@ -115,6 +116,7 @@ import {
   groupSelectedParts,
   joinSelectedParts,
   mergeCountertopsForRow,
+  mergePlinthsForRow,
   mirrorPartX,
   mirrorPartsGroup,
   punchCutoutFromRegion3D,
@@ -520,10 +522,18 @@ export default function App() {
 
   const formatCloudError = useCallback((err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err);
+    const lower = raw.toLowerCase();
     if (raw.includes('Quota exceeded')) {
       return 'Przekroczono dzienny darmowy limit odczytów/zapisów Firebase (Spark). Limit odnowi się jutro.';
     }
-    if (isFirestoreOfflineError(err) || raw.includes('client is offline') || raw.includes('unavailable')) {
+    if (
+      isFirestoreOfflineError(err) ||
+      lower.includes('client is offline') ||
+      lower.includes('unavailable') ||
+      lower.includes('network-request-failed') ||
+      lower.includes('fetching auth token failed') ||
+      lower.includes('currently offline')
+    ) {
       return 'Chwilowy brak połączenia z bazą Firebase (tryb offline). Aplikacja połączy się automatycznie po odzyskaniu sieci.';
     }
     return raw;
@@ -790,23 +800,45 @@ export default function App() {
     };
   }, [cloudAuthReady, cloudUser, cloudReconnectNonce, formatCloudError]);
 
-  // Auto-reconnect Firestore cleanly when device regains network or returns to foreground
+  // Auto-reconnect Firestore cleanly when device regains network, returns to foreground,
+  // or after a transient auth-token/network glitch while tab stays open
   useEffect(() => {
     if (!cloudUser) return;
+    const isTransientOfflineMsg =
+      Boolean(cloudSyncError) && cloudSyncError!.includes('tryb offline');
+
     const handleReconnect = () => {
       if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (cloudSyncStatus === 'error') {
         void enableNetwork(db).catch(() => {});
         setCloudReconnectNonce((n) => n + 1);
       }
     };
+
     window.addEventListener('online', handleReconnect);
     document.addEventListener('visibilitychange', handleReconnect);
+
+    let retryTimer: number | null = null;
+    if (cloudSyncStatus === 'error' && isTransientOfflineMsg) {
+      const delayMs = Math.min(30_000, 6_000 + Math.min(cloudReconnectNonce, 4) * 6_000);
+      retryTimer = window.setTimeout(() => {
+        if (
+          document.visibilityState !== 'hidden' &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          void enableNetwork(db).catch(() => {});
+          setCloudReconnectNonce((n) => n + 1);
+        }
+      }, delayMs);
+    }
+
     return () => {
       window.removeEventListener('online', handleReconnect);
       document.removeEventListener('visibilitychange', handleReconnect);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [cloudUser, cloudSyncStatus]);
+  }, [cloudUser, cloudSyncStatus, cloudSyncError, cloudReconnectNonce]);
 
   // Debounced background auto-save of the active project to Firestore
   useEffect(() => {
@@ -930,6 +962,7 @@ export default function App() {
     if (!cloudUser) return;
     setCloudSyncError(null);
     setCloudTemplatesError(null);
+    void enableNetwork(db).catch(() => {});
     setCloudReconnectNonce((n) => n + 1);
     showToast('Ponawianie połączenia z bazą Firestore...');
   }, [cloudUser, showToast]);
@@ -3827,26 +3860,51 @@ export default function App() {
         return;
       }
 
-      // Precision arrow-key nudging (1 mm, or 10 mm with Shift; Alt+Up/Down for Z depth)
+      // Arrow keys: smooth 3D camera orbit (Left/Right/Up/Down) when viewing model,
+      // or precision 1 mm / 10 mm nudging when a part is selected
       if (
-        selectedPartId &&
-        (e.key === 'ArrowLeft' ||
-          e.key === 'ArrowRight' ||
-          e.key === 'ArrowUp' ||
-          e.key === 'ArrowDown')
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown'
       ) {
-        e.preventDefault();
-        const step = e.shiftKey ? 10 : 1;
-        if (e.key === 'ArrowLeft') handleNudgeSelected(-step, 0, 0);
-        else if (e.key === 'ArrowRight') handleNudgeSelected(step, 0, 0);
-        else if (e.key === 'ArrowUp') {
-          if (e.altKey) handleNudgeSelected(0, 0, -step);
-          else handleNudgeSelected(0, step, 0);
-        } else if (e.key === 'ArrowDown') {
-          if (e.altKey) handleNudgeSelected(0, 0, step);
-          else handleNudgeSelected(0, -step, 0);
+        if (viewMode === '3d' && (!selectedPartId || presentationMode || e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          const azStep = e.shiftKey ? 6 : 18;
+          const polStep = e.shiftKey ? 5 : 14;
+          if (e.key === 'ArrowLeft') viewportRef.current?.orbitByAngles(-azStep, 0);
+          else if (e.key === 'ArrowRight') viewportRef.current?.orbitByAngles(azStep, 0);
+          else if (e.key === 'ArrowUp') viewportRef.current?.orbitByAngles(0, -polStep);
+          else if (e.key === 'ArrowDown') viewportRef.current?.orbitByAngles(0, polStep);
+          return;
         }
-        return;
+        if (selectedPartId && !presentationMode) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          if (e.key === 'ArrowLeft') handleNudgeSelected(-step, 0, 0);
+          else if (e.key === 'ArrowRight') handleNudgeSelected(step, 0, 0);
+          else if (e.key === 'ArrowUp') {
+            if (e.altKey) handleNudgeSelected(0, 0, -step);
+            else handleNudgeSelected(0, step, 0);
+          } else if (e.key === 'ArrowDown') {
+            if (e.altKey) handleNudgeSelected(0, 0, step);
+            else handleNudgeSelected(0, -step, 0);
+          }
+          return;
+        }
+      }
+
+      if (viewMode === '3d' && !e.ctrlKey && !e.metaKey) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          viewportRef.current?.zoomByFactor(0.84);
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          viewportRef.current?.zoomByFactor(1.18);
+          return;
+        }
       }
 
       switch (e.key.toLowerCase()) {
@@ -4135,10 +4193,33 @@ export default function App() {
     return n;
   }, [fastenerAuditMap]);
 
-  const shelfDeflectionMap = useMemo(
-    () => analyzeShelfDeflection(project.parts),
-    [project.parts]
-  );
+  const shelfDeflectionMap = useMemo(() => {
+    const map = analyzeShelfDeflection(project.parts);
+    const timberMap = analyzeTimberMemberDeflection(project.parts);
+    timberMap.forEach((ta, id) => {
+      if (map.has(id)) return;
+      const loadKgPerM = Math.round(ta.designLoadKnM2 * (ta.tributarySpacingMm / 1000) * 102);
+      const spanLoadKg = Math.round(loadKgPerM * (ta.spanMm / 1000) * 10) / 10;
+      const safeMaxLoadKg =
+        ta.deflectionMm > 0.01
+          ? Math.min(1500, Math.round(spanLoadKg * (ta.limitWarnMm / ta.deflectionMm)))
+          : 1500;
+      map.set(id, {
+        partId: ta.partId,
+        partName: ta.partName,
+        maxUnsupportedSpanMm: ta.spanMm,
+        thicknessMm: ta.sectionHeightMm,
+        depthMm: ta.sectionWidthMm,
+        loadKgPerM,
+        spanLoadKg,
+        deflectionMm: ta.deflectionMm,
+        safeMaxLoadKg,
+        status: ta.status,
+        recommendation: ta.recommendation,
+      });
+    });
+    return map;
+  }, [project.parts]);
 
   const criticalSagCount = useMemo(() => {
     let n = 0;
@@ -4170,23 +4251,29 @@ export default function App() {
 
   const handleMergeCountertops = useCallback(() => {
     let mergedCount = 0;
+    let mergedPlinths = 0;
     let needsMiterJoint = false;
     commitProject((prev) => {
       const res = mergeCountertopsForRow(prev.parts);
       mergedCount = res.mergedCount;
       needsMiterJoint = res.needsMiterJoint;
-      if (mergedCount === 0) return prev;
-      const syncedParts = syncApplianceCutoutsOnCountertops(res.parts).parts;
+      const plinthRes = mergePlinthsForRow(res.parts);
+      mergedPlinths = plinthRes.mergedCount;
+      if (mergedCount === 0 && mergedPlinths === 0) return prev;
+      const syncedParts = syncApplianceCutoutsOnCountertops(plinthRes.parts).parts;
       return { ...prev, parts: syncedParts };
     });
-    if (mergedCount > 0) {
+    if (mergedCount > 0 || mergedPlinths > 0) {
+      const plinthNote = mergedPlinths > 0 ? ` + ciągły cokół (${mergedPlinths} odc.)` : '';
       showToast(
-        needsMiterJoint
-          ? `Połączono ${mergedCount} blaty w ciąg (>3050 mm — wymagane śruby rzymskie)`
-          : `Połączono ${mergedCount} sąsiednie blaty w 1 ciągły blat`
+        mergedCount > 0
+          ? needsMiterJoint
+            ? `Połączono ${mergedCount} blaty w ciąg (wymagane łączenie śrubami rzymskimi)${plinthNote}`
+            : `Połączono ${mergedCount} sąsiednie blaty w 1 ciągły blat${plinthNote}`
+          : `Połączono ${mergedPlinths} odcinki cokołu kuchennego w 1 listwę ciągłą`
       );
     } else {
-      showToast('Brak sąsiadujących blatów tej samej wysokości i głębokości do połączenia');
+      showToast('Brak sąsiadujących blatów lub cokołów tej samej wysokości do połączenia');
     }
   }, [commitProject, showToast]);
 
@@ -5328,6 +5415,7 @@ export default function App() {
           cameraProjection={cameraProjection}
           onToggleProjection={handleToggleCameraProjection}
           onSelectView={(preset) => viewportRef.current?.setCameraPreset(preset)}
+          onOrbitStep={(dAz, dPol) => viewportRef.current?.orbitByAngles(dAz, dPol)}
           onFocusAll={() => viewportRef.current?.focusAll()}
         />
       )}
@@ -5765,6 +5853,7 @@ export default function App() {
         onCameraPreset={(preset: CameraPreset) =>
           viewportRef.current?.setCameraPreset(preset)
         }
+        onFocusAll={() => viewportRef.current?.focusAll()}
         onAutoFasteners={() => handleAutoFasteners()}
         canUndo={historyPast.length > 0}
         canRedo={historyFuture.length > 0}

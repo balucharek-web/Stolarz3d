@@ -26,8 +26,18 @@ export interface TimberStructureConfig {
   overhangMm: number;
   rafterSpacingMm: number;
   roofMaterial: MaterialId;
+  /** Separate waterproofing roof layer (e.g. 4 mm bituminous shingle on top of OSB/plank deck) */
+  roofCovering?: 'none' | 'roof_shingle';
   addFloor: boolean;
+  /** Pressure-treated larch floor joists lifting OSB/plank floor off damp ground */
+  addFloorJoists?: boolean;
   floorMaterial: MaterialId;
+  /** Galvanized steel H-anchors under corner posts when structure has no floor deck */
+  addPostAnchors?: boolean;
+  /** 45° carpentry wind knee braces (miecze / zastrzały) under top wall plates */
+  addKneeBraces?: boolean;
+  /** Horizontal gable collar ties (jętki dachowe) stiffening opposing rafters */
+  addCollarTies?: boolean;
   insulation: TimberInsulationType;
   claddingStyle: TimberCladdingStyle;
   claddingMaterial: MaterialId;
@@ -52,24 +62,29 @@ export const TIMBER_PRESETS: TimberPresetMeta[] = [
   {
     id: 'doghouse_gable',
     name: 'Buda dla psa (dwuspadowa)',
-    subtitle: 'Szkielet C24, ocieplenie styropianem, obicie i wejście łukowe',
+    subtitle: 'Szkielet C24 na legarach, ocieplenie EPS, poszycie OSB + gont 4 mm i wejście łukowe',
     config: {
       name: 'Buda dwuspadowa',
       widthMm: 900,
       depthMm: 1100,
       wallHeightMm: 680,
       postSizeMm: 45,
-      frameMaterial: 'spruce_c24',
+      frameMaterial: 'pine_timber',
       roofType: 'gable',
       roofPitchDeg: 28,
       overhangMm: 120,
       rafterSpacingMm: 350,
-      roofMaterial: 'roof_shingle',
+      roofMaterial: 'osb3',
+      roofCovering: 'roof_shingle',
       addFloor: true,
+      addFloorJoists: true,
       floorMaterial: 'osb3',
+      addPostAnchors: false,
+      addKneeBraces: false,
+      addCollarTies: false,
       insulation: 'styrofoam_eps',
       claddingStyle: 'panel',
-      claddingMaterial: 'pine_wood',
+      claddingMaterial: 'spruce_plank',
       claddingThicknessMm: 18,
       claddingBoardWidthMm: 120,
       addArchEntrance: true,
@@ -83,24 +98,29 @@ export const TIMBER_PRESETS: TimberPresetMeta[] = [
   {
     id: 'doghouse_shed',
     name: 'Buda jednospadowa (nowoczesna)',
-    subtitle: 'Dach ze spadkiem do tyłu, obicie deskami i wejście łukowe',
+    subtitle: 'Dach ze spadkiem na legarach modrzewiowych, poszycie OSB + gont 4 mm i obicie deskami',
     config: {
       name: 'Buda jednospadowa',
       widthMm: 950,
       depthMm: 800,
       wallHeightMm: 650,
       postSizeMm: 45,
-      frameMaterial: 'spruce_c24',
+      frameMaterial: 'pine_timber',
       roofType: 'shed',
       roofPitchDeg: 14,
       overhangMm: 100,
       rafterSpacingMm: 320,
-      roofMaterial: 'roof_shingle',
+      roofMaterial: 'osb3',
+      roofCovering: 'roof_shingle',
       addFloor: true,
+      addFloorJoists: true,
       floorMaterial: 'osb3',
+      addPostAnchors: false,
+      addKneeBraces: false,
+      addCollarTies: false,
       insulation: 'styrofoam_eps',
       claddingStyle: 'horizontal_boards',
-      claddingMaterial: 'larch_wood',
+      claddingMaterial: 'larch_impregnated',
       claddingThicknessMm: 18,
       claddingBoardWidthMm: 120,
       addArchEntrance: true,
@@ -114,24 +134,29 @@ export const TIMBER_PRESETS: TimberPresetMeta[] = [
   {
     id: 'garden_pergola',
     name: 'Wiata / Altana ogrodowa',
-    subtitle: 'Słupy 100×100, murłaty, krokwie i poszycie dachu',
+    subtitle: 'Słupy 100×100 na kotwach H, miecze 45°, murłaty, krokwie i deskowanie z gontem',
     config: {
       name: 'Wiata ogrodowa',
       widthMm: 2800,
       depthMm: 2200,
       wallHeightMm: 2200,
       postSizeMm: 100,
-      frameMaterial: 'larch_wood',
+      frameMaterial: 'larch_impregnated',
       roofType: 'shed',
       roofPitchDeg: 12,
       overhangMm: 250,
       rafterSpacingMm: 600,
-      roofMaterial: 'larch_wood',
+      roofMaterial: 'spruce_plank',
+      roofCovering: 'roof_shingle',
       addFloor: false,
-      floorMaterial: 'larch_wood',
+      addFloorJoists: false,
+      floorMaterial: 'larch_impregnated',
+      addPostAnchors: true,
+      addKneeBraces: true,
+      addCollarTies: true,
       insulation: 'none',
       claddingStyle: 'none',
-      claddingMaterial: 'larch_wood',
+      claddingMaterial: 'larch_impregnated',
       claddingThicknessMm: 20,
       claddingBoardWidthMm: 140,
       addArchEntrance: false,
@@ -152,14 +177,19 @@ export const TIMBER_PRESETS: TimberPresetMeta[] = [
       depthMm: 120,
       wallHeightMm: 1200,
       postSizeMm: 50,
-      frameMaterial: 'spruce_c24',
+      frameMaterial: 'pine_timber',
       roofType: 'none',
       roofPitchDeg: 0,
       overhangMm: 0,
       rafterSpacingMm: 500,
       roofMaterial: 'osb3',
+      roofCovering: 'none',
       addFloor: false,
+      addFloorJoists: false,
       floorMaterial: 'osb3',
+      addPostAnchors: false,
+      addKneeBraces: false,
+      addCollarTies: false,
       insulation: 'mineral_wool',
       claddingStyle: 'panel',
       claddingMaterial: 'osb3',
@@ -176,21 +206,26 @@ export const TIMBER_PRESETS: TimberPresetMeta[] = [
   {
     id: 'workshop_rack',
     name: 'Rama stołu / regału C24',
-    subtitle: 'Sztywna konstrukcja z kantówek 60×60 i blatem OSB/sklejka',
+    subtitle: 'Sztywna konstrukcja z kantówek 60×60 i blatem ze sklejki',
     config: {
       name: 'Konstrukcja warsztatowa',
       widthMm: 1400,
       depthMm: 700,
       wallHeightMm: 860,
       postSizeMm: 60,
-      frameMaterial: 'spruce_c24',
+      frameMaterial: 'pine_timber',
       roofType: 'flat',
       roofPitchDeg: 0,
       overhangMm: 30,
       rafterSpacingMm: 450,
       roofMaterial: 'birch_plywood',
+      roofCovering: 'none',
       addFloor: true,
+      addFloorJoists: false,
       floorMaterial: 'osb3',
+      addPostAnchors: false,
+      addKneeBraces: false,
+      addCollarTies: false,
       insulation: 'none',
       claddingStyle: 'none',
       claddingMaterial: 'osb3',
@@ -468,10 +503,12 @@ export function buildTimberStructure(
   const r1 = (v: number) => Math.round(v * 10) / 10;
 
   const parts: FurniturePart[] = [];
-  const floorT = cfg.addFloor ? 18 : 0;
-  const baseY = floorT;
-
   const isSingleWall = D <= P * 2.5;
+  const floorT = cfg.addFloor ? 18 : 0;
+  const useFloorJoists = cfg.addFloor && !isSingleWall && (cfg.addFloorJoists ?? true);
+  const joistW = Math.max(40, Math.min(70, P));
+  const joistH = useFloorJoists ? (W >= 1800 || D >= 1800 ? 95 : 50) : 0;
+  const baseY = joistH + floorT;
 
   const addBeam = (
     name: string,
@@ -526,9 +563,28 @@ export function buildTimberStructure(
     });
   };
 
-  // 1. Optional Floor platform
+  // 1. Optional pressure-treated larch floor joists (legary) + Floor platform
+  if (useFloorJoists) {
+    const usableW = Math.max(0, W - joistW);
+    const joistCount = Math.max(2, Math.ceil(usableW / 450) + 1);
+    for (let i = 0; i < joistCount; i++) {
+      const t = joistCount === 1 ? 0.5 : i / (joistCount - 1);
+      const jx = -W / 2 + joistW / 2 + t * usableW;
+      addBeam(
+        `Legar podłogowy #${i + 1}`,
+        joistW,
+        joistH,
+        D,
+        jx,
+        joistH / 2,
+        0,
+        [0, 0, 0],
+        { materialId: 'larch_impregnated' }
+      );
+    }
+  }
   if (cfg.addFloor) {
-    addPanel('Podłoga konstrukcji', W, floorT, D, 0, floorT / 2, 0, cfg.floorMaterial);
+    addPanel('Podłoga konstrukcji', W, floorT, D, 0, joistH + floorT / 2, 0, cfg.floorMaterial);
   }
 
   // Shed roof underside plane: yRoof(z) = baseY + H + (z + D/2) * tan(pitchRad)
@@ -652,6 +708,93 @@ export function buildTimberStructure(
       if (archW + 2 * P < W - 2 * P - 30) {
         addBeam('Słupek wejścia L', P, studH, P, -archW / 2 - P / 2, baseY + P + studH / 2, D / 2 - P / 2);
         addBeam('Słupek wejścia P', P, studH, P, archW / 2 + P / 2, baseY + P + studH / 2, D / 2 - P / 2);
+      }
+    }
+
+    // 1b. Optional 45° carpentry wind knee braces (miecze / zastrzały) stiffening posts against lateral wind sway
+    if (cfg.addKneeBraces && H >= 1000) {
+      const braceT = Math.max(40, Math.min(P, Math.round(P * 0.85)));
+      const braceSpan = Math.min(520, Math.max(240, Math.round(Math.min(W, D, H) * 0.24)));
+      const braceLen = r1(braceSpan * Math.SQRT2 - braceT * 0.35);
+
+      if (braceSpan * 2 < W - 2 * P - 80 && !cfg.addArchEntrance) {
+        const yFrontTop = baseY + frontTopH - P;
+        const yBackTop = baseY + backTopH - P;
+        const xOff = W / 2 - P - braceSpan / 2;
+        const zFront = D / 2 - P / 2;
+        const zBack = -D / 2 + P / 2;
+        // Front left & right 45° knee braces
+        addBeam('Miecz wiatrowy PL 45°', braceLen, braceT, braceT, -xOff, yFrontTop - braceSpan / 2, zFront, [0, 0, 45], {
+          beamCutStartDeg: -45,
+          beamCutEndDeg: 45,
+          beamCutAxis: 'x',
+        });
+        addBeam('Miecz wiatrowy PP 45°', braceLen, braceT, braceT, xOff, yFrontTop - braceSpan / 2, zFront, [0, 0, -45], {
+          beamCutStartDeg: 45,
+          beamCutEndDeg: -45,
+          beamCutAxis: 'x',
+        });
+        // Back left & right 45° knee braces
+        addBeam('Miecz wiatrowy TL 45°', braceLen, braceT, braceT, -xOff, yBackTop - braceSpan / 2, zBack, [0, 0, 45], {
+          beamCutStartDeg: -45,
+          beamCutEndDeg: 45,
+          beamCutAxis: 'x',
+        });
+        addBeam('Miecz wiatrowy TP 45°', braceLen, braceT, braceT, xOff, yBackTop - braceSpan / 2, zBack, [0, 0, -45], {
+          beamCutStartDeg: 45,
+          beamCutEndDeg: -45,
+          beamCutAxis: 'x',
+        });
+      }
+
+      if (braceSpan * 2 < D - 2 * P - 80 && cfg.roofType !== 'shed') {
+        const ySideTop = baseY + H - P;
+        const zOff = D / 2 - P - braceSpan / 2;
+        const xLeft = -W / 2 + P / 2;
+        const xRight = W / 2 - P / 2;
+        for (const [sideX, sideLabel] of [
+          [xLeft, 'L'],
+          [xRight, 'P'],
+        ] as const) {
+          addBeam(`Miecz boczny ${sideLabel}-przód 45°`, braceT, braceT, braceLen, sideX, ySideTop - braceSpan / 2, zOff, [45, 0, 0], {
+            beamCutStartDeg: -45,
+            beamCutEndDeg: 45,
+            beamCutAxis: 'z',
+          });
+          addBeam(`Miecz boczny ${sideLabel}-tył 45°`, braceT, braceT, braceLen, sideX, ySideTop - braceSpan / 2, -zOff, [-45, 0, 0], {
+            beamCutStartDeg: 45,
+            beamCutEndDeg: -45,
+            beamCutAxis: 'z',
+          });
+        }
+      }
+    }
+
+    // 1c. Optional galvanized steel H-anchors under corner posts (when no floor deck is present)
+    if (!cfg.addFloor && cfg.addPostAnchors) {
+      const anchorW = P + 12;
+      const anchorH = Math.min(180, Math.max(100, Math.round(P * 1.5)));
+      const postCorners: Array<[number, number, string]> = [
+        [-W / 2 + P / 2, D / 2 - P / 2, 'Kotwa słupowa H PL'],
+        [W / 2 - P / 2, D / 2 - P / 2, 'Kotwa słupowa H PP'],
+        [-W / 2 + P / 2, -D / 2 + P / 2, 'Kotwa słupowa H TL'],
+        [W / 2 - P / 2, -D / 2 + P / 2, 'Kotwa słupowa H TP'],
+      ];
+      for (const [cx, cz, label] of postCorners) {
+        parts.push({
+          id: mkId('anc'),
+          name: label,
+          kind: 'profile',
+          materialId: 'steel_galv',
+          hardwareTag: 'timber_connector',
+          connectorKind: 'angle_bracket_90',
+          width: anchorW,
+          height: anchorH,
+          depth: anchorW,
+          position: [r1(originX + cx), r1(anchorH / 2), r1(originZ + cz)],
+          rotation: [0, 0, 0],
+          groupId,
+        });
       }
     }
 
@@ -1078,6 +1221,32 @@ export function buildTimberStructure(
         }
       }
 
+      // Optional horizontal collar ties (jętki dachowe) connecting opposite rafters on wider gable roofs
+      const useCollarTies = cfg.addCollarTies ?? W >= 1500;
+      if (useCollarTies && W >= 1100 && ridgeBotY - wallTopY >= 240) {
+        const collarH = Math.max(40, Math.min(rafterH, 90));
+        const collarY = wallTopY + (ridgeBotY - wallTopY) * 0.54;
+        const xBot = (collarY - collarH / 2 - wallTopY) / tanP - halfSpan + seatW;
+        const xTop = (collarY + collarH / 2 - wallTopY) / tanP - halfSpan + seatW;
+        const collarSpanBot = r1(-2 * xBot);
+        const collarSpanTop = r1(-2 * xTop);
+        if (collarSpanTop >= 240 && collarSpanBot > collarSpanTop) {
+          rafterZs.forEach((rz, idx) => {
+            addBeam(
+              `Jętka dachowa #${idx + 1}`,
+              collarSpanBot,
+              collarH,
+              rafterW,
+              0,
+              collarY,
+              rz,
+              [0, 0, 0],
+              { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+            );
+          });
+        }
+      }
+
       // Beveled inter-rafter eave blocking above side walls (seals 0.0 mm gap to roof deck)
       if (cfg.claddingStyle !== 'none') {
         const blockT = cladT;
@@ -1184,6 +1353,45 @@ export function buildTimberStructure(
           beamCutAxis: 'x',
         }
       );
+
+      // Optional separate 4 mm bituminous roof shingle covering layer resting on top of structural deck
+      if (cfg.roofCovering === 'roof_shingle' && cfg.roofMaterial !== 'roof_shingle') {
+        const coverT = 4;
+        const coverLen = deckRunX / cosP + coverT * tanP;
+        const leftCoverY = yDeckUnder(leftDeckX) + (roofDeckT + coverT / 2) / cosP;
+        addPanel(
+          'Pokrycie dachu — gont L (4 mm)',
+          coverLen,
+          coverT,
+          roofLenZ,
+          leftDeckX,
+          leftCoverY,
+          0,
+          'roof_shingle',
+          {
+            rotation: [0, 0, pitchDeg],
+            beamCutStartDeg: -pitchDeg,
+            beamCutEndDeg: pitchDeg,
+            beamCutAxis: 'x',
+          }
+        );
+        addPanel(
+          'Pokrycie dachu — gont P (4 mm)',
+          coverLen,
+          coverT,
+          roofLenZ,
+          -leftDeckX,
+          leftCoverY,
+          0,
+          'roof_shingle',
+          {
+            rotation: [0, 0, -pitchDeg],
+            beamCutStartDeg: pitchDeg,
+            beamCutEndDeg: -pitchDeg,
+            beamCutAxis: 'x',
+          }
+        );
+      }
     } else if (cfg.roofType === 'shed') {
       const pitchDeg = r1((pitchRad * 180) / Math.PI);
       const tanP = Math.tan(pitchRad);
@@ -1324,6 +1532,27 @@ export function buildTimberStructure(
           beamCutAxis: 'z',
         }
       );
+      if (cfg.roofCovering === 'roof_shingle' && cfg.roofMaterial !== 'roof_shingle') {
+        const coverT = 4;
+        const coverLenZ = totalRunZ / cosP + coverT * tanP;
+        const coverCenterY = underCenterY + (rafterH + roofDeckT + coverT / 2) / cosP;
+        addPanel(
+          'Pokrycie dachu — gont (4 mm)',
+          roofW,
+          coverT,
+          coverLenZ,
+          0,
+          coverCenterY,
+          0,
+          'roof_shingle',
+          {
+            rotation: [-pitchDeg, 0, 0],
+            beamCutStartDeg: -pitchDeg,
+            beamCutEndDeg: pitchDeg,
+            beamCutAxis: 'z',
+          }
+        );
+      }
     } else if (cfg.roofType === 'flat') {
       const roofW = W + 2 * overhang;
       const roofD = D + 2 * overhang;
@@ -1337,6 +1566,18 @@ export function buildTimberStructure(
         0,
         cfg.roofMaterial
       );
+      if (cfg.roofCovering === 'roof_shingle' && cfg.roofMaterial !== 'roof_shingle') {
+        addPanel(
+          'Pokrycie dachu — gont (4 mm)',
+          roofW,
+          4,
+          roofD,
+          0,
+          baseY + H + roofDeckT + 2,
+          0,
+          'roof_shingle'
+        );
+      }
     }
 
     // 5. Galvanized Timber Corner Brackets (złącza ciesielskie 90×90 — flush against inner post & sill faces)
@@ -1406,6 +1647,8 @@ export interface StandaloneRoofConfig {
   includeEaveBlocking?: boolean;
   includeFascia?: boolean;
   includeRidgeCap?: boolean;
+  includeCollarTies?: boolean;
+  includeRoofCovering?: boolean;
   autoFasteners?: boolean;
   groupRoof: boolean;
 }
@@ -1869,6 +2112,33 @@ export function buildStandaloneRoof(
         }
       });
 
+      // Optional gable collar ties (jętki dachowe) connecting opposite rafters on wider roofs
+      const useCollarTies = cfg.includeCollarTies ?? span >= 1600;
+      if (useCollarTies && span >= 1100 && ridgeBotY - baseY >= 240) {
+        const collarH = Math.max(40, Math.min(rafterH, 90));
+        const collarY = baseY + (ridgeBotY - baseY) * 0.54;
+        const xBot = (collarY - collarH / 2 - baseY) / tanP - halfSpan + seatW;
+        const xTop = (collarY + collarH / 2 - baseY) / tanP - halfSpan + seatW;
+        const collarSpanBot = r1(-2 * xBot);
+        const collarSpanTop = r1(-2 * xTop);
+        if (collarSpanTop >= 240 && collarSpanBot > collarSpanTop) {
+          rafterZs.forEach((rz, idx) => {
+            pushPart(
+              'rj',
+              `Jętka dachowa #${idx + 1}`,
+              'profile',
+              collarSpanBot,
+              collarH,
+              rafterW,
+              [0, collarY, rz],
+              [0, 0, 0],
+              cfg.rafterMaterial,
+              { stockMode: 'linear', beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+            );
+          });
+        }
+      }
+
       // Beveled inter-rafter eave blocking sealing side walls flush to roof deck underside
       if (useEaveBlocking) {
         const blockT = gableT;
@@ -2047,13 +2317,44 @@ export function buildStandaloneRoof(
         { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
       );
 
-      // 4. Optional metal ridge cap (gąsior kalenicowy) resting flush on top of both roof decks
+      const addShingleLayer = Boolean(cfg.includeRoofCovering && cfg.deckMaterial !== 'roof_shingle');
+      const coverT = addShingleLayer ? 4 : 0;
+      if (addShingleLayer) {
+        const coverLen = deckRunX / cosP + coverT * tanP;
+        const leftCoverY = yDeckUnder(leftDeckX) + (deckT + coverT / 2) / cosP;
+        pushPart(
+          'rs',
+          'Pokrycie dachu — gont L (4 mm)',
+          'panel',
+          coverLen,
+          coverT,
+          roofLenZ,
+          [leftDeckX, leftCoverY, 0],
+          [0, 0, pitchDeg],
+          'roof_shingle',
+          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'x' }
+        );
+        pushPart(
+          'rs',
+          'Pokrycie dachu — gont P (4 mm)',
+          'panel',
+          coverLen,
+          coverT,
+          roofLenZ,
+          [-leftDeckX, leftCoverY, 0],
+          [0, 0, -pitchDeg],
+          'roof_shingle',
+          { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+        );
+      }
+
+      // 4. Optional metal ridge cap (gąsior kalenicowy) resting flush on top of both roof decks (and shingle layer)
       if (cfg.includeRidgeCap) {
         const capT = 6;
         const capRunX = Math.min(90, Math.max(45, deckRunX * 0.18));
         const capLen = capRunX / cosP + capT * tanP;
         const leftCapX = -capRunX / 2;
-        const leftCapY = yDeckUnder(leftCapX) + (deckT + capT / 2) / cosP;
+        const leftCapY = yDeckUnder(leftCapX) + (deckT + coverT + capT / 2) / cosP;
 
         pushPart(
           'rc',
@@ -2304,6 +2605,24 @@ export function buildStandaloneRoof(
         cfg.deckMaterial,
         { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
       );
+      if (cfg.includeRoofCovering && cfg.deckMaterial !== 'roof_shingle') {
+        const coverT = 4;
+        const coverLenZ = totalRunZ / cosP + coverT * tanP;
+        const coverCenterY =
+          underCenterY + ((cfg.includeRafters ? rafterH : 0) + deckT + coverT / 2) / cosP;
+        pushPart(
+          'rs',
+          'Pokrycie dachu — gont (4 mm)',
+          'panel',
+          roofW,
+          coverT,
+          coverLenZ,
+          [0, coverCenterY, 0],
+          [-pitchDeg, 0, 0],
+          'roof_shingle',
+          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
+        );
+      }
     }
   } else {
     // Flat roof

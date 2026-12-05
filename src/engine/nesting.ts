@@ -1,5 +1,6 @@
 import {
   getMaterialMeta,
+  normalizeMaterialId,
   type FurniturePart,
   type MaterialId,
   type OffcutRemnant,
@@ -20,14 +21,22 @@ export interface CarpentryCutSpec {
   crossWidMm: number;
   /** Board thickness (mm) */
   thicknessMm: number;
-  /** Saw cut dimension along grain after 2mm ABS deduction (mm) */
+  /** Saw cut dimension along grain after ABS edgebanding deduction (mm) */
   sawLenMm: number;
-  /** Saw cut dimension across grain after 2mm ABS deduction (mm) */
+  /** Saw cut dimension across grain after ABS edgebanding deduction (mm) */
   sawWidMm: number;
   /** True if material has directional wood grain (cannot freely rotate 90 deg on sheet) */
   grainLocked: boolean;
   /** Human-readable edge banding summary e.g. "2 mm (L1, S1)" or "Brak" */
   edgeBandingLabel: string;
+  /** Resolved edge-banding flags mapped directly to sawLenMm (L1/L2) and sawWidMm (W1/W2) */
+  edgeFlags: {
+    L1: boolean;
+    L2: boolean;
+    W1: boolean;
+    W2: boolean;
+    thicknessMm: number;
+  };
   /** Total linear meters of edge banding for this part */
   edgeBandingLinearM: number;
   /** Net surface area in m2 */
@@ -123,6 +132,10 @@ export interface MaterialLinearResult {
   totalBars: number;
   totalCutLengthM: number;
   totalStockLengthM: number;
+  /** Total timber/profile stock volume in m³ (for timber C24/KVH billing) */
+  totalStockVolumeM3: number;
+  /** Optional m³ unit rate used to derive pricePerLinearMPln */
+  pricePerM3Pln?: number;
   wastePercent: number;
   pricePerLinearMPln: number;
   estimatedCostPln: number;
@@ -132,6 +145,10 @@ export interface MaterialLinearResult {
 const DIRECTIONAL_GRAIN_MATERIALS = new Set<MaterialId>(['oak_craft', 'walnut']);
 
 const LINEAR_TIMBER_MATERIALS = new Set<MaterialId>([
+  'pine_timber',
+  'spruce_plank',
+  'larch_impregnated',
+  // Legacy aliases from older saved projects
   'pine_wood',
   'spruce_c24',
   'larch_wood',
@@ -139,9 +156,32 @@ const LINEAR_TIMBER_MATERIALS = new Set<MaterialId>([
   'steel_galv',
 ]);
 
+/**
+ * Returns true for factory-bought catalog hardware modeled visually in 3D
+ * (Blum Tandembox metal sides, aluminum Gola channels, plastic kitchen legs, wall hangers, timber brackets)
+ * that must NEVER be nested onto 2D sheets or billed as raw steel/board stock.
+ */
+export function isCatalogHardwarePart(part: FurniturePart): boolean {
+  if (part.kind === 'appliance') return true;
+  if (
+    part.hardwareTag === 'timber_connector' ||
+    part.hardwareTag === 'tandembox_side' ||
+    part.hardwareTag === 'gola_profile' ||
+    part.hardwareTag === 'wall_hanger'
+  ) {
+    return true;
+  }
+  // Catalog adjustable plastic kitchen plinth legs (billed per piece in hardware BOM, never cut from sheet/steel bar)
+  if (part.hardwareTag === 'leg' && /regulowan|kuchenn|h100|h150/i.test(part.name)) {
+    return true;
+  }
+  return false;
+}
+
 export function isMaterialGrainDirectional(materialId: MaterialId): boolean {
-  if (DIRECTIONAL_GRAIN_MATERIALS.has(materialId)) return true;
-  return Boolean(getMaterialMeta(materialId).grainDirectional);
+  const norm = normalizeMaterialId(materialId);
+  if (DIRECTIONAL_GRAIN_MATERIALS.has(norm)) return true;
+  return Boolean(getMaterialMeta(norm).grainDirectional);
 }
 
 /**
@@ -149,22 +189,23 @@ export function isMaterialGrainDirectional(materialId: MaterialId): boolean {
  * deski elewacyjne, profile stalowe) rather than 2D sheet panels.
  */
 export function isLinearStockPart(part: FurniturePart): boolean {
-  if (part.kind === 'appliance' || part.hardwareTag === 'timber_connector') return false;
+  if (isCatalogHardwarePart(part)) return false;
   if (part.stockMode === 'linear') return true;
   if (part.stockMode === 'sheet') return false;
   if (part.kind === 'profile') return true;
   if (part.kind === 'custom' || part.kind === 'sloped' || part.kind === 'door' || part.kind === 'countertop') {
     return false;
   }
+  const normMat = normalizeMaterialId(part.materialId);
   const dims = [Math.round(part.width), Math.round(part.height), Math.round(part.depth)].sort(
     (a, b) => a - b
   );
-  // Elongated timber beams, battens, slats, or narrow planks (section <= 150 mm, length >= 2.2x width)
-  if (LINEAR_TIMBER_MATERIALS.has(part.materialId) && dims[1] <= 150 && dims[2] >= dims[1] * 2.2) {
+  // Elongated timber beams, battens, slats, or narrow planks (section <= 160 mm, length >= 2.2x width)
+  if (LINEAR_TIMBER_MATERIALS.has(normMat) && dims[1] <= 160 && dims[2] >= dims[1] * 2.2) {
     return true;
   }
-  // Square/near-square structural timber posts of any material (e.g. 40x40, 60x60, 100x100)
-  if (dims[0] >= 28 && dims[1] <= 140 && dims[1] / Math.max(1, dims[0]) <= 1.8 && dims[2] >= dims[1] * 2) {
+  // Square/near-square structural timber posts of any material (e.g. 40x40, 60x60, 100x100, 140x140)
+  if (dims[0] >= 28 && dims[1] <= 160 && dims[1] / Math.max(1, dims[0]) <= 1.8 && dims[2] >= dims[1] * 2) {
     return true;
   }
   return false;
@@ -172,9 +213,12 @@ export function isLinearStockPart(part: FurniturePart): boolean {
 
 /**
  * Computes true carpentry cut specification preserving wood grain orientation
- * and deducting 2 mm per edge when 2 mm ABS edge banding is enabled.
+ * and deducting exact ABS edgebanding thickness (2.0 mm always; 0.8 mm only when preMilling08mm is true).
  */
-export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
+export function getCarpentryCutSpec(
+  part: FurniturePart,
+  preMilling08mm = true
+): CarpentryCutSpec {
   const grainLocked = isMaterialGrainDirectional(part.materialId);
 
   // Identify thickness (smallest axis) and the two board-face dimensions.
@@ -219,6 +263,8 @@ export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
   const crossWidMm = part.grainRotated ? facePrimary : faceSecondary;
 
   // Edge banding calculations
+  // Note: L1/L2 always run along grainLenMm (sawLenMm), while W1/W2 (S1/S2) run along crossWidMm (sawWidMm).
+  // Exact workshop deduction: 2.0 mm ABS deducts 2.0 mm; 0.8 mm ABS deducts exact 0.8 mm when pre-milling is ON, or 0 mm when OFF.
   const eb = part.edgeBanding;
   const ebThickness = eb?.thicknessMm ?? 0;
   const tags: string[] = [];
@@ -226,34 +272,58 @@ export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
   let deductGrainMm = 0;
   let deductCrossMm = 0;
 
+  const isHorizontalShelf =
+    part.kind !== 'custom' &&
+    part.kind !== 'sloped' &&
+    Math.round(part.height) <= Math.round(part.width) &&
+    Math.round(part.height) <= Math.round(part.depth);
+  const isVerticalSide =
+    part.kind !== 'custom' &&
+    part.kind !== 'sloped' &&
+    Math.round(part.width) <= Math.round(part.height) &&
+    Math.round(part.width) <= Math.round(part.depth);
+
+  // When a user flips grainRotated from a panel's standard orientation, transpose L/W flags so the physical front edge stays banded!
+  const swapEdgesForGrain =
+    (isHorizontalShelf && Boolean(part.grainRotated)) ||
+    (isVerticalSide && !part.grainRotated);
+
+  const l1 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.left : eb.top));
+  const l2 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.right : eb.bottom));
+  const w1 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.top : eb.left));
+  const w2 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.bottom : eb.right));
+
   if (eb && ebThickness > 0) {
-    // L1 (top) & L2 (bottom) run along grainLenMm -> they reduce crossWidMm when >=0.8mm ABS is pre-milled
-    // S1 (left) & S2 (right) run along crossWidMm -> they reduce grainLenMm when >=0.8mm ABS is pre-milled
-    const deductPerEdge = ebThickness >= 0.8 ? Math.round(ebThickness * 2) / 2 : 0;
-    if (eb.top) {
+    const deductPerEdge =
+      ebThickness >= 1.5
+        ? ebThickness
+        : ebThickness >= 0.5 && preMilling08mm
+          ? ebThickness
+          : 0;
+    if (l1) {
       tags.push('L1');
       linearMm += grainLenMm;
       deductCrossMm += deductPerEdge;
     }
-    if (eb.bottom) {
+    if (l2) {
       tags.push('L2');
       linearMm += grainLenMm;
       deductCrossMm += deductPerEdge;
     }
-    if (eb.left) {
+    if (w1) {
       tags.push('S1');
       linearMm += crossWidMm;
       deductGrainMm += deductPerEdge;
     }
-    if (eb.right) {
+    if (w2) {
       tags.push('S2');
       linearMm += crossWidMm;
       deductGrainMm += deductPerEdge;
     }
   }
 
-  const sawLenMm = Math.max(20, grainLenMm - deductGrainMm);
-  const sawWidMm = Math.max(20, crossWidMm - deductCrossMm);
+  const sawLenMm = Math.max(20, Math.round((grainLenMm - deductGrainMm) * 10) / 10);
+  const sawWidMm = Math.max(20, Math.round((crossWidMm - deductCrossMm) * 10) / 10);
 
   const shoelaceAreaMm2 = (ring: [number, number][]): number => {
     if (ring.length < 3) return 0;
@@ -342,7 +412,7 @@ export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
   return {
     partId: part.id,
     partName: part.name,
-    materialId: part.materialId,
+    materialId: normalizeMaterialId(part.materialId),
     grainLenMm,
     crossWidMm,
     thicknessMm,
@@ -350,6 +420,13 @@ export function getCarpentryCutSpec(part: FurniturePart): CarpentryCutSpec {
     sawWidMm,
     grainLocked,
     edgeBandingLabel,
+    edgeFlags: {
+      L1: l1,
+      L2: l2,
+      W1: w1,
+      W2: w2,
+      thicknessMm: ebThickness,
+    },
     edgeBandingLinearM: Math.round((linearMm / 1000) * 100) / 100,
     areaM2,
     isIrregular: part.kind === 'custom' || part.kind === 'sloped',
@@ -494,13 +571,14 @@ export function nestMaterialSheets(
   parts: FurniturePart[],
   kerfMm = 4,
   trimMm = 10,
-  offcuts: OffcutRemnant[] = []
+  offcuts: OffcutRemnant[] = [],
+  preMilling08mm = true
 ): MaterialNestingResult[] {
   // Global 1-based part index matching CutListModal, PDF, DXF, and Board Labels
   const globalIndexByPartId = new Map<string, number>();
   let runningIdx = 0;
   for (const p of parts) {
-    if (p.kind === 'appliance') continue;
+    if (isCatalogHardwarePart(p)) continue;
     runningIdx += 1;
     globalIndexByPartId.set(p.id, runningIdx);
   }
@@ -511,18 +589,16 @@ export function nestMaterialSheets(
   >();
 
   for (const part of parts) {
-    // Steel/timber linear bars, connectors, and 3D appliances are excluded from flat 2D sheet nesting
-    if (
-      part.kind === 'appliance' ||
-      part.hardwareTag === 'timber_connector' ||
-      isLinearStockPart(part)
-    ) {
+    // Catalog hardware (Tandembox metal sides, Gola channels, adjustable legs, appliances),
+    // connectors, and 1D linear bars are excluded from flat 2D sheet nesting
+    if (isCatalogHardwarePart(part) || isLinearStockPart(part)) {
       continue;
     }
-    const spec = getCarpentryCutSpec(part);
-    const groupKey = `${part.materialId}__${spec.thicknessMm}`;
+    const spec = getCarpentryCutSpec(part, preMilling08mm);
+    const normMat = normalizeMaterialId(part.materialId);
+    const groupKey = `${normMat}__${spec.thicknessMm}`;
     const bucket = byGroup.get(groupKey) ?? {
-      materialId: part.materialId,
+      materialId: normMat,
       thicknessMm: spec.thicknessMm,
       specs: [],
     };
@@ -805,7 +881,7 @@ export function nestLinearProfiles(
   const globalIndexByPartId = new Map<string, number>();
   let runningIdx = 0;
   for (const p of parts) {
-    if (p.kind === 'appliance' || p.hardwareTag === 'timber_connector') continue;
+    if (isCatalogHardwarePart(p)) continue;
     runningIdx += 1;
     globalIndexByPartId.set(p.id, runningIdx);
   }
@@ -829,15 +905,16 @@ export function nestLinearProfiles(
 
   for (const p of parts) {
     if (!isLinearStockPart(p)) continue;
+    const normMat = normalizeMaterialId(p.materialId);
     const dims = [Math.round(p.width), Math.round(p.height), Math.round(p.depth)].sort(
       (a, b) => a - b
     );
     const secW = dims[0];
     const secD = dims[1];
     const lengthMm = dims[2];
-    const key = `${p.materialId}__${secW}x${secD}`;
+    const key = `${normMat}__${secW}x${secD}`;
     const bucket = groups.get(key) ?? {
-      materialId: p.materialId,
+      materialId: normMat,
       secW,
       secD,
       items: [],
@@ -861,12 +938,31 @@ export function nestLinearProfiles(
       g.materialId === 'steel_black' ||
       g.materialId === 'steel_galv' ||
       meta.category === 'Stal i szkło';
-    const stockLengthMm =
-      stockLengthOverrideMm && stockLengthOverrideMm >= 1000
-        ? stockLengthOverrideMm
-        : meta.barLengthMm ?? (isSteel ? 6000 : 3000);
+
+    // Select optimal commercial stock bar length (3/4/5/6 m for structural timber C24/KVH, 6 m for steel)
+    const longestPieceMm = g.items.reduce((m, it) => Math.max(m, it.lengthMm), 0);
+    let stockLengthMm: number;
+    if (stockLengthOverrideMm && stockLengthOverrideMm >= 1000) {
+      stockLengthMm = stockLengthOverrideMm;
+    } else if (meta.commercialBarLengthsMm && meta.commercialBarLengthsMm.length > 0) {
+      const sortedLengths = [...meta.commercialBarLengthsMm].sort((a, b) => a - b);
+      const fitting = sortedLengths.find((L) => L - endTrimMm * 2 >= longestPieceMm);
+      // Prefer at least 4000 mm for multi-piece structural timber so waste is minimized
+      const defaultMin = meta.barLengthMm ?? 4000;
+      stockLengthMm = fitting
+        ? Math.max(fitting, longestPieceMm > 2600 ? Math.min(defaultMin, sortedLengths[sortedLengths.length - 1]) : fitting)
+        : sortedLengths[sortedLengths.length - 1];
+    } else {
+      stockLengthMm = meta.barLengthMm ?? (isSteel ? 6000 : 4000);
+    }
+
+    // Volume-based timber pricing (PLN/m³ * section_m²) so 140×140 posts cost proportionally more than 40×60 battens
+    const sectionAreaM2 = (g.secW / 1000) * (g.secD / 1000);
+    const pricePerM3Pln = !isSteel ? meta.pricePerM3Pln : undefined;
     const pricePerLinearMPln =
-      meta.pricePerLinearMPln ?? (isSteel ? 30 : Math.max(12, Math.round(meta.pricePerM2Pln * 0.25)));
+      pricePerM3Pln && pricePerM3Pln > 0
+        ? Math.max(4, Math.round(sectionAreaM2 * pricePerM3Pln * 100) / 100)
+        : meta.pricePerLinearMPln ?? (isSteel ? 30 : Math.max(12, Math.round(meta.pricePerM2Pln * 0.25)));
 
     const usableLen = Math.max(200, stockLengthMm - endTrimMm * 2);
 
@@ -956,6 +1052,7 @@ export function nestLinearProfiles(
         ? Math.max(0, Math.min(99, Math.round(((totalStockMm - totalCutMm) / totalStockMm) * 100)))
         : 0;
     const totalStockLengthM = Math.round((totalStockMm / 1000) * 100) / 100;
+    const totalStockVolumeM3 = Math.round(totalStockLengthM * sectionAreaM2 * 1000) / 1000;
 
     results.push({
       groupKey,
@@ -969,6 +1066,8 @@ export function nestLinearProfiles(
       totalBars: bars.length,
       totalCutLengthM: Math.round((totalCutMm / 1000) * 100) / 100,
       totalStockLengthM,
+      totalStockVolumeM3,
+      pricePerM3Pln,
       wastePercent: totalWastePercent,
       pricePerLinearMPln,
       estimatedCostPln: Math.round(totalStockLengthM * pricePerLinearMPln),

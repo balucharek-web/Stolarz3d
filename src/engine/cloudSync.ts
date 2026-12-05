@@ -5,6 +5,7 @@ import {
   doc,
   enableNetwork,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -14,7 +15,10 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
+  auth,
   db,
+  ensureFreshAuthToken,
+  FirestoreOfflineError,
   handleFirestoreError,
   isFirestoreOfflineError,
   OperationType,
@@ -180,14 +184,45 @@ function sanitizeQuoteForFirestore(quote: QuoteSettings): Record<string, unknown
   return stripUndefined({ ...DEFAULT_QUOTE_SETTINGS, ...quote }) as Record<string, unknown>;
 }
 
-async function withTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+function rethrowCloudError(
+  error: unknown,
+  operationType: OperationType,
+  path: string
+): never {
+  if (isFirestoreOfflineError(error)) {
+    throw error instanceof FirestoreOfflineError
+      ? error
+      : new FirestoreOfflineError(
+          error instanceof Error ? error.message : String(error)
+        );
+  }
+  handleFirestoreError(error, operationType, path);
+}
+
+async function withTransientRetry<T>(
+  fn: () => Promise<T>,
+  options: { maxAttempts?: number; user?: User | null } = {}
+): Promise<T> {
+  const { maxAttempts = 3, user } = options;
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new FirestoreOfflineError('Device is currently offline.');
+      }
+      const tokenReady = await ensureFreshAuthToken(user ?? auth.currentUser);
+      if (!tokenReady) {
+        throw new FirestoreOfflineError(
+          'Unable to refresh authentication token while offline.'
+        );
+      }
       return await fn();
     } catch (error) {
       lastError = error;
       if (!isFirestoreOfflineError(error) || attempt >= maxAttempts) {
+        throw error;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         throw error;
       }
       try {
@@ -195,7 +230,7 @@ async function withTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Pro
       } catch {
         // ignore if already enabled
       }
-      await new Promise((resolve) => setTimeout(resolve, attempt * 800));
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
     }
   }
   throw lastError;
@@ -210,24 +245,27 @@ export async function ensureWorkspaceProfile(user: User): Promise<void> {
     .slice(0, MAX_NAME_LENGTH);
 
   try {
-    await withTransientRetry(async () => {
-      const snap = await getDoc(ref);
-      if (!snap.exists()) {
-        await setDoc(ref, {
-          ownerId: uid,
-          displayName,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else if (snap.data()?.displayName !== displayName) {
-        await updateDoc(ref, {
-          displayName,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    });
+    await withTransientRetry(
+      async () => {
+        const snap = await getDoc(ref);
+        if (!snap.exists()) {
+          await setDoc(ref, {
+            ownerId: uid,
+            displayName,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (snap.data()?.displayName !== displayName) {
+          await updateDoc(ref, {
+            displayName,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      },
+      { user }
+    );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowCloudError(error, OperationType.WRITE, path);
   }
 }
 
@@ -239,7 +277,11 @@ export function subscribeCloudProjects(
 ): Unsubscribe {
   const path = `users/${uid}/projects`;
   // Mandatory ownerId filter matches firestore.rules allow list: existing().ownerId == request.auth.uid
-  const q = query(collection(db, 'users', uid, 'projects'), where('ownerId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'projects'),
+    where('ownerId', '==', uid),
+    limit(200)
+  );
 
   return onSnapshot(
     q,
@@ -275,7 +317,7 @@ export function subscribeCloudProjects(
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.LIST, path);
+        rethrowCloudError(error, OperationType.LIST, path);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
@@ -328,7 +370,7 @@ export function subscribeCloudSettings(
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.GET, path);
+        rethrowCloudError(error, OperationType.GET, path);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
@@ -383,7 +425,7 @@ export async function saveCloudProject(
     });
     return fields.id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowCloudError(error, OperationType.WRITE, path);
   }
 }
 
@@ -394,9 +436,11 @@ export async function deleteCloudProject(uid: string, projectId: string): Promis
   const ref = doc(db, 'users', uid, 'projects', safeId);
 
   try {
-    await deleteDoc(ref);
+    await withTransientRetry(async () => {
+      await deleteDoc(ref);
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    rethrowCloudError(error, OperationType.DELETE, path);
   }
 }
 
@@ -434,7 +478,7 @@ export async function saveCloudWorkspaceSettings(
       }
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowCloudError(error, OperationType.WRITE, path);
   }
 }
 
@@ -478,7 +522,11 @@ export function subscribeCloudTemplates(
   onError: (err: Error) => void
 ): Unsubscribe {
   const path = `users/${uid}/templates`;
-  const q = query(collection(db, 'users', uid, 'templates'), where('ownerId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'templates'),
+    where('ownerId', '==', uid),
+    limit(100)
+  );
 
   return onSnapshot(
     q,
@@ -519,7 +567,7 @@ export function subscribeCloudTemplates(
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.LIST, path);
+        rethrowCloudError(error, OperationType.LIST, path);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
@@ -557,7 +605,7 @@ export async function saveCloudTemplate(
     });
     return fields.id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    rethrowCloudError(error, OperationType.WRITE, path);
   }
 }
 
@@ -568,9 +616,11 @@ export async function deleteCloudTemplate(uid: string, templateId: string): Prom
   const ref = doc(db, 'users', uid, 'templates', safeId);
 
   try {
-    await deleteDoc(ref);
+    await withTransientRetry(async () => {
+      await deleteDoc(ref);
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    rethrowCloudError(error, OperationType.DELETE, path);
   }
 }
 

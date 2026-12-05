@@ -22,6 +22,7 @@ import {
   getProjectDimensionsMm,
 } from './geometry';
 import {
+  isCatalogHardwarePart,
   isLinearStockPart,
   isMaterialGrainDirectional,
   nestLinearProfiles,
@@ -59,6 +60,8 @@ export interface BoardDrillingMap {
   thinAxis: 'x' | 'y' | 'z';
   holes: DrillHole2D[];
   cutouts: PartCutout[];
+  /** Optional workshop / CNC production warnings (two-sided boring, shifted hinges, edge bores) */
+  warnings?: string[];
 }
 
 export interface HardwareBomSummary {
@@ -67,15 +70,27 @@ export interface HardwareBomSummary {
   drawerSlidePairs: number;
   ballSlidePairs: number;
   undermountSlidePairs: number;
+  tandemboxSetsCount: number;
   handlesCount: number;
   tipOnCount: number;
   golaLinearM: number;
   slidingDoorsCount: number;
   legsCount: number;
+  adjustableLegsCount: number;
+  wallHangerPairs: number;
+  mountingRailLinearM: number;
   timberConnectorsCount: number;
   fastenersTotal: number;
   appliancesCount: number;
   appliancesCostPln: number;
+}
+
+export interface CncMachiningSummary {
+  cutoutsCount: number;
+  dadoGrooveM: number;
+  ledGrooveM: number;
+  cncDrilledBoardsCount: number;
+  miterJointsCount: number;
 }
 
 export interface CommercialQuoteBreakdown {
@@ -85,8 +100,14 @@ export interface CommercialQuoteBreakdown {
   linearProfilesCostPln: number;
   cuttingLinearM: number;
   cuttingCostPln: number;
+  /** Net perimeter of edge banding (m) */
   edgeBandingLinearM: number;
+  /** Order length including technological edgebander lead-in/out waste (m) */
+  edgeBandingOrderLinearM: number;
+  edgeBandingWastePct: number;
   edgeBandingCostPln: number;
+  cncMachining: CncMachiningSummary;
+  cncMachiningCostPln: number;
   hardwareCostPln: number;
   laborCostPln: number;
   subtotalPln: number;
@@ -396,32 +417,149 @@ export function extractBoardDrillingMap(
     }
   }
 
-  // Add Ø35 mm cup hinge drillings on cabinet doors
-  if (part.kind === 'door' && part.hingeSide && part.hingeSide !== 'none') {
-    const count = Math.max(2, Math.min(5, part.hingeCount ?? (part.height > 1500 ? 4 : part.height > 950 ? 3 : 2)));
-    const cupInset = 22.5;
+  const warnings: string[] = [];
+
+  // Helper: computes hinge Y positions (world mm) avoiding collisions with internal shelves / drawers (±26 mm zone)
+  const computeSafeDoorHingeWorldYs = (door: FurniturePart): { ys: number[]; shiftedCount: number } => {
+    const db = getPartWorldBox(door);
+    const count = Math.max(
+      2,
+      Math.min(5, door.hingeCount ?? (door.height > 1500 ? 4 : door.height > 950 ? 3 : 2))
+    );
+    const margin = Math.min(100, door.height * 0.18);
+    // Find interior horizontal shelves / separator decks inside the same cabinet overlapping this door's X span
+    const blockingYs: number[] = [];
+    for (const other of allParts) {
+      if (other.id === door.id || other.kind !== 'panel') continue;
+      if (door.groupId && other.groupId && door.groupId !== other.groupId) continue;
+      const ob = getPartWorldBox(other);
+      const ody = ob.maxY - ob.minY;
+      if (ody > 45) continue; // horizontal boards only
+      const xOverlap = Math.min(db.maxX, ob.maxX) - Math.max(db.minX, ob.minX);
+      if (xOverlap < 30) continue;
+      if (ob.maxY > db.minY + 45 && ob.minY < db.maxY - 45) {
+        blockingYs.push((ob.minY + ob.maxY) / 2);
+      }
+    }
+
+    const ys: number[] = [];
+    let shiftedCount = 0;
     for (let i = 0; i < count; i++) {
       const frac = count === 1 ? 0.5 : i / (count - 1);
-      let xMm = faceW / 2;
-      let yMm = faceH / 2;
-      if (part.hingeSide === 'top') {
-        const margin = Math.min(100, faceW * 0.2);
-        xMm = Math.round(margin + frac * Math.max(40, faceW - margin * 2));
-        yMm = Math.round(faceH - cupInset);
-      } else {
-        const margin = Math.min(100, faceH * 0.18);
-        yMm = Math.round(margin + frac * Math.max(40, faceH - margin * 2));
-        xMm = part.hingeSide === 'left' ? cupInset : Math.round((faceW - cupInset) * 10) / 10;
+      let hy = Math.round(db.minY + margin + frac * Math.max(40, door.height - margin * 2));
+      const hitsShelf = (yTest: number) => blockingYs.some((sy) => Math.abs(sy - yTest) < 28);
+      if (hitsShelf(hy)) {
+        const minAllowed = db.minY + 68;
+        const maxAllowed = db.maxY - 68;
+        const candidates = [hy + 44, hy - 44, hy + 64, hy - 64].filter(
+          (c) => c >= minAllowed && c <= maxAllowed && !hitsShelf(c)
+        );
+        if (candidates.length > 0) {
+          hy = Math.round(candidates[0]);
+          shiftedCount += 1;
+        }
       }
-      holes.push({
-        id: `${part.id}_hinge_${i}`,
-        xMm,
-        yMm,
-        diameterMm: 35,
-        depthMm: 13,
-        face: 'Tył/Wnętrze',
-        kind: 'hinge_cup',
-        label: `Puszka zawiasu Ø35×13 #${i + 1}`,
+      ys.push(hy);
+    }
+    return { ys, shiftedCount };
+  };
+
+  // Add Ø35 mm cup hinge drillings + Blum 45 mm mounting screw bores (Ø8/Ø2.5 mm, +9.5 mm from cup center) on cabinet doors
+  if (part.kind === 'door' && part.hingeSide && part.hingeSide !== 'none') {
+    const count = Math.max(2, Math.min(5, part.hingeCount ?? (part.height > 1500 ? 4 : part.height > 950 ? 3 : 2)));
+    const isInsetDoor = part.hardwareTag === 'door_inset';
+    // Blum standard K=5 mm for 18 mm overlay -> 17.5 + 5 = 22.5 mm; inset K=4 mm -> 21.5 mm
+    const cupInset = isInsetDoor ? 21.5 : 22.5;
+    const screwOffsetFromCup = 9.5; // Blum standard +9.5 mm inward from cup centerline
+    const screwHalfPitch = 22.5; // Blum 45 mm screw-to-screw spacing (±22.5 mm)
+    const doorBox = getPartWorldBox(part);
+
+    if (part.hingeSide === 'top') {
+      const margin = Math.min(100, faceW * 0.2);
+      for (let i = 0; i < count; i++) {
+        const frac = count === 1 ? 0.5 : i / (count - 1);
+        const xMm = Math.round(margin + frac * Math.max(40, faceW - margin * 2));
+        const yMm = Math.round((faceH - cupInset) * 10) / 10;
+        const sy = Math.round((yMm - screwOffsetFromCup) * 10) / 10;
+        holes.push(
+          {
+            id: `${part.id}_hinge_${i}`,
+            xMm,
+            yMm,
+            diameterMm: 35,
+            depthMm: 13,
+            face: 'Tył/Wnętrze',
+            kind: 'hinge_cup',
+            label: `Puszka zawiasu Ø35×13 #${i + 1}`,
+          },
+          {
+            id: `${part.id}_hinge_${i}_s1`,
+            xMm: Math.round((xMm - screwHalfPitch) * 10) / 10,
+            yMm: sy,
+            diameterMm: 8,
+            depthMm: 11,
+            face: 'Tył/Wnętrze',
+            kind: 'hinge_cup',
+            label: `Wkręt/kołek puszki 45mm #${i + 1}A`,
+          },
+          {
+            id: `${part.id}_hinge_${i}_s2`,
+            xMm: Math.round((xMm + screwHalfPitch) * 10) / 10,
+            yMm: sy,
+            diameterMm: 8,
+            depthMm: 11,
+            face: 'Tył/Wnętrze',
+            kind: 'hinge_cup',
+            label: `Wkręt/kołek puszki 45mm #${i + 1}B`,
+          }
+        );
+      }
+    } else {
+      const { ys, shiftedCount } = computeSafeDoorHingeWorldYs(part);
+      if (shiftedCount > 0) {
+        warnings.push(
+          `Przesunięto ${shiftedCount} szt. zawiasów o 44 mm w celu uniknięcia kolizji z półką wewnętrzną.`
+        );
+      }
+      ys.forEach((worldY, i) => {
+        const yMm = Math.max(45, Math.min(faceH - 45, Math.round((worldY - doorBox.minY) * 10) / 10));
+        const isLeft = part.hingeSide === 'left';
+        const xMm = isLeft ? cupInset : Math.round((faceW - cupInset) * 10) / 10;
+        const sx = isLeft
+          ? Math.round((cupInset + screwOffsetFromCup) * 10) / 10
+          : Math.round((faceW - cupInset - screwOffsetFromCup) * 10) / 10;
+        holes.push(
+          {
+            id: `${part.id}_hinge_${i}`,
+            xMm,
+            yMm,
+            diameterMm: 35,
+            depthMm: 13,
+            face: 'Tył/Wnętrze',
+            kind: 'hinge_cup',
+            label: `Puszka zawiasu Ø35×13 #${i + 1}`,
+          },
+          {
+            id: `${part.id}_hinge_${i}_s1`,
+            xMm: sx,
+            yMm: Math.round((yMm - screwHalfPitch) * 10) / 10,
+            diameterMm: 8,
+            depthMm: 11,
+            face: 'Tył/Wnętrze',
+            kind: 'hinge_cup',
+            label: `Wkręt/kołek puszki 45mm #${i + 1}A`,
+          },
+          {
+            id: `${part.id}_hinge_${i}_s2`,
+            xMm: sx,
+            yMm: Math.round((yMm + screwHalfPitch) * 10) / 10,
+            diameterMm: 8,
+            depthMm: 11,
+            face: 'Tył/Wnętrze',
+            kind: 'hinge_cup',
+            label: `Wkręt/kołek puszki 45mm #${i + 1}B`,
+          }
+        );
       });
     }
   }
@@ -431,7 +569,7 @@ export function extractBoardDrillingMap(
     const sideBox = getPartWorldBox(part);
     const frontEdgeX = faceW; // local +Z maps to X = faceW on vertical side walls
 
-    // 1. Matching System 32 Hinge Mounting Plates (37 mm from front edge, ±16 mm = 32 mm pitch)
+    // 1. Matching System 32 Hinge Mounting Plates (37 mm for overlay; 37 + frontThickness + 2 mm for inset doors!)
     for (const other of allParts) {
       if (other.id === part.id || other.kind !== 'door') continue;
       if (!other.hingeSide || other.hingeSide === 'none' || other.hingeSide === 'top') continue;
@@ -441,17 +579,14 @@ export function extractBoardDrillingMap(
       const hingeWorldX = other.hingeSide === 'left' ? ob.minX : ob.maxX;
       if (Math.abs(hingeWorldX - part.position[0]) > 35) continue;
 
-      const count = Math.max(
-        2,
-        Math.min(5, other.hingeCount ?? (other.height > 1500 ? 4 : other.height > 950 ? 3 : 2))
-      );
-      const margin = Math.min(100, other.height * 0.18);
-      for (let i = 0; i < count; i++) {
-        const frac = count === 1 ? 0.5 : i / (count - 1);
-        const hingeWorldY = ob.minY + margin + frac * Math.max(40, other.height - margin * 2);
+      const isInsetDoor = other.hardwareTag === 'door_inset' || ob.maxZ <= sideBox.maxZ + 1.5;
+      const plateSetbackMm = isInsetDoor ? 37 + Math.round(other.depth) + 2 : 37;
+      const { ys } = computeSafeDoorHingeWorldYs(other);
+
+      ys.forEach((hingeWorldY, i) => {
         const localY = hingeWorldY - sideBox.minY;
-        if (localY < 24 || localY > faceH - 24) continue;
-        const px = Math.max(12, Math.round((frontEdgeX - 37) * 10) / 10);
+        if (localY < 24 || localY > faceH - 24) return;
+        const px = Math.max(12, Math.round((frontEdgeX - plateSetbackMm) * 10) / 10);
         holes.push(
           {
             id: `${part.id}_hplate_${other.id}_${i}_a`,
@@ -461,7 +596,7 @@ export function extractBoardDrillingMap(
             depthMm: 12,
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
-            label: `Prowadnik zawiasu S32 (37mm) #${i + 1}A`,
+            label: `Prowadnik zawiasu S32 (${plateSetbackMm}mm${isInsetDoor ? ' wpuszcz.' : ''}) #${i + 1}A`,
           },
           {
             id: `${part.id}_hplate_${other.id}_${i}_b`,
@@ -471,10 +606,10 @@ export function extractBoardDrillingMap(
             depthMm: 12,
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
-            label: `Prowadnik zawiasu S32 (37mm) #${i + 1}B`,
+            label: `Prowadnik zawiasu S32 (${plateSetbackMm}mm${isInsetDoor ? ' wpuszcz.' : ''}) #${i + 1}B`,
           }
         );
-      }
+      });
     }
 
     // 2. Matching System 32 Drawer Slide Rail Holes (37 mm from front + 32 mm multiples)
@@ -594,7 +729,9 @@ export function extractBoardDrillingMap(
       if (Math.abs(ob.maxY - deckBox.maxY) > 35 && Math.abs(ob.maxY - deckBox.minY) > 35) continue;
       const count = Math.max(2, Math.min(4, other.hingeCount ?? (other.width >= 800 ? 3 : 2)));
       const margin = Math.min(100, other.width * 0.2);
-      const py = Math.max(15, Math.round((frontEdgeY - 37) * 10) / 10);
+      const isInsetFlap = other.hardwareTag === 'door_inset' || ob.maxZ <= deckBox.maxZ + 1.5;
+      const flapSetbackMm = isInsetFlap ? 37 + Math.round(other.depth) + 2 : 37;
+      const py = Math.max(15, Math.round((frontEdgeY - flapSetbackMm) * 10) / 10);
       for (let i = 0; i < count; i++) {
         const frac = count === 1 ? 0.5 : i / (count - 1);
         const hingeWorldX = ob.minX + margin + frac * Math.max(40, other.width - margin * 2);
@@ -609,7 +746,7 @@ export function extractBoardDrillingMap(
             depthMm: 12,
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
-            label: `Prowadnik klapy S32 (37mm) #${i + 1}A`,
+            label: `Prowadnik klapy S32 (${flapSetbackMm}mm) #${i + 1}A`,
           },
           {
             id: `${part.id}_topplate_${other.id}_${i}_b`,
@@ -619,11 +756,17 @@ export function extractBoardDrillingMap(
             depthMm: 12,
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
-            label: `Prowadnik klapy S32 (37mm) #${i + 1}B`,
+            label: `Prowadnik klapy S32 (${flapSetbackMm}mm) #${i + 1}B`,
           }
         );
       }
     }
+  }
+
+  const hasFrontHoles = holes.some((h) => h.face === 'Lico');
+  const hasBackHoles = holes.some((h) => h.face === 'Tył/Wnętrze');
+  if (hasFrontHoles && hasBackHoles) {
+    warnings.push('Obróbka dwustronna CNC: formatka wymaga wierceń z obu stron (Lico + Tył/Wnętrze).');
   }
 
   return {
@@ -634,11 +777,13 @@ export function extractBoardDrillingMap(
     thinAxis,
     holes,
     cutouts: part.cutouts ?? [],
+    warnings: warnings.length > 0 ? warnings : undefined,
   };
 }
 
 /**
- * Computes full commercial carpentry quote (sheets + cutting + ABS edge banding + hardware BOM + labor + margin + VAT).
+ * Computes full commercial carpentry quote (sheets + linear timber/steel + cutting + ABS edge banding with waste +
+ * CNC machining services + differentiated hardware BOM + labor + margin + VAT).
  */
 export function computeCommercialQuote(
   project: FurnitureProject,
@@ -662,14 +807,26 @@ export function computeCommercialQuote(
   let flapLiftsCount = 0;
   let ballSlidePairs = 0;
   let undermountSlidePairs = 0;
+  let tandemboxSetsCount = 0;
   let handlesCount = 0;
   let tipOnCount = 0;
   let golaLinearMm = 0;
   let slidingDoorsCount = 0;
   let legsCount = 0;
+  let adjustableLegsCount = 0;
+  let wallHangerSingleCount = 0;
+  let mountingRailMm = 0;
   let timberConnectorsCount = 0;
   let appliancesCount = 0;
   let appliancesCostPln = 0;
+
+  // CNC & workshop machining counters
+  let cutoutsCount = 0;
+  let dadoGrooveMm = 0;
+  let ledGrooveMm = 0;
+  let cncDrilledBoardsCount = 0;
+  let miterJointsCount = 0;
+  const wallRailGroups = new Set<string>();
 
   for (const p of project.parts) {
     if (p.kind === 'appliance') {
@@ -681,11 +838,47 @@ export function computeCommercialQuote(
       timberConnectorsCount += 1;
       continue;
     }
+    if (p.hardwareTag === 'wall_hanger') {
+      wallHangerSingleCount += 1;
+      if (p.groupId && !wallRailGroups.has(p.groupId)) {
+        wallRailGroups.add(p.groupId);
+        // Add cabinet width for galvanized wall hanging rail
+        const grpParts = project.parts.filter((gp) => gp.groupId === p.groupId);
+        const minX = Math.min(...grpParts.map((gp) => gp.position[0] - gp.width / 2));
+        const maxX = Math.max(...grpParts.map((gp) => gp.position[0] + gp.width / 2));
+        mountingRailMm += Math.max(300, Math.round(maxX - minX));
+      }
+      continue;
+    }
+    if (p.hardwareTag === 'gola_profile') {
+      golaLinearMm += Math.max(p.width, p.height);
+      continue;
+    }
+    if (p.hardwareTag === 'tandembox_side') {
+      continue;
+    }
 
     const spec = cutSpecs.get(p.id);
-    if (spec && !isLinearStockPart(p)) {
+    if (spec && !isLinearStockPart(p) && !isCatalogHardwarePart(p)) {
       cuttingLinearM += (spec.sawLenMm + spec.sawWidMm) / 1000;
       edgeBandingLinearM += spec.edgeBandingLinearM;
+    }
+
+    // CNC machining meters & operations
+    if (p.cutouts && p.cutouts.length > 0) {
+      cutoutsCount += p.cutouts.length;
+    }
+    if (p.dadoGroove?.enabled && spec) {
+      dadoGrooveMm += Math.max(spec.sawLenMm, spec.sawWidMm);
+    }
+    if (p.ledGroove?.enabled && spec) {
+      ledGrooveMm += Math.max(spec.sawLenMm, spec.sawWidMm);
+    }
+    if (p.system32ShelfHoles || (p.kind === 'door' && p.hingeSide && p.hingeSide !== 'none')) {
+      cncDrilledBoardsCount += 1;
+    }
+    if (p.kind === 'countertop' && p.width > 3050) {
+      miterJointsCount += Math.floor(p.width / 3050);
     }
 
     if (p.kind === 'door') {
@@ -693,7 +886,13 @@ export function computeCommercialQuote(
       if (style === 'tip_on') {
         tipOnCount += 1;
       } else if (style === 'gola_j' && p.handleSide && p.handleSide !== 'none') {
-        golaLinearMm += p.handleSide === 'top' ? p.width : p.height;
+        // Count Gola only if no dedicated physical gola_profile bar exists in this cabinet group
+        const hasPhysicalGola =
+          Boolean(p.groupId) &&
+          project.parts.some((gp) => gp.groupId === p.groupId && gp.hardwareTag === 'gola_profile');
+        if (!hasPhysicalGola) {
+          golaLinearMm += p.handleSide === 'top' ? p.width : p.height;
+        }
       } else if (style === 'bar' && p.handleSide && p.handleSide !== 'none') {
         handlesCount += 1;
       }
@@ -708,33 +907,63 @@ export function computeCommercialQuote(
       }
     }
     if (p.drawerSlideType === 'ball_26mm') ballSlidePairs += 1;
-    else if (
-      p.drawerSlideType === 'undermount_blum' ||
-      p.drawerSlideType === 'tandembox_metabox'
-    ) {
-      undermountSlidePairs += 1;
-    }
+    else if (p.drawerSlideType === 'undermount_blum') undermountSlidePairs += 1;
+    else if (p.drawerSlideType === 'tandembox_metabox') tandemboxSetsCount += 1;
 
-    if (p.hardwareTag === 'leg') legsCount += 1;
+    if (p.hardwareTag === 'leg') {
+      if (/regulowan|kuchenn|h100|h150/i.test(p.name)) {
+        adjustableLegsCount += 1;
+      } else {
+        legsCount += 1;
+      }
+    }
   }
 
-  const drawerSlidePairs = ballSlidePairs + undermountSlidePairs;
+  const drawerSlidePairs = ballSlidePairs + undermountSlidePairs + tandemboxSetsCount;
+  const wallHangerPairs = Math.ceil(wallHangerSingleCount / 2);
+  const mountingRailLinearM = Math.round((mountingRailMm / 1000) * 100) / 100;
   const fastenersTotal = project.fasteners.length;
   const golaLinearM = Math.round((golaLinearMm / 1000) * 100) / 100;
+
+  const edgeBandingWastePct = Math.max(0, Math.min(40, settings.edgeBandingWastePct ?? 15));
+  const edgeBandingOrderLinearM =
+    Math.round(edgeBandingLinearM * (1 + edgeBandingWastePct / 100) * 100) / 100;
+
   const flapLiftPrice = settings.flapLiftPricePln ?? 145;
   const connectorPrice = settings.connectorPricePln ?? 9.5;
+  const slideBallPrice = settings.slideBallPricePln ?? 28;
+  const slideUndermountPrice = settings.slideUndermountPricePln ?? 160;
+  const slideTandemboxPrice = settings.slideTandemboxPricePln ?? 240;
+  const adjustableLegPrice = settings.adjustableLegPricePln ?? 4.5;
+  const wallHangerPairPrice = settings.wallHangerPairPricePln ?? 26;
+  const mountingRailPerMPrice = settings.mountingRailPerMPln ?? 22;
+
+  const dadoGrooveM = Math.round((dadoGrooveMm / 1000) * 100) / 100;
+  const ledGrooveM = Math.round((ledGrooveMm / 1000) * 100) / 100;
+  const cncMachiningCostPln = Math.round(
+    cutoutsCount * (settings.cutoutPricePln ?? 45) +
+      dadoGrooveM * (settings.dadoGroovePerMPln ?? 8) +
+      ledGrooveM * (settings.ledGroovePerMPln ?? 18) +
+      cncDrilledBoardsCount * (settings.cncDrillingPerBoardPln ?? 12) +
+      miterJointsCount * (settings.countertopMiterJointPricePln ?? 120)
+  );
 
   const cuttingCostPln = Math.round(cuttingLinearM * settings.cuttingPricePerMbPln);
-  const edgeBandingCostPln = Math.round(edgeBandingLinearM * settings.edgeBandingPricePerMbPln);
+  const edgeBandingCostPln = Math.round(edgeBandingOrderLinearM * settings.edgeBandingPricePerMbPln);
   const hardwareCostPln = Math.round(
     hingeCupsCount * settings.hingePricePln +
       flapLiftsCount * flapLiftPrice +
-      drawerSlidePairs * settings.slidePairPricePln +
+      ballSlidePairs * slideBallPrice +
+      undermountSlidePairs * slideUndermountPrice +
+      tandemboxSetsCount * slideTandemboxPrice +
       handlesCount * settings.handlePricePln +
       tipOnCount * 22 +
       golaLinearM * 68 +
       slidingDoorsCount * 145 +
       legsCount * settings.legPricePln +
+      adjustableLegsCount * adjustableLegPrice +
+      wallHangerPairs * wallHangerPairPrice +
+      mountingRailLinearM * mountingRailPerMPrice +
       timberConnectorsCount * connectorPrice +
       fastenersTotal * settings.fastenerPricePln +
       appliancesCostPln
@@ -745,6 +974,7 @@ export function computeCommercialQuote(
     linearProfilesCostPln +
     cuttingCostPln +
     edgeBandingCostPln +
+    cncMachiningCostPln +
     hardwareCostPln +
     laborCostPln;
   const marginPln = Math.round(subtotalPln * (settings.marginPercent / 100));
@@ -759,11 +989,15 @@ export function computeCommercialQuote(
       drawerSlidePairs,
       ballSlidePairs,
       undermountSlidePairs,
+      tandemboxSetsCount,
       handlesCount,
       tipOnCount,
       golaLinearM,
       slidingDoorsCount,
       legsCount,
+      adjustableLegsCount,
+      wallHangerPairs,
+      mountingRailLinearM,
       timberConnectorsCount,
       fastenersTotal,
       appliancesCount,
@@ -775,7 +1009,17 @@ export function computeCommercialQuote(
     cuttingLinearM: Math.round(cuttingLinearM * 10) / 10,
     cuttingCostPln,
     edgeBandingLinearM: Math.round(edgeBandingLinearM * 100) / 100,
+    edgeBandingOrderLinearM,
+    edgeBandingWastePct,
     edgeBandingCostPln,
+    cncMachining: {
+      cutoutsCount,
+      dadoGrooveM,
+      ledGrooveM,
+      cncDrilledBoardsCount,
+      miterJointsCount,
+    },
+    cncMachiningCostPln,
     hardwareCostPln,
     laborCostPln,
     subtotalPln,
@@ -1617,8 +1861,9 @@ export function printTechnicalDocumentation(params: {
       <tr><td>Materiał płytowy (arkusze 2D wg grubości, rzaz ${kerfMm} mm)</td><td>${nestingResults.reduce((s, n) => s + n.totalSheets, 0)} ark.</td><td class="num">${quote.sheetsCostPln} zł</td></tr>
       ${quote.linearBarsCount > 0 ? `<tr><td>Profile liniowe / sztangi 1D</td><td>${quote.linearBarsCount} sztang</td><td class="num">${quote.linearProfilesCostPln} zł</td></tr>` : ''}
       <tr><td>Usługa rozkroju na pile formatowej</td><td>${quote.cuttingLinearM} mb × ${quoteSettings.cuttingPricePerMbPln} zł</td><td class="num">${quote.cuttingCostPln} zł</td></tr>
-      <tr><td>Okleinowanie krawędzi ABS/PCV</td><td>${quote.edgeBandingLinearM} mb × ${quoteSettings.edgeBandingPricePerMbPln} zł</td><td class="num">${quote.edgeBandingCostPln} zł</td></tr>
-      <tr><td>Okucia i akcesoria meblowe</td><td>Zawiasy: ${quote.hardware.hingeCupsCount} · Prowadnice: ${quote.hardware.drawerSlidePairs} kpl${quote.hardware.flapLiftsCount > 0 ? ` · Podnośniki klap: ${quote.hardware.flapLiftsCount} kpl.` : ''} · Uchwyty: ${quote.hardware.handlesCount}${quote.hardware.tipOnCount > 0 ? ` · Tip-On: ${quote.hardware.tipOnCount} szt.` : ''}${quote.hardware.golaLinearM > 0 ? ` · Gola J: ${quote.hardware.golaLinearM} mb` : ''}${quote.hardware.slidingDoorsCount > 0 ? ` · System przesuwny: ${quote.hardware.slidingDoorsCount} skrz.` : ''} · Nóżki: ${quote.hardware.legsCount} · Wkręty: ${quote.hardware.fastenersTotal}</td><td class="num">${quote.hardwareCostPln} zł</td></tr>
+      <tr><td>Okleinowanie krawędzi ABS/PCV (+${quote.edgeBandingWastePct}% naddatku)</td><td>${quote.edgeBandingLinearM} mb netto (${quote.edgeBandingOrderLinearM} mb zam.) × ${quoteSettings.edgeBandingPricePerMbPln} zł</td><td class="num">${quote.edgeBandingCostPln} zł</td></tr>
+      ${quote.cncMachiningCostPln > 0 ? `<tr><td>Usługi obróbcze CNC (wycięcia, nuty, LED, wiercenia)</td><td>${quote.cncMachining.cutoutsCount} wyc. · ${quote.cncMachining.dadoGrooveM} mb nut · ${quote.cncMachining.ledGrooveM} mb LED · ${quote.cncMachining.cncDrilledBoardsCount} form. CNC${quote.cncMachining.miterJointsCount > 0 ? ` · ${quote.cncMachining.miterJointsCount} łącz. blatu` : ''}</td><td class="num">${quote.cncMachiningCostPln} zł</td></tr>` : ''}
+      <tr><td>Okucia i akcesoria meblowe</td><td>Zawiasy: ${quote.hardware.hingeCupsCount} · Prowadnice: ${quote.hardware.drawerSlidePairs} kpl${quote.hardware.tandemboxSetsCount > 0 ? ` (w tym Tandembox: ${quote.hardware.tandemboxSetsCount})` : ''}${quote.hardware.flapLiftsCount > 0 ? ` · Podnośniki klap: ${quote.hardware.flapLiftsCount} kpl.` : ''} · Uchwyty: ${quote.hardware.handlesCount}${quote.hardware.tipOnCount > 0 ? ` · Tip-On: ${quote.hardware.tipOnCount} szt.` : ''}${quote.hardware.golaLinearM > 0 ? ` · Gola: ${quote.hardware.golaLinearM} mb` : ''}${quote.hardware.wallHangerPairs > 0 ? ` · Zawieszki: ${quote.hardware.wallHangerPairs} par + ${quote.hardware.mountingRailLinearM} mb szyny` : ''}${quote.hardware.slidingDoorsCount > 0 ? ` · System przesuwny: ${quote.hardware.slidingDoorsCount} skrz.` : ''} · Nóżki: ${quote.hardware.legsCount + quote.hardware.adjustableLegsCount} · Wkręty: ${quote.hardware.fastenersTotal}</td><td class="num">${quote.hardwareCostPln} zł</td></tr>
       <tr><td>Robocizna i montaż warsztatowy</td><td>${quoteSettings.laborHours} h × ${quoteSettings.laborRatePln} zł/h</td><td class="num">${quote.laborCostPln} zł</td></tr>
       <tr><td>Marża pracowni (${quoteSettings.marginPercent}%)</td><td></td><td class="num">${quote.marginPln} zł</td></tr>
       <tr><td><strong>RAZEM NETTO</strong></td><td></td><td class="num"><strong>${quote.netTotalPln} zł</strong></td></tr>
@@ -1997,7 +2242,9 @@ export function printClientOfferPdf(params: {
   const marginMult = hideMargin ? 1 + quoteSettings.marginPercent / 100 : 1;
 
   const materialsNet = Math.round((quote.sheetsCostPln + quote.linearProfilesCostPln) * marginMult);
-  const processingNet = Math.round((quote.cuttingCostPln + quote.edgeBandingCostPln) * marginMult);
+  const processingNet = Math.round(
+    (quote.cuttingCostPln + quote.edgeBandingCostPln + quote.cncMachiningCostPln) * marginMult
+  );
   const hardwareNet = Math.round(quote.hardwareCostPln * marginMult);
   const laborNet = hideMargin
     ? Math.max(0, quote.netTotalPln - materialsNet - processingNet - hardwareNet)
@@ -2099,7 +2346,7 @@ export function printClientOfferPdf(params: {
       </tr>
       <tr>
         <td class="num">2</td>
-        <td><strong>Rozkrój formatowy, CNC i okleinowanie krawędzi</strong><div class="meta">Cięcie ${quote.cuttingLinearM.toFixed(1)} mb · Okleina ABS ${quote.edgeBandingLinearM.toFixed(1)} mb</div></td>
+        <td><strong>Rozkrój formatowy, CNC i okleinowanie krawędzi</strong><div class="meta">Cięcie ${quote.cuttingLinearM.toFixed(1)} mb · Okleina ABS ${quote.edgeBandingOrderLinearM.toFixed(1)} mb (z naddatkiem +${quote.edgeBandingWastePct}%)${quote.cncMachiningCostPln > 0 ? ` · Obróbki CNC (${quote.cncMachining.cutoutsCount} wyc., ${quote.cncMachining.cncDrilledBoardsCount} form.)` : ''}</div></td>
         <td class="num">${processingNet.toLocaleString('pl-PL')} zł</td>
       </tr>
       <tr>

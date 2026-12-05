@@ -61,6 +61,8 @@ import type { ContextMenuTarget } from './ContextMenu';
 
 export interface Viewport3DHandle {
   setCameraPreset: (preset: CameraPreset) => void;
+  orbitByAngles: (deltaAzimuthDeg: number, deltaPolarDeg: number) => void;
+  zoomByFactor: (factor: number) => void;
   captureSnapshot: (options?: { highRes?: boolean }) => string | null;
   focusAll: () => void;
   focusPart: (partId: string) => void;
@@ -1147,8 +1149,22 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       isSoftwareGl: boolean;
       clearPendingMeasure: () => void;
       requestRender: () => void;
-      startCameraTransition: (pos: THREE.Vector3, target: THREE.Vector3) => void;
+      startCameraTransition: (
+        pos: THREE.Vector3,
+        target: THREE.Vector3,
+        orthoHalfH?: number
+      ) => void;
+      orbitByAngles: (deltaAzimuthDeg: number, deltaPolarDeg: number) => void;
+      zoomByFactor: (factor: number) => void;
       setProjection: (mode: 'perspective' | 'orthographic') => void;
+      updateProjectCameraBounds: (box: THREE.Box3 | null) => void;
+      getFitDistanceForBox: (box: THREE.Box3) => {
+        center: THREE.Vector3;
+        size: THREE.Vector3;
+        radius: number;
+        fitDist: number;
+        orthoHalfH: number;
+      };
       setExplodedTarget: (v: number) => void;
       setOpenTarget: (v: number) => void;
       applyPartAnimations: () => void;
@@ -1167,39 +1183,44 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         } else {
           box.set(new THREE.Vector3(-0.6, 0, -0.4), new THREE.Vector3(0.6, 1.2, 0.4));
         }
-        const center = box.getCenter(new THREE.Vector3());
-        const size = box.getSize(new THREE.Vector3());
-        const radius = Math.max(0.85, size.length() * 0.55);
-        const dist = radius * 2.15;
+        const { center, fitDist, orthoHalfH } = rt.getFitDistanceForBox(box);
+        const dist = Math.max(rt.orbit.minDistance + 0.1, Math.min(rt.orbit.maxDistance * 0.92, fitDist));
 
         let pos: THREE.Vector3;
         switch (preset) {
           case 'front':
-            pos = new THREE.Vector3(center.x, center.y + 0.05, center.z + dist);
+            pos = new THREE.Vector3(center.x, center.y, center.z + dist);
             break;
           case 'back':
-            pos = new THREE.Vector3(center.x, center.y + 0.05, center.z - dist);
+            pos = new THREE.Vector3(center.x, center.y, center.z - dist);
             break;
           case 'left':
-            pos = new THREE.Vector3(center.x - dist, center.y + 0.05, center.z);
+            pos = new THREE.Vector3(center.x - dist, center.y, center.z);
             break;
           case 'right':
           case 'side':
-            pos = new THREE.Vector3(center.x + dist, center.y + 0.05, center.z);
+            pos = new THREE.Vector3(center.x + dist, center.y, center.z);
             break;
           case 'top':
-            pos = new THREE.Vector3(center.x, center.y + dist * 1.15, center.z + 0.08);
+            pos = new THREE.Vector3(center.x, center.y + dist * 1.05, center.z + Math.max(0.02, dist * 0.015));
+            break;
+          case 'bottom':
+            pos = new THREE.Vector3(center.x, center.y - dist * 0.96, center.z + Math.max(0.18, dist * 0.28));
             break;
           case 'iso':
-          default:
-            pos = new THREE.Vector3(
-              center.x + dist * 0.68,
-              center.y + dist * 0.44,
-              center.z + dist * 0.72
-            );
+          default: {
+            const isoVec = new THREE.Vector3(0.66, 0.44, 0.72).normalize();
+            pos = center.clone().addScaledVector(isoVec, dist);
             break;
+          }
         }
-        rt.startCameraTransition(pos, center);
+        rt.startCameraTransition(pos, center, orthoHalfH);
+      },
+      orbitByAngles(deltaAzimuthDeg: number, deltaPolarDeg: number) {
+        runtimeRef.current?.orbitByAngles(deltaAzimuthDeg, deltaPolarDeg);
+      },
+      zoomByFactor(factor: number) {
+        runtimeRef.current?.zoomByFactor(factor);
       },
       focusAll() {
         const rt = runtimeRef.current;
@@ -1211,16 +1232,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         } else {
           box.set(new THREE.Vector3(-0.6, 0, -0.4), new THREE.Vector3(0.6, 1.2, 0.4));
         }
-        const center = box.getCenter(new THREE.Vector3());
-        const size = box.getSize(new THREE.Vector3());
-        const dist = Math.max(1.8, size.length() * 1.2);
+        const { center, fitDist, orthoHalfH } = rt.getFitDistanceForBox(box);
+        const dist = Math.max(rt.orbit.minDistance + 0.1, Math.min(rt.orbit.maxDistance * 0.92, fitDist));
+        const isoVec = new THREE.Vector3(0.66, 0.42, 0.74).normalize();
         rt.startCameraTransition(
-          new THREE.Vector3(
-            center.x + dist * 0.68,
-            center.y + dist * 0.42,
-            center.z + dist * 0.74
-          ),
-          center
+          center.clone().addScaledVector(isoVec, dist),
+          center,
+          orthoHalfH
         );
       },
       focusPart(partId: string) {
@@ -1230,13 +1248,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         if (!node) return;
         node.updateWorldMatrix(true, true);
         const box = new THREE.Box3().setFromObject(node);
-        const center = box.getCenter(new THREE.Vector3());
-        const size = box.getSize(new THREE.Vector3());
-        const dist = Math.max(0.85, size.length() * 1.65);
+        const { center, fitDist, orthoHalfH } = rt.getFitDistanceForBox(box);
+        const dist = Math.max(rt.orbit.minDistance + 0.05, Math.min(rt.orbit.maxDistance * 0.9, fitDist * 0.92));
         const dir = rt.camera.position.clone().sub(rt.orbit.target);
-        if (dir.lengthSq() < 0.01) dir.set(0.68, 0.42, 0.74);
+        if (dir.lengthSq() < 0.01) dir.set(0.66, 0.42, 0.74);
         dir.normalize();
-        rt.startCameraTransition(center.clone().addScaledVector(dir, dist), center);
+        rt.startCameraTransition(center.clone().addScaledVector(dir, dist), center, orthoHalfH * 0.9);
       },
       captureSnapshot(options?: { highRes?: boolean }) {
         const rt = runtimeRef.current;
@@ -1369,8 +1386,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       orbit.enableDamping = !isSoftwareGl;
       orbit.dampingFactor = 0.08;
       orbit.rotateSpeed = isTouchDevice ? 0.82 : 1.0;
-      orbit.zoomSpeed = isTouchDevice ? 1.1 : 1.0;
-      orbit.panSpeed = isTouchDevice ? 0.85 : 1.0;
+      orbit.zoomSpeed = isTouchDevice ? 0.92 : 0.95;
+      orbit.panSpeed = isTouchDevice ? 0.72 : 0.9;
       orbit.touches = {
         ONE: THREE.TOUCH.ROTATE,
         TWO: THREE.TOUCH.DOLLY_PAN,
@@ -1380,9 +1397,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         MIDDLE: THREE.MOUSE.PAN,
         RIGHT: THREE.MOUSE.PAN,
       };
-      orbit.maxPolarAngle = Math.PI * 0.495;
-      orbit.minDistance = 0.5;
-      orbit.maxDistance = 12;
+      orbit.minPolarAngle = 0.03;
+      orbit.maxPolarAngle = Math.PI * 0.92;
+      orbit.minDistance = 0.35;
+      orbit.maxDistance = 6.2;
+      orbit.minZoom = 0.35;
+      orbit.maxZoom = 10;
       orbit.screenSpacePanning = true;
       orbit.update();
 
@@ -1579,8 +1599,157 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       let lastFrameTime = performance.now();
 
       let camAnimActive = false;
-      const camTargetPos = new THREE.Vector3();
-      const camTargetLook = new THREE.Vector3();
+      const camCurLook = new THREE.Vector3(0, 0.85, 0);
+      const camTargetLook = new THREE.Vector3(0, 0.85, 0);
+      let camCurRadius = 3.2;
+      let camTargetRadius = 3.2;
+      let camCurPhi = Math.PI * 0.36;
+      let camTargetPhi = Math.PI * 0.36;
+      let camCurTheta = 0.72;
+      let camTargetTheta = 0.72;
+      let camCurOrthoHalfH = initHalfH;
+      let camTargetOrthoHalfH = initHalfH;
+      let camHasOrthoTarget = false;
+      const _camSpherical = new THREE.Spherical();
+      const _camOffset = new THREE.Vector3();
+      const _clampTarget = new THREE.Vector3();
+      const _clampDelta = new THREE.Vector3();
+      let isClampingCamera = false;
+
+      // Dynamic project bounding box used to guarantee the model can NEVER be zoomed/panned off screen (PC & tablet)
+      const projectBounds = new THREE.Box3(
+        new THREE.Vector3(-0.6, 0, -0.4),
+        new THREE.Vector3(0.6, 1.2, 0.4)
+      );
+      const projectCenter = new THREE.Vector3(0, 0.6, 0);
+      let projectRadius = 0.9;
+
+      const getFitDistanceForBox = (box: THREE.Box3) => {
+        const safeBox = box.isEmpty()
+          ? new THREE.Box3(new THREE.Vector3(-0.6, 0, -0.4), new THREE.Vector3(0.6, 1.2, 0.4))
+          : box;
+        const center = safeBox.getCenter(new THREE.Vector3());
+        const size = safeBox.getSize(new THREE.Vector3());
+        const radius = Math.max(0.35, size.length() * 0.5);
+        const w = container.clientWidth || window.innerWidth || 1;
+        const h = container.clientHeight || window.innerHeight || 1;
+        const aspect = Math.max(0.35, w / Math.max(1, h));
+        const vFovRad = THREE.MathUtils.degToRad(perspCamera.fov);
+        const hFovRad = 2 * Math.atan(Math.tan(vFovRad * 0.5) * aspect);
+        const minHalfFov = Math.max(0.18, Math.min(vFovRad, hFovRad) * 0.5);
+        const fitDist = (radius / Math.sin(minHalfFov)) * 1.14;
+        const orthoHalfH = Math.max(
+          0.45,
+          Math.max(radius * 1.22, (radius * 1.22) / Math.min(1, aspect))
+        );
+        return { center, size, radius, fitDist, orthoHalfH };
+      };
+
+      const updateCameraLimits = () => {
+        const { fitDist, orthoHalfH } = getFitDistanceForBox(projectBounds);
+        orbit.minDistance = Math.max(0.22, Math.min(0.5, projectRadius * 0.32));
+        // Project ALWAYS occupies at least ~30% of the smallest viewport axis even at max zoom-out
+        orbit.maxDistance = Math.max(2.8, Math.min(14.5, fitDist * 2.1));
+
+        const curOrthoHalfH = Math.max(0.35, (orthoCamera.top - orthoCamera.bottom) * 0.5);
+        const maxAllowedOrthoHalfH = Math.max(1.8, orthoHalfH * 2.15);
+        orbit.minZoom = Math.max(0.22, Math.min(0.95, curOrthoHalfH / maxAllowedOrthoHalfH));
+        orbit.maxZoom = 10;
+
+        if (scene.fog instanceof THREE.Fog) {
+          scene.fog.near = Math.max(7.5, orbit.maxDistance * 1.45);
+          scene.fog.far = Math.max(22, orbit.maxDistance * 3.4);
+        }
+      };
+
+      const clampCameraToProjectBounds = () => {
+        if (isClampingCamera) return;
+        isClampingCamera = true;
+        try {
+          // Guard against degenerate NaN/Infinity touch gestures
+          if (
+            !Number.isFinite(orbit.target.x) ||
+            !Number.isFinite(orbit.target.y) ||
+            !Number.isFinite(orbit.target.z) ||
+            !Number.isFinite(camera.position.x) ||
+            !Number.isFinite(camera.position.y) ||
+            !Number.isFinite(camera.position.z)
+          ) {
+            const { center, fitDist } = getFitDistanceForBox(projectBounds);
+            orbit.target.copy(center);
+            camera.position.set(center.x + fitDist * 0.66, center.y + fitDist * 0.42, center.z + fitDist * 0.74);
+            camera.lookAt(orbit.target);
+            return;
+          }
+
+          // Tight pan boundary around project so the model can NEVER drift off-screen
+          const panMarginXZ = Math.max(0.38, projectRadius * 0.52);
+          const minX = projectBounds.min.x - panMarginXZ;
+          const maxX = projectBounds.max.x + panMarginXZ;
+          const minY = Math.max(0.0, projectBounds.min.y - 0.12);
+          const maxY = projectBounds.max.y + Math.max(0.28, projectRadius * 0.4);
+          const minZ = projectBounds.min.z - panMarginXZ;
+          const maxZ = projectBounds.max.z + panMarginXZ;
+
+          _clampTarget.set(
+            THREE.MathUtils.clamp(orbit.target.x, minX, maxX),
+            THREE.MathUtils.clamp(orbit.target.y, minY, maxY),
+            THREE.MathUtils.clamp(orbit.target.z, minZ, maxZ)
+          );
+          _clampDelta.subVectors(_clampTarget, orbit.target);
+          if (_clampDelta.lengthSq() > 1e-10) {
+            orbit.target.copy(_clampTarget);
+            camera.position.add(_clampDelta);
+            if (camAnimActive) {
+              camCurLook.add(_clampDelta);
+              camTargetLook.add(_clampDelta);
+            }
+          }
+
+          // Clamp radial distance strictly within [minDistance, maxDistance]
+          _camOffset.subVectors(camera.position, orbit.target);
+          const dist = _camOffset.length();
+          if (dist < 1e-4) {
+            _camOffset.set(0.66, 0.42, 0.74).normalize().multiplyScalar(orbit.minDistance + 0.5);
+            camera.position.copy(orbit.target).add(_camOffset);
+          } else if (dist > orbit.maxDistance) {
+            _camOffset.multiplyScalar(orbit.maxDistance / dist);
+            camera.position.copy(orbit.target).add(_camOffset);
+          } else if (dist < orbit.minDistance) {
+            _camOffset.multiplyScalar(orbit.minDistance / dist);
+            camera.position.copy(orbit.target).add(_camOffset);
+          }
+
+          // Clamp Orthographic zoom so ortho mode can never zoom the project into a microscopic dot
+          if (currentProjection === 'orthographic') {
+            const clampedZoom = THREE.MathUtils.clamp(
+              orthoCamera.zoom,
+              orbit.minZoom,
+              orbit.maxZoom
+            );
+            if (Math.abs(clampedZoom - orthoCamera.zoom) > 1e-5) {
+              orthoCamera.zoom = clampedZoom;
+              orthoCamera.updateProjectionMatrix();
+            }
+          }
+        } finally {
+          isClampingCamera = false;
+        }
+      };
+
+      const updateProjectCameraBounds = (box: THREE.Box3 | null) => {
+        if (!box || box.isEmpty()) {
+          projectBounds.set(new THREE.Vector3(-0.6, 0, -0.4), new THREE.Vector3(0.6, 1.2, 0.4));
+        } else {
+          projectBounds.copy(box);
+        }
+        projectBounds.getCenter(projectCenter);
+        const sz = projectBounds.getSize(_vec3A);
+        projectRadius = Math.max(0.42, sz.length() * 0.5);
+        updateCameraLimits();
+        clampCameraToProjectBounds();
+      };
+      updateCameraLimits();
 
       let explodedCurrent = propsRef.current.explodedAmount;
       let explodedTarget = propsRef.current.explodedAmount;
@@ -1684,25 +1853,79 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
           let needsMoreFrames = false;
 
-          // Smooth camera preset damping
+          // Smooth spherical camera orbit damping (glides cleanly around model, never clips through center!)
           if (camAnimActive) {
-            const lambda = 9;
-            camera.position.x = THREE.MathUtils.damp(camera.position.x, camTargetPos.x, lambda, dt);
-            camera.position.y = THREE.MathUtils.damp(camera.position.y, camTargetPos.y, lambda, dt);
-            camera.position.z = THREE.MathUtils.damp(camera.position.z, camTargetPos.z, lambda, dt);
-            orbit.target.x = THREE.MathUtils.damp(orbit.target.x, camTargetLook.x, lambda, dt);
-            orbit.target.y = THREE.MathUtils.damp(orbit.target.y, camTargetLook.y, lambda, dt);
-            orbit.target.z = THREE.MathUtils.damp(orbit.target.z, camTargetLook.z, lambda, dt);
+            const lambda = 11;
+            camCurLook.x = THREE.MathUtils.damp(camCurLook.x, camTargetLook.x, lambda, dt);
+            camCurLook.y = THREE.MathUtils.damp(camCurLook.y, camTargetLook.y, lambda, dt);
+            camCurLook.z = THREE.MathUtils.damp(camCurLook.z, camTargetLook.z, lambda, dt);
+            camCurRadius = THREE.MathUtils.damp(camCurRadius, camTargetRadius, lambda, dt);
+            camCurPhi = THREE.MathUtils.damp(camCurPhi, camTargetPhi, lambda, dt);
+            camCurTheta = THREE.MathUtils.damp(camCurTheta, camTargetTheta, lambda, dt);
 
-            if (
-              camera.position.distanceToSquared(camTargetPos) < 0.0002 &&
-              orbit.target.distanceToSquared(camTargetLook) < 0.0002
-            ) {
-              camera.position.copy(camTargetPos);
-              orbit.target.copy(camTargetLook);
+            let orthoDone = true;
+            if (currentProjection === 'orthographic' && camHasOrthoTarget) {
+              camCurOrthoHalfH = THREE.MathUtils.damp(camCurOrthoHalfH, camTargetOrthoHalfH, lambda, dt);
+              const w = container?.clientWidth || 1;
+              const h = container?.clientHeight || 1;
+              const aspect = w / Math.max(1, h);
+              orthoCamera.left = -camCurOrthoHalfH * aspect;
+              orthoCamera.right = camCurOrthoHalfH * aspect;
+              orthoCamera.top = camCurOrthoHalfH;
+              orthoCamera.bottom = -camCurOrthoHalfH;
+              orthoCamera.zoom = 1;
+              orthoCamera.updateProjectionMatrix();
+              orthoDone = Math.abs(camCurOrthoHalfH - camTargetOrthoHalfH) < 0.004;
+            }
+
+            const arrived =
+              camCurLook.distanceToSquared(camTargetLook) < 0.0001 &&
+              Math.abs(camCurRadius - camTargetRadius) < 0.003 &&
+              Math.abs(camCurPhi - camTargetPhi) < 0.002 &&
+              Math.abs(camCurTheta - camTargetTheta) < 0.002 &&
+              orthoDone;
+
+            if (arrived) {
+              camCurLook.copy(camTargetLook);
+              camCurRadius = camTargetRadius;
+              camCurPhi = camTargetPhi;
+              camCurTheta = camTargetTheta;
+              if (currentProjection === 'orthographic' && camHasOrthoTarget) {
+                const w = container?.clientWidth || 1;
+                const h = container?.clientHeight || 1;
+                const aspect = w / Math.max(1, h);
+                orthoCamera.left = -camTargetOrthoHalfH * aspect;
+                orthoCamera.right = camTargetOrthoHalfH * aspect;
+                orthoCamera.top = camTargetOrthoHalfH;
+                orthoCamera.bottom = -camTargetOrthoHalfH;
+                orthoCamera.zoom = 1;
+                orthoCamera.updateProjectionMatrix();
+                updateCameraLimits();
+              }
               camAnimActive = false;
+              camHasOrthoTarget = false;
             } else {
               needsMoreFrames = true;
+            }
+
+            _camSpherical.set(
+              THREE.MathUtils.clamp(camCurRadius, orbit.minDistance, orbit.maxDistance),
+              THREE.MathUtils.clamp(camCurPhi, orbit.minPolarAngle, orbit.maxPolarAngle),
+              camCurTheta
+            );
+            _camOffset.setFromSpherical(_camSpherical);
+            orbit.target.copy(camCurLook);
+            camera.position.copy(camCurLook).add(_camOffset);
+            camera.lookAt(orbit.target);
+            camera.updateMatrixWorld();
+
+            if (!camAnimActive) {
+              // Absorb final spherical pose cleanly into OrbitControls with zero residual damping drift
+              const prevDamp = orbit.enableDamping;
+              orbit.enableDamping = false;
+              orbit.update();
+              orbit.enableDamping = prevDamp;
+              clampCameraToProjectBounds();
             }
           }
 
@@ -1730,9 +1953,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             applyPartAnimations();
           }
 
-          const orbitMoved = orbit.update();
-          if ((orbitMoved && orbit.enableDamping) || orbit.autoRotate) {
-            needsMoreFrames = true;
+          if (!camAnimActive) {
+            const orbitMoved = orbit.update();
+            clampCameraToProjectBounds();
+            if ((orbitMoved && orbit.enableDamping) || orbit.autoRotate) {
+              needsMoreFrames = true;
+            }
           }
 
           renderer.render(scene, camera);
@@ -1750,19 +1976,156 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         });
       }
 
-      const startCameraTransition = (pos: THREE.Vector3, target: THREE.Vector3) => {
+      const startCameraTransition = (
+        pos: THREE.Vector3,
+        target: THREE.Vector3,
+        orthoHalfH?: number
+      ) => {
+        // Compute current spherical state if starting a fresh transition
+        if (!camAnimActive) {
+          camCurLook.copy(orbit.target);
+          _camOffset.subVectors(camera.position, orbit.target);
+          if (_camOffset.lengthSq() < 1e-6) _camOffset.set(0.66, 0.42, 0.74);
+          _camSpherical.setFromVector3(_camOffset);
+          camCurRadius = _camSpherical.radius;
+          camCurPhi = _camSpherical.phi;
+          camCurTheta = _camSpherical.theta;
+          camCurOrthoHalfH =
+            ((orthoCamera.top - orthoCamera.bottom) * 0.5) / Math.max(0.1, orthoCamera.zoom);
+        }
+
+        // Compute target spherical state with shortest-path azimuth wrapping
+        camTargetLook.copy(target);
+        _camOffset.subVectors(pos, target);
+        if (_camOffset.lengthSq() < 1e-6) _camOffset.set(0.66, 0.42, 0.74);
+        _camSpherical.setFromVector3(_camOffset);
+        camTargetRadius = THREE.MathUtils.clamp(
+          _camSpherical.radius,
+          orbit.minDistance,
+          orbit.maxDistance
+        );
+        camTargetPhi = THREE.MathUtils.clamp(
+          _camSpherical.phi,
+          orbit.minPolarAngle,
+          orbit.maxPolarAngle
+        );
+
+        let dTheta = _camSpherical.theta - camCurTheta;
+        while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+        while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+        camTargetTheta = camCurTheta + dTheta;
+
+        camHasOrthoTarget =
+          currentProjection === 'orthographic' && typeof orthoHalfH === 'number' && orthoHalfH > 0.1;
+        if (camHasOrthoTarget && orthoHalfH) {
+          camTargetOrthoHalfH = orthoHalfH;
+        }
+
         if (isSoftwareGl) {
-          camera.position.copy(pos);
-          orbit.target.copy(target);
+          _camSpherical.set(camTargetRadius, camTargetPhi, camTargetTheta);
+          _camOffset.setFromSpherical(_camSpherical);
+          orbit.target.copy(camTargetLook);
+          camera.position.copy(camTargetLook).add(_camOffset);
+          if (camHasOrthoTarget && orthoHalfH) {
+            const w = container.clientWidth || 1;
+            const h = container.clientHeight || 1;
+            const aspect = w / Math.max(1, h);
+            orthoCamera.left = -orthoHalfH * aspect;
+            orthoCamera.right = orthoHalfH * aspect;
+            orthoCamera.top = orthoHalfH;
+            orthoCamera.bottom = -orthoHalfH;
+            orthoCamera.zoom = 1;
+            orthoCamera.updateProjectionMatrix();
+            updateCameraLimits();
+          }
           camAnimActive = false;
+          camHasOrthoTarget = false;
           orbit.update();
+          clampCameraToProjectBounds();
           requestRender();
         } else {
-          camTargetPos.copy(pos);
-          camTargetLook.copy(target);
           camAnimActive = true;
           requestRender();
         }
+      };
+
+      const orbitByAngles = (deltaAzimuthDeg: number, deltaPolarDeg: number) => {
+        if (!camAnimActive) {
+          camCurLook.copy(orbit.target);
+          camTargetLook.copy(orbit.target);
+          _camOffset.subVectors(camera.position, orbit.target);
+          if (_camOffset.lengthSq() < 1e-6) _camOffset.set(0.66, 0.42, 0.74);
+          _camSpherical.setFromVector3(_camOffset);
+          camCurRadius = THREE.MathUtils.clamp(_camSpherical.radius, orbit.minDistance, orbit.maxDistance);
+          camTargetRadius = camCurRadius;
+          camCurPhi = THREE.MathUtils.clamp(_camSpherical.phi, orbit.minPolarAngle, orbit.maxPolarAngle);
+          camTargetPhi = camCurPhi;
+          camCurTheta = _camSpherical.theta;
+          camTargetTheta = camCurTheta;
+          camHasOrthoTarget = false;
+        }
+
+        camTargetTheta += THREE.MathUtils.degToRad(deltaAzimuthDeg);
+        camTargetPhi = THREE.MathUtils.clamp(
+          camTargetPhi + THREE.MathUtils.degToRad(deltaPolarDeg),
+          orbit.minPolarAngle + 0.02,
+          orbit.maxPolarAngle - 0.02
+        );
+        camTargetRadius = THREE.MathUtils.clamp(camTargetRadius, orbit.minDistance, orbit.maxDistance);
+
+        if (isSoftwareGl) {
+          _camSpherical.set(camTargetRadius, camTargetPhi, camTargetTheta);
+          _camOffset.setFromSpherical(_camSpherical);
+          orbit.target.copy(camTargetLook);
+          camera.position.copy(camTargetLook).add(_camOffset);
+          camera.lookAt(orbit.target);
+          camAnimActive = false;
+          orbit.update();
+          clampCameraToProjectBounds();
+          requestRender();
+        } else {
+          camAnimActive = true;
+          requestRender();
+        }
+      };
+
+      const zoomByFactor = (factor: number) => {
+        if (currentProjection === 'orthographic') {
+          const nextZoom = THREE.MathUtils.clamp(
+            orthoCamera.zoom / Math.max(0.2, factor),
+            orbit.minZoom,
+            orbit.maxZoom
+          );
+          orthoCamera.zoom = nextZoom;
+          orthoCamera.updateProjectionMatrix();
+          clampCameraToProjectBounds();
+          requestRender();
+          return;
+        }
+        const baseLook = camAnimActive ? camTargetLook.clone() : orbit.target.clone();
+        let baseRadius: number;
+        let basePhi: number;
+        let baseTheta: number;
+        if (camAnimActive) {
+          baseRadius = camTargetRadius;
+          basePhi = camTargetPhi;
+          baseTheta = camTargetTheta;
+        } else {
+          _camOffset.subVectors(camera.position, orbit.target);
+          if (_camOffset.lengthSq() < 1e-6) _camOffset.set(0.66, 0.42, 0.74);
+          _camSpherical.setFromVector3(_camOffset);
+          baseRadius = _camSpherical.radius;
+          basePhi = _camSpherical.phi;
+          baseTheta = _camSpherical.theta;
+        }
+        const nextRadius = THREE.MathUtils.clamp(
+          baseRadius * factor,
+          orbit.minDistance,
+          orbit.maxDistance
+        );
+        _camSpherical.set(nextRadius, basePhi, baseTheta);
+        const nextPos = baseLook.clone().add(_camOffset.setFromSpherical(_camSpherical));
+        startCameraTransition(nextPos, baseLook);
       };
 
       const setProjection = (mode: 'perspective' | 'orthographic') => {
@@ -1805,12 +2168,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
         currentProjection = mode;
         camAnimActive = false;
+        camHasOrthoTarget = false;
         (orbit as unknown as { object: THREE.Camera }).object = camera;
         transform.camera = camera;
         if (runtimeRef.current) {
           runtimeRef.current.camera = camera;
         }
+        updateCameraLimits();
         orbit.update();
+        clampCameraToProjectBounds();
         requestRender();
       };
 
@@ -2150,7 +2516,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         clearPendingMeasure,
         requestRender,
         startCameraTransition,
+        orbitByAngles,
+        zoomByFactor,
         setProjection,
+        updateProjectCameraBounds,
+        getFitDistanceForBox,
         setExplodedTarget,
         setOpenTarget,
         applyPartAnimations,
@@ -2160,8 +2530,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       // Cancel camera animation when user manually interacts
       orbit.addEventListener('start', () => {
         camAnimActive = false;
+        camHasOrthoTarget = false;
       });
       orbit.addEventListener('change', () => {
+        if (!camAnimActive) {
+          clampCameraToProjectBounds();
+        }
         requestRender();
       });
 
@@ -3650,6 +4024,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         orthoCamera.left = -halfH * aspect;
         orthoCamera.right = halfH * aspect;
         orthoCamera.updateProjectionMatrix();
+        updateCameraLimits();
+        clampCameraToProjectBounds();
         renderer.setSize(w, h, false);
         requestRender();
       });
@@ -4361,6 +4737,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.keyLight.shadow.camera.bottom = -halfExtent;
         rt.keyLight.shadow.camera.far = Math.max(14, halfExtent * 8);
         rt.keyLight.shadow.camera.updateProjectionMatrix();
+        rt.updateProjectCameraBounds(bounds);
+      } else {
+        rt.updateProjectCameraBounds(null);
       }
 
       // Rebuild 3D Clearance Dimension Guides ("Prześwity w świetle") & Assembly Joint Contact Pins

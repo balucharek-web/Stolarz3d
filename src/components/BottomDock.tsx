@@ -114,6 +114,7 @@ interface BottomDockProps {
   lighting: StudioLighting;
   onCycleLighting: () => void;
   onCameraPreset: (preset: CameraPreset) => void;
+  onFocusAll?: () => void;
   onAutoFasteners: () => void;
   canUndo: boolean;
   canRedo: boolean;
@@ -250,6 +251,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   lighting,
   onCycleLighting,
   onCameraPreset,
+  onFocusAll,
   onAutoFasteners,
   canUndo,
   canRedo,
@@ -1334,14 +1336,17 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       )}
                     </div>
 
-                    {/* Camera Presets */}
+                    {/* Camera Presets (all 6 sides + 3D + Focus) */}
                     <div className="grid grid-cols-4 gap-1.5 pt-3 border-t border-white/[0.08]">
                       {(
                         [
                           { id: 'iso', label: '3D' },
                           { id: 'front', label: 'Przód' },
-                          { id: 'side', label: 'Bok' },
+                          { id: 'back', label: 'Tył' },
                           { id: 'top', label: 'Góra' },
+                          { id: 'left', label: 'Lewy' },
+                          { id: 'right', label: 'Prawy' },
+                          { id: 'bottom', label: 'Dół' },
                         ] as const
                       ).map((cam) => (
                         <button
@@ -1356,6 +1361,17 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           {cam.label}
                         </button>
                       ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onFocusAll) onFocusAll();
+                          else onCameraPreset('iso');
+                          setMobileMenuOpen(false);
+                        }}
+                        className="min-h-[44px] rounded-xl border border-amber-500/35 bg-amber-500/12 text-xs font-semibold text-amber-200 active:bg-amber-500/25"
+                      >
+                        Centruj
+                      </button>
                     </div>
 
                     {/* Visual Toggles */}
