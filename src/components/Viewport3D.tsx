@@ -63,6 +63,7 @@ import {
   type CabinetHardwareRuntime,
 } from '../engine/hardware3D';
 import type { ContextMenuTarget } from './ContextMenu';
+import type { StructuralMarkerBox } from '../engine/autoConstructor';
 
 export interface Viewport3DHandle {
   setCameraPreset: (preset: CameraPreset) => void;
@@ -71,6 +72,7 @@ export interface Viewport3DHandle {
   captureSnapshot: (options?: { highRes?: boolean }) => string | null;
   focusAll: () => void;
   focusPart: (partId: string) => void;
+  focusPoint: (pointMm: [number, number, number], spanMm?: number) => void;
 }
 
 interface Viewport3DProps {
@@ -179,6 +181,9 @@ interface Viewport3DProps {
   ) => void;
   onCloseRegionPoly?: () => void;
   onPickRegionExistingPart?: (partId: string) => void;
+  autoConstructorOverlay?: boolean;
+  autoConstructorMarkers?: StructuralMarkerBox[];
+  previewAutoFixParts?: Omit<FurniturePart, 'id'>[];
 }
 
 const _vec3A = new THREE.Vector3();
@@ -1236,6 +1241,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       p2pLiveRoot: THREE.Group;
       regionLiveRoot: THREE.Group;
       sectionFrameRoot: THREE.Group;
+      autoConstructorRoot: THREE.Group;
       clipPlane: THREE.Plane;
       partNodes: Map<string, THREE.Group>;
       partBasePos: Map<string, THREE.Vector3>;
@@ -1376,6 +1382,26 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         dir.normalize();
         rt.startCameraTransition(center.clone().addScaledVector(dir, dist), center, orthoHalfH * 0.9);
       },
+      focusPoint(pointMm: [number, number, number], spanMm = 700) {
+        const rt = runtimeRef.current;
+        if (!rt) return;
+        const center = new THREE.Vector3(
+          pointMm[0] * MM_TO_M,
+          pointMm[1] * MM_TO_M,
+          pointMm[2] * MM_TO_M
+        );
+        const half = Math.max(0.25, (spanMm * MM_TO_M) / 2);
+        const box = new THREE.Box3(
+          new THREE.Vector3(center.x - half, center.y - half, center.z - half),
+          new THREE.Vector3(center.x + half, center.y + half, center.z + half)
+        );
+        const { fitDist, orthoHalfH } = rt.getFitDistanceForBox(box);
+        const dist = Math.max(rt.orbit.minDistance + 0.08, Math.min(rt.orbit.maxDistance * 0.9, fitDist * 1.15));
+        const dir = rt.camera.position.clone().sub(rt.orbit.target);
+        if (dir.lengthSq() < 0.01) dir.set(0.66, 0.42, 0.74);
+        dir.normalize();
+        rt.startCameraTransition(center.clone().addScaledVector(dir, dist), center, orthoHalfH * 1.05);
+      },
       captureSnapshot(options?: { highRes?: boolean }) {
         const rt = runtimeRef.current;
         if (!rt) return null;
@@ -1390,6 +1416,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const prevP2PVis = rt.p2pLiveRoot.visible;
         const prevRegionVis = rt.regionLiveRoot.visible;
         const prevSectionFrameVis = rt.sectionFrameRoot.visible;
+        const prevAutoConVis = rt.autoConstructorRoot.visible;
         if (helper) helper.visible = false;
         rt.screwPreview.visible = false;
         rt.guidesRoot.visible = false;
@@ -1399,6 +1426,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.p2pLiveRoot.visible = false;
         rt.regionLiveRoot.visible = false;
         rt.sectionFrameRoot.visible = false;
+        rt.autoConstructorRoot.visible = false;
 
         let dataUrl: string | null = null;
         if (options?.highRes) {
@@ -1457,6 +1485,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.p2pLiveRoot.visible = prevP2PVis;
         rt.regionLiveRoot.visible = prevRegionVis;
         rt.sectionFrameRoot.visible = prevSectionFrameVis;
+        rt.autoConstructorRoot.visible = prevAutoConVis;
         rt.requestRender();
         return dataUrl;
       },
@@ -1690,6 +1719,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       const sectionFrameRoot = new THREE.Group();
       scene.add(sectionFrameRoot);
+
+      const autoConstructorRoot = new THREE.Group();
+      scene.add(autoConstructorRoot);
 
       const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
       const sectionHatchTex = createSectionHatchTexture();
@@ -2731,6 +2763,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         p2pLiveRoot,
         regionLiveRoot,
         sectionFrameRoot,
+        autoConstructorRoot,
         clipPlane,
         partNodes,
         partBasePos,
@@ -4319,6 +4352,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         disposeObjectTree(p2pLiveRoot);
         disposeObjectTree(regionLiveRoot);
         disposeObjectTree(sectionFrameRoot);
+        disposeObjectTree(autoConstructorRoot);
         materials.dispose();
         floorGeo.dispose();
         floorMat.dispose();
@@ -5586,6 +5620,111 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       props.regionPolyPoints,
       props.regionPolyNormals,
       props.regionSelection,
+    ]);
+
+    // Sync Live 3D Auto-Konstruktor Diagnostic Markers & Translucent Emerald Fix Ghost Previews
+    useEffect(() => {
+      const rt = runtimeRef.current;
+      if (!rt) return;
+      disposeObjectTree(rt.autoConstructorRoot);
+      rt.autoConstructorRoot.clear();
+
+      const showMarkers =
+        Boolean(props.autoConstructorOverlay) &&
+        !props.presentationMode &&
+        props.explodedAmount < 0.01;
+      const markers = props.autoConstructorMarkers ?? [];
+      const ghostParts = props.previewAutoFixParts ?? [];
+
+      if (showMarkers && markers.length > 0) {
+        const palette: Record<StructuralMarkerBox['color'], { fill: string; edge: string }> = {
+          red: { fill: '#EF4444', edge: '#F87171' },
+          amber: { fill: '#F59E0B', edge: '#FBBF24' },
+          emerald: { fill: '#10B981', edge: '#34D399' },
+        };
+        for (const m of markers) {
+          const sx = Math.max(0.02, (m.maxX - m.minX) * MM_TO_M);
+          const sy = Math.max(0.02, (m.maxY - m.minY) * MM_TO_M);
+          const sz = Math.max(0.02, (m.maxZ - m.minZ) * MM_TO_M);
+          const cx = ((m.minX + m.maxX) / 2) * MM_TO_M;
+          const cy = ((m.minY + m.maxY) / 2) * MM_TO_M;
+          const cz = ((m.minZ + m.maxZ) / 2) * MM_TO_M;
+          const col = palette[m.color];
+
+          const boxGeo = new THREE.BoxGeometry(sx, sy, sz);
+          const fillMat = new THREE.MeshBasicMaterial({
+            color: col.fill,
+            transparent: true,
+            opacity: 0.12,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -1,
+          });
+          const fillMesh = new THREE.Mesh(boxGeo, fillMat);
+          fillMesh.position.set(cx, cy, cz);
+          fillMesh.renderOrder = 992;
+          fillMesh.userData.disposeMaterial = true;
+          rt.autoConstructorRoot.add(fillMesh);
+
+          const edgeGeo = new THREE.EdgesGeometry(boxGeo);
+          const edgeMat = new THREE.LineBasicMaterial({
+            color: col.edge,
+            transparent: true,
+            opacity: 0.9,
+          });
+          const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
+          edgeLines.position.set(cx, cy, cz);
+          edgeLines.renderOrder = 993;
+          edgeLines.userData.disposeMaterial = true;
+          rt.autoConstructorRoot.add(edgeLines);
+        }
+      }
+
+      if (!props.presentationMode && ghostParts.length > 0) {
+        for (const spec of ghostParts) {
+          const tempPart: FurniturePart = { ...spec, id: '__ac_ghost__' };
+          const geo = buildPartGeometry(tempPart);
+          const mat = new THREE.MeshBasicMaterial({
+            color: '#10B981',
+            transparent: true,
+            opacity: 0.38,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+          });
+          const mesh = new THREE.Mesh(geo, mat);
+          mesh.position.set(
+            spec.position[0] * MM_TO_M,
+            spec.position[1] * MM_TO_M,
+            spec.position[2] * MM_TO_M
+          );
+          mesh.quaternion.copy(getPartQuaternion(tempPart));
+          mesh.renderOrder = 994;
+          mesh.userData.disposeMaterial = true;
+          rt.autoConstructorRoot.add(mesh);
+
+          const edgeGeo = new THREE.EdgesGeometry(geo);
+          const edgeMat = new THREE.LineBasicMaterial({
+            color: '#34D399',
+            transparent: true,
+            opacity: 0.98,
+          });
+          const edges = new THREE.LineSegments(edgeGeo, edgeMat);
+          edges.position.copy(mesh.position);
+          edges.quaternion.copy(mesh.quaternion);
+          edges.renderOrder = 995;
+          edges.userData.disposeMaterial = true;
+          rt.autoConstructorRoot.add(edges);
+        }
+      }
+
+      rt.requestRender();
+    }, [
+      props.autoConstructorOverlay,
+      props.autoConstructorMarkers,
+      props.previewAutoFixParts,
+      props.presentationMode,
+      props.explodedAmount,
     ]);
 
     // Sync Live 3D Section Plane clipping (X / Y / Z) across parts & room meshes + visual cutting frame

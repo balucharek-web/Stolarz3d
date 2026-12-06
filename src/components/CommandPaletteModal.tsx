@@ -228,10 +228,12 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               group: 'Projekt i wycena' as const,
               label:
                 diagnosticsCount > 0
-                  ? `Diagnostyka projektu (${diagnosticsCount} uwag)`
-                  : 'Diagnostyka projektu (kolizje i statyka)',
-              subtitle: 'Lista kolizji, ugięć Eurokod 5, błędów wkrętów i pomieszczenia',
-              keywords: 'diagnostyka błędy kolizje statyka eurokod audyt sprawdź problemy',
+                  ? `Auto-Konstruktor i diagnostyka (${diagnosticsCount} uwag)`
+                  : 'Auto-Konstruktor i diagnostyka projektu',
+              subtitle:
+                'Audyt konstrukcji (buda, wiata, wiatrołap), narożniki L, miecze, Eurokod 5 i kolizje',
+              keywords:
+                'auto konstruktor buda wiata wiatrołap narożnik miecze zastrzały nadproże legary kolizje diagnostyka błędy statyka eurokod wkręty audyt sprawdź',
               icon: AlertTriangle,
               accent: diagnosticsCount > 0,
               run: onOpenDiagnostics,

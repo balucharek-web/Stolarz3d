@@ -23,6 +23,7 @@ import {
   Scissors,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Undo2,
   X,
@@ -76,6 +77,8 @@ import {
   SCREW_MAP,
   ScrewType,
   SectionPlaneState,
+  SNOW_ZONE_LOAD_KN_M2,
+  type SnowLoadZone,
   StandaloneRoofConfig,
   StudioLighting,
   syncCatalogMaterials,
@@ -208,7 +211,15 @@ import {
 } from './components/CloudAccountModal';
 import { Plan2DOverlay } from './components/Plan2DOverlay';
 import { TimberStructureModal } from './components/TimberStructureModal';
-import { DiagnosticsModal } from './components/DiagnosticsModal';
+import {
+  DiagnosticsModal,
+  type DiagnosticCategory,
+} from './components/DiagnosticsModal';
+import {
+  runAutoConstructorAudit,
+  type StructuralAuditIssue,
+  type StructureProfile,
+} from './engine/autoConstructor';
 import { ClientShareViewer } from './components/ClientShareViewer';
 import {
   Region3DActionPanel,
@@ -436,6 +447,15 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean>(false);
+  const [diagnosticsInitialTab, setDiagnosticsInitialTab] =
+    useState<DiagnosticCategory>('all');
+  const [structureProfile, setStructureProfile] =
+    useState<StructureProfile>('auto');
+  const [snowZone, setSnowZone] = useState<SnowLoadZone>(3);
+  const [autoConstructorOverlay, setAutoConstructorOverlay] =
+    useState<boolean>(false);
+  const [previewingConstructorIssue, setPreviewingConstructorIssue] =
+    useState<StructuralAuditIssue | null>(null);
   const [createMenuOpen, setCreateMenuOpen] = useState<boolean>(false);
   const createMenuRef = useRef<HTMLDivElement | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState<boolean>(false);
@@ -4470,6 +4490,11 @@ export default function App() {
           setIsClientPreviewFromEditor(false);
           return;
         }
+        if (previewingConstructorIssue) {
+          setPreviewingConstructorIssue(null);
+          showToast('Zamknięto podgląd poprawki Auto-Konstruktora');
+          return;
+        }
         if (diagnosticsOpen) {
           setDiagnosticsOpen(false);
           return;
@@ -4703,6 +4728,7 @@ export default function App() {
     viewMode,
     commandPaletteOpen,
     diagnosticsOpen,
+    previewingConstructorIssue,
     cloudModalOpen,
     shortcutsOpen,
     roomModalOpen,
@@ -4954,11 +4980,11 @@ export default function App() {
     () =>
       analyzeTimberMemberDeflection(
         project.parts,
-        1.2,
+        SNOW_ZONE_LOAD_KN_M2[snowZone],
         project.timberConfigs,
         project.roofConfigs
       ),
-    [project.parts, project.timberConfigs, project.roofConfigs]
+    [project.parts, snowZone, project.timberConfigs, project.roofConfigs]
   );
 
   const criticalSagCount = useMemo(() => {
@@ -4997,8 +5023,165 @@ export default function App() {
     [project.parts]
   );
 
+  const autoConstructorAudit = useMemo(
+    () =>
+      runAutoConstructorAudit({
+        parts: project.parts,
+        fastenersCount: project.fasteners.length,
+        requestedProfile: structureProfile,
+        snowZone,
+        cabinetConfigs: project.cabinetConfigs,
+        timberConfigs: project.timberConfigs,
+        roofConfigs: project.roofConfigs,
+      }),
+    [
+      project.parts,
+      project.fasteners.length,
+      structureProfile,
+      snowZone,
+      project.cabinetConfigs,
+      project.timberConfigs,
+      project.roofConfigs,
+    ]
+  );
+
+  const autoConstructorIssueCount =
+    autoConstructorAudit.criticalCount + autoConstructorAudit.warningCount;
+
+  const autoConstructorMarkers = useMemo(() => {
+    if (previewingConstructorIssue?.markerBox) {
+      return [previewingConstructorIssue.markerBox];
+    }
+    return autoConstructorAudit.issues
+      .map((i) => i.markerBox)
+      .filter((b): b is NonNullable<typeof b> => Boolean(b));
+  }, [autoConstructorAudit.issues, previewingConstructorIssue]);
+
+  const previewAutoFixParts = useMemo(
+    () =>
+      previewingConstructorIssue?.fix?.kind === 'add_parts'
+        ? previewingConstructorIssue.fix.parts
+        : [],
+    [previewingConstructorIssue]
+  );
+
+  const handleApplyConstructorFix = useCallback(
+    (issue: StructuralAuditIssue) => {
+      const fix = issue.fix;
+      if (!fix) return;
+      if (fix.kind === 'add_parts') {
+        const now = Date.now();
+        const created: FurniturePart[] = fix.parts.map((spec, idx) => ({
+          ...spec,
+          id: `ac_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        }));
+        commitProject((prev) => ({
+          ...prev,
+          parts: [...prev.parts, ...created],
+        }));
+        if (created.length > 0) {
+          setSelectedPartId(created[0].id);
+          setSelectedPartIds(created.map((p) => p.id));
+          setSelectedFastenerId(null);
+        }
+        setPreviewingConstructorIssue(null);
+        showToast(`Auto-Konstruktor: ${fix.label} (${created.length} elem.)`);
+      } else if (fix.kind === 'move_parts') {
+        const moveMap = new Map(fix.updates.map((u) => [u.partId, u.position]));
+        commitProject((prev) => ({
+          ...prev,
+          parts: prev.parts.map((p) => {
+            const nextPos = moveMap.get(p.id);
+            return nextPos ? { ...p, position: nextPos } : p;
+          }),
+        }));
+        setPreviewingConstructorIssue(null);
+        showToast(`Auto-Konstruktor: ${fix.label}`);
+      }
+    },
+    [commitProject, showToast]
+  );
+
+  const handleApplyAllConstructorFixes = useCallback(() => {
+    const fixable = autoConstructorAudit.issues.filter((i) => Boolean(i.fix));
+    if (fixable.length === 0) return;
+
+    const now = Date.now();
+    const moveMap = new Map<string, [number, number, number]>();
+    const addedParts: FurniturePart[] = [];
+    const addedBoxes: ReturnType<typeof getPartWorldBox>[] = [];
+
+    for (const issue of fixable) {
+      const fix = issue.fix!;
+      if (fix.kind === 'move_parts') {
+        for (const u of fix.updates) {
+          if (!moveMap.has(u.partId)) moveMap.set(u.partId, u.position);
+        }
+      } else if (fix.kind === 'add_parts') {
+        for (const spec of fix.parts) {
+          const candidate: FurniturePart = {
+            ...spec,
+            id: `ac_${now}_${addedParts.length}_${Math.random().toString(36).slice(2, 6)}`,
+          };
+          const box = getPartWorldBox(candidate);
+          // Prevent overlapping between two auto-generated additions (e.g., adjacent corner backers)
+          const overlapsAdded = addedBoxes.some(
+            (b) =>
+              Math.min(b.maxX, box.maxX) - Math.max(b.minX, box.minX) > 4 &&
+              Math.min(b.maxY, box.maxY) - Math.max(b.minY, box.minY) > 4 &&
+              Math.min(b.maxZ, box.maxZ) - Math.max(b.minZ, box.minZ) > 4
+          );
+          if (!overlapsAdded) {
+            addedParts.push(candidate);
+            addedBoxes.push(box);
+          }
+        }
+      }
+    }
+
+    if (addedParts.length === 0 && moveMap.size === 0) return;
+
+    commitProject((prev) => ({
+      ...prev,
+      parts: [
+        ...prev.parts.map((p) => {
+          const nextPos = moveMap.get(p.id);
+          return nextPos ? { ...p, position: nextPos } : p;
+        }),
+        ...addedParts,
+      ],
+    }));
+    if (addedParts.length > 0) {
+      setSelectedPartId(addedParts[0].id);
+      setSelectedPartIds(addedParts.map((p) => p.id));
+    }
+    setPreviewingConstructorIssue(null);
+    showToast(
+      `Auto-Konstruktor naprawił projekt: +${addedParts.length} elem.${
+        moveMap.size > 0 ? `, przesunięto ${moveMap.size}` : ''
+      }`
+    );
+  }, [autoConstructorAudit.issues, commitProject, showToast]);
+
+  const handlePreviewConstructorFix = useCallback(
+    (issue: StructuralAuditIssue) => {
+      setPreviewingConstructorIssue(issue);
+      setAutoConstructorOverlay(true);
+      if (issue.focusPointMm) {
+        viewportRef.current?.focusPoint(issue.focusPointMm, 850);
+      } else if (issue.partId) {
+        viewportRef.current?.focusPart(issue.partId);
+      }
+      showToast(
+        'Podgląd 3D poprawki (zielony szkic) — zatwierdź na górnym pasku lub Esc'
+      );
+    },
+    [showToast]
+  );
+
   const totalDiagnosticsCount = useMemo(
     () =>
+      autoConstructorIssueCount +
       collisionReport.pairs.length +
       faultyFastenerCount +
       criticalSagCount +
@@ -5008,6 +5191,7 @@ export default function App() {
       drawerPulloutCollisions.length +
       countertopBridgeIssues.length,
     [
+      autoConstructorIssueCount,
       collisionReport.pairs.length,
       faultyFastenerCount,
       criticalSagCount,
@@ -5256,6 +5440,17 @@ export default function App() {
                 label: 'Rozkrój',
                 active: cutListOpen,
                 onClick: () => setCutListOpen(true),
+              },
+              {
+                id: 'constructor' as const,
+                label: 'Konstruktor',
+                count:
+                  totalDiagnosticsCount > 0 ? totalDiagnosticsCount : undefined,
+                active: diagnosticsOpen || autoConstructorOverlay,
+                onClick: () => {
+                  setDiagnosticsInitialTab('constructor');
+                  setDiagnosticsOpen(true);
+                },
               },
             ]
           ).map((navItem) => (
@@ -5579,13 +5774,21 @@ export default function App() {
         {totalDiagnosticsCount > 0 && (
           <button
             type="button"
-            onClick={() => setDiagnosticsOpen(true)}
-            title="Otwórz Centrum Diagnostyki Projektu (kolizje, statyka Eurokod 5, wkręty i pokój)"
+            onClick={() => {
+              setDiagnosticsInitialTab(
+                autoConstructorIssueCount > 0 ? 'constructor' : 'all'
+              );
+              setDiagnosticsOpen(true);
+            }}
+            title="Otwórz Auto-Konstruktora i Centrum Diagnostyki Projektu"
             className="pointer-events-auto inline-flex w-fit items-center gap-1.5 rounded-xl border border-red-500/45 bg-red-950/92 backdrop-blur-md px-2.5 sm:px-3 py-1.5 text-[11px] font-medium text-red-100 shadow-lg hover:bg-red-900 transition-colors cursor-pointer max-w-[260px] sm:max-w-lg"
           >
             <AlertTriangle className="h-3.5 w-3.5 text-red-400 shrink-0" />
             <span className="truncate">
               {[
+                autoConstructorIssueCount > 0
+                  ? `${autoConstructorIssueCount} Konstruktor`
+                  : null,
                 collisionReport.pairs.length > 0 ? `${collisionReport.pairs.length} kolizji` : null,
                 faultyFastenerCount > 0 ? `${faultyFastenerCount} wkręt.` : null,
                 criticalSagCount > 0 ? `${criticalSagCount} ugięcie półki` : null,
@@ -5603,6 +5806,58 @@ export default function App() {
         )}
       </div>
       )}
+
+      {/* Live 3D Auto-Konstruktor Fix Ghost Preview Action Bar */}
+      {!presentationMode &&
+        viewMode === '3d' &&
+        !anyModalOpen &&
+        previewingConstructorIssue && (
+          <div className="studio-sheet animate-studio-pop fixed top-[60px] left-1/2 z-30 -translate-x-1/2 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border-emerald-400/45 px-3.5 py-2.5 text-zinc-100 max-w-[min(680px,calc(100vw-24px))]">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  Podgląd poprawki 3D: {previewingConstructorIssue.title}
+                </span>
+              </div>
+              <div className="text-[11px] text-zinc-300 truncate mt-0.5">
+                {previewingConstructorIssue.recommendation}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {previewingConstructorIssue.fix && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleApplyConstructorFix(previewingConstructorIssue)
+                  }
+                  className="flex min-h-[36px] items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span>{previewingConstructorIssue.fix.label}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setDiagnosticsInitialTab('constructor');
+                  setDiagnosticsOpen(true);
+                }}
+                className="min-h-[36px] rounded-xl border border-white/[0.1] bg-white/[0.05] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Raport
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewingConstructorIssue(null)}
+                className="flex h-9 w-9 items-center justify-center rounded-xl text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                title="Zamknij podgląd (Esc)"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Physical Contact-Graph Step-by-Step Workshop Assembly Guide */}
       {!presentationMode && activeAssemblyStepPlan && (
@@ -6427,6 +6682,11 @@ export default function App() {
           onPickRegionPolyVertex={handlePickRegionPolyVertex}
           onCloseRegionPoly={handleCloseRegionPoly}
           onPickRegionExistingPart={handlePickRegionExistingPart}
+          autoConstructorOverlay={
+            autoConstructorOverlay || Boolean(previewingConstructorIssue)
+          }
+          autoConstructorMarkers={autoConstructorMarkers}
+          previewAutoFixParts={previewAutoFixParts}
         />
 
         {/* Direct 3D Wall & Roof Slope Live Inspector Panel */}
@@ -7355,6 +7615,7 @@ export default function App() {
 
       <DiagnosticsModal
         open={diagnosticsOpen}
+        initialTab={diagnosticsInitialTab}
         onClose={() => setDiagnosticsOpen(false)}
         parts={project.parts}
         fasteners={project.fasteners}
@@ -7366,15 +7627,36 @@ export default function App() {
         doorSwingCollisions={doorSwingCollisions}
         drawerPulloutCollisions={drawerPulloutCollisions}
         countertopBridgeIssues={countertopBridgeIssues}
-        onFocusPart={(partId, secondaryPartId) => {
-          const p = project.parts.find((x) => x.id === partId);
-          if (p?.groupId) setActiveGroupEditId(p.groupId);
-          setSelectedPartId(partId);
-          setSelectedPartIds(
-            secondaryPartId ? [partId, secondaryPartId] : [partId]
-          );
-          setSelectedFastenerId(null);
-          viewportRef.current?.focusPart(partId);
+        autoConstructorAudit={autoConstructorAudit}
+        structureProfile={structureProfile}
+        onChangeStructureProfile={setStructureProfile}
+        snowZone={snowZone}
+        onChangeSnowZone={setSnowZone}
+        autoConstructorOverlay={autoConstructorOverlay}
+        onToggleAutoConstructorOverlay={() =>
+          setAutoConstructorOverlay((v) => !v)
+        }
+        onPreviewConstructorFix={handlePreviewConstructorFix}
+        onApplyConstructorFix={handleApplyConstructorFix}
+        onApplyAllConstructorFixes={handleApplyAllConstructorFixes}
+        onRunAutoFasteners={() => handleAutoFasteners()}
+        onFocusPart={(partId, secondaryPartId, focusPointMm) => {
+          if (partId) {
+            const p = project.parts.find((x) => x.id === partId);
+            if (p?.groupId) setActiveGroupEditId(p.groupId);
+            setSelectedPartId(partId);
+            setSelectedPartIds(
+              secondaryPartId ? [partId, secondaryPartId] : [partId]
+            );
+            setSelectedFastenerId(null);
+            if (focusPointMm) {
+              viewportRef.current?.focusPoint(focusPointMm, 800);
+            } else {
+              viewportRef.current?.focusPart(partId);
+            }
+          } else if (focusPointMm) {
+            viewportRef.current?.focusPoint(focusPointMm, 850);
+          }
         }}
         onOpenRoom={() => setRoomModalOpen(true)}
         onOpenCutList={() => setCutListOpen(true)}
