@@ -21,11 +21,148 @@ function getPartQuat(part: FurniturePart): THREE.Quaternion {
   return new THREE.Quaternion().setFromEuler(euler);
 }
 
-function markDisposable(obj: THREE.Object3D) {
+/**
+ * Shared GPU-pooled hardware PBR material library (eliminates 200+ duplicate material
+ * allocations & shader recompilations in multi-cabinet kitchens/wardrobes, while adding
+ * physical brushed-metal anisotropy to nickel, aluminum, and galvanized steel fittings).
+ */
+interface SharedHardwareMats {
+  nickelSteel: THREE.MeshPhysicalMaterial;
+  satinSteel: THREE.MeshPhysicalMaterial;
+  galvSteel: THREE.MeshPhysicalMaterial;
+  anodizedAlu: THREE.MeshPhysicalMaterial;
+  chrome: THREE.MeshPhysicalMaterial;
+  tandemAnthracite: THREE.MeshPhysicalMaterial;
+  ribSteelBlack: THREE.MeshPhysicalMaterial;
+  darkRecess: THREE.MeshStandardMaterial;
+  absBlack: THREE.MeshStandardMaterial;
+  absRib: THREE.MeshStandardMaterial;
+  matteRubber: THREE.MeshStandardMaterial;
+  nylonWheel: THREE.MeshStandardMaterial;
+  blumOrange: THREE.MeshStandardMaterial;
+  tipOnBody: THREE.MeshStandardMaterial;
+  slotDark: THREE.MeshStandardMaterial;
+  holeDark: THREE.MeshStandardMaterial;
+}
+
+let _sharedHwMats: SharedHardwareMats | null = null;
+
+function getSharedHardwareMats(): SharedHardwareMats {
+  if (!_sharedHwMats) {
+    _sharedHwMats = {
+      nickelSteel: new THREE.MeshPhysicalMaterial({
+        color: '#CFD6DF',
+        metalness: 0.92,
+        roughness: 0.2,
+        anisotropy: 0.42,
+        anisotropyRotation: 0.0,
+        envMapIntensity: 1.15,
+      }),
+      satinSteel: new THREE.MeshPhysicalMaterial({
+        color: '#A7B1BD',
+        metalness: 0.88,
+        roughness: 0.28,
+        anisotropy: 0.34,
+        envMapIntensity: 1.05,
+      }),
+      galvSteel: new THREE.MeshPhysicalMaterial({
+        color: '#C2CAD4',
+        metalness: 0.9,
+        roughness: 0.24,
+        anisotropy: 0.36,
+        envMapIntensity: 1.1,
+      }),
+      anodizedAlu: new THREE.MeshPhysicalMaterial({
+        color: '#D2D9E2',
+        metalness: 0.88,
+        roughness: 0.24,
+        anisotropy: 0.56,
+        anisotropyRotation: Math.PI / 2,
+        envMapIntensity: 1.15,
+      }),
+      chrome: new THREE.MeshPhysicalMaterial({
+        color: '#E8EDF4',
+        metalness: 0.97,
+        roughness: 0.1,
+        clearcoat: 0.55,
+        clearcoatRoughness: 0.08,
+        envMapIntensity: 1.35,
+      }),
+      tandemAnthracite: new THREE.MeshPhysicalMaterial({
+        color: '#343942',
+        metalness: 0.72,
+        roughness: 0.34,
+        anisotropy: 0.22,
+        envMapIntensity: 1.0,
+      }),
+      ribSteelBlack: new THREE.MeshPhysicalMaterial({
+        color: '#323842',
+        metalness: 0.86,
+        roughness: 0.28,
+        anisotropy: 0.26,
+      }),
+      darkRecess: new THREE.MeshStandardMaterial({
+        color: '#232830',
+        metalness: 0.35,
+        roughness: 0.68,
+      }),
+      absBlack: new THREE.MeshStandardMaterial({
+        color: '#1E2127',
+        roughness: 0.52,
+        metalness: 0.08,
+      }),
+      absRib: new THREE.MeshStandardMaterial({
+        color: '#272B33',
+        roughness: 0.46,
+        metalness: 0.12,
+      }),
+      matteRubber: new THREE.MeshStandardMaterial({
+        color: '#111317',
+        roughness: 0.9,
+        metalness: 0.02,
+      }),
+      nylonWheel: new THREE.MeshStandardMaterial({
+        color: '#1E232B',
+        metalness: 0.08,
+        roughness: 0.65,
+      }),
+      blumOrange: new THREE.MeshStandardMaterial({
+        color: '#E86A17',
+        metalness: 0.08,
+        roughness: 0.46,
+      }),
+      tipOnBody: new THREE.MeshStandardMaterial({
+        color: '#7A838F',
+        metalness: 0.22,
+        roughness: 0.5,
+      }),
+      slotDark: new THREE.MeshStandardMaterial({
+        color: '#191D23',
+        metalness: 0.25,
+        roughness: 0.78,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      }),
+      holeDark: new THREE.MeshStandardMaterial({
+        color: '#191D23',
+        metalness: 0.3,
+        roughness: 0.82,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      }),
+    };
+  }
+  return _sharedHwMats;
+}
+
+function markDisposable(obj: THREE.Object3D, castShadow = true) {
   obj.traverse((child) => {
     if (child instanceof THREE.Mesh || child instanceof THREE.InstancedMesh) {
-      child.userData.disposeMaterial = true;
-      child.castShadow = true;
+      child.userData.sharedMaterial = true;
+      child.userData.disposeMaterial = false;
+      child.castShadow = castShadow;
       child.receiveShadow = true;
     }
   });
@@ -367,21 +504,10 @@ export function buildDoorHingeCupsGroup(part: FurniturePart): THREE.Group | null
   const group = new THREE.Group();
   group.name = 'door_hinge_cups';
 
-  const steelMat = new THREE.MeshStandardMaterial({
-    color: '#C8CFD8',
-    metalness: 0.91,
-    roughness: 0.2,
-  });
-  const satinSteelMat = new THREE.MeshStandardMaterial({
-    color: '#A7B1BD',
-    metalness: 0.88,
-    roughness: 0.28,
-  });
-  const darkRecessMat = new THREE.MeshStandardMaterial({
-    color: '#232830',
-    metalness: 0.4,
-    roughness: 0.68,
-  });
+  const hw = getSharedHardwareMats();
+  const steelMat = hw.nickelSteel;
+  const satinSteelMat = hw.satinSteel;
+  const darkRecessMat = hw.darkRecess;
 
   const cupGeo = new THREE.CylinderGeometry(0.0175, 0.0175, 0.0105, 22);
   cupGeo.rotateX(Math.PI / 2);
@@ -462,7 +588,7 @@ export function buildDoorHingeCupsGroup(part: FurniturePart): THREE.Group | null
     group.add(unit);
   }
 
-  markDisposable(group);
+  markDisposable(group, false); // Internal door-back cups & 3mm PZ screws don't need shadow-map passes
   return group;
 }
 
@@ -475,26 +601,11 @@ export function buildFurnitureLegGroup(part: FurniturePart): THREE.Group {
   group.name = 'adjustable_furniture_leg';
 
   const h = Math.max(0.03, part.height * MM_TO_M);
-  const absMat = new THREE.MeshStandardMaterial({
-    color: '#1E2127',
-    roughness: 0.52,
-    metalness: 0.08,
-  });
-  const absRibMat = new THREE.MeshStandardMaterial({
-    color: '#272B33',
-    roughness: 0.46,
-    metalness: 0.12,
-  });
-  const matteRubberMat = new THREE.MeshStandardMaterial({
-    color: '#111317',
-    roughness: 0.9,
-    metalness: 0.02,
-  });
-  const metalScrewMat = new THREE.MeshStandardMaterial({
-    color: '#9BA5B2',
-    roughness: 0.28,
-    metalness: 0.86,
-  });
+  const hw = getSharedHardwareMats();
+  const absMat = hw.absBlack;
+  const absRibMat = hw.absRib;
+  const matteRubberMat = hw.matteRubber;
+  const metalScrewMat = hw.satinSteel;
 
   // 1. Top mounting plate screwed to cabinet bottom deck
   const flangeH = Math.min(0.006, h * 0.12);
@@ -599,16 +710,9 @@ export function buildSlidingTrackGroup(part: FurniturePart): THREE.Group | null 
   const h = Math.max(0.008, part.height * MM_TO_M);
   const d = Math.max(0.04, part.depth * MM_TO_M);
 
-  const aluMat = new THREE.MeshStandardMaterial({
-    color: '#CDD4DD',
-    metalness: 0.88,
-    roughness: 0.24,
-  });
-  const channelShadowMat = new THREE.MeshStandardMaterial({
-    color: '#2F3640',
-    metalness: 0.4,
-    roughness: 0.65,
-  });
+  const hw = getSharedHardwareMats();
+  const aluMat = hw.anodizedAlu;
+  const channelShadowMat = hw.darkRecess;
 
   if (isTop) {
     // Top double-U extruded aluminum track: solid top web + 3 downward vertical walls creating 2 parallel channels
@@ -679,21 +783,10 @@ export function buildSlidingDoorRollersGroup(part: FurniturePart): THREE.Group |
   const h = part.height * MM_TO_M;
   const d = part.depth * MM_TO_M;
 
-  const steelMat = new THREE.MeshStandardMaterial({
-    color: '#BFC7D1',
-    metalness: 0.9,
-    roughness: 0.24,
-  });
-  const chromeHubMat = new THREE.MeshStandardMaterial({
-    color: '#E6EBF2',
-    metalness: 0.96,
-    roughness: 0.12,
-  });
-  const nylonWheelMat = new THREE.MeshStandardMaterial({
-    color: '#1E232B',
-    metalness: 0.08,
-    roughness: 0.65,
-  });
+  const hw = getSharedHardwareMats();
+  const steelMat = hw.galvSteel;
+  const chromeHubMat = hw.chrome;
+  const nylonWheelMat = hw.nylonWheel;
 
   const screwGeo = new THREE.CylinderGeometry(0.0028, 0.0028, 0.002, 8).rotateX(Math.PI / 2);
   const wheelTireGeo = new THREE.CylinderGeometry(0.0135, 0.0135, 0.0068, 18).rotateX(Math.PI / 2);
@@ -754,7 +847,7 @@ export function buildSlidingDoorRollersGroup(part: FurniturePart): THREE.Group |
     group.add(topPlate, guideStem);
   }
 
-  markDisposable(group);
+  markDisposable(group, false); // Concealed sliding door roller carriages skip shadow-map pass
   return group;
 }
 
@@ -831,37 +924,14 @@ export function buildCabinetHardwareScene(
     ? parts.filter((p) => visiblePartIds.has(p.id))
     : parts;
 
-  // Shared materials (all marked disposeMaterial on their meshes for clean teardown)
-  const galvanizedSteelMat = new THREE.MeshStandardMaterial({
-    color: '#BFC7D1',
-    metalness: 0.9,
-    roughness: 0.25,
-  });
-  const brushedNickelMat = new THREE.MeshStandardMaterial({
-    color: '#D2D8E0',
-    metalness: 0.92,
-    roughness: 0.18,
-  });
-  const darkPolymerMat = new THREE.MeshStandardMaterial({
-    color: '#1F242B',
-    metalness: 0.12,
-    roughness: 0.65,
-  });
-  const blumOrangeMat = new THREE.MeshStandardMaterial({
-    color: '#E86A17',
-    metalness: 0.08,
-    roughness: 0.48,
-  });
-  const tandemAnthraciteMat = new THREE.MeshStandardMaterial({
-    color: '#343942',
-    metalness: 0.72,
-    roughness: 0.34,
-  });
-  const chromeMat = new THREE.MeshStandardMaterial({
-    color: '#E5EAF0',
-    metalness: 0.96,
-    roughness: 0.12,
-  });
+  // Shared GPU-pooled PBR materials (zero per-rebuild shader recompilation)
+  const hw = getSharedHardwareMats();
+  const galvanizedSteelMat = hw.galvSteel;
+  const brushedNickelMat = hw.nickelSteel;
+  const darkPolymerMat = hw.absBlack;
+  const blumOrangeMat = hw.blumOrange;
+  const tandemAnthraciteMat = hw.tandemAnthracite;
+  const chromeMat = hw.chrome;
 
   const dynamicRails: DynamicSlideRail[] = [];
   const articulatedHinges: ArticulatedHingeArm[] = [];
@@ -1040,8 +1110,8 @@ export function buildCabinetHardwareScene(
 
       armGroup.add(armBody, armCap, clipTab, overlayScrew, overlaySlot, depthCam, depthSlot);
 
-      markDisposable(plateGroup);
-      markDisposable(armGroup);
+      markDisposable(plateGroup, false);
+      markDisposable(armGroup, false);
       root.add(plateGroup, armGroup);
 
       articulatedHinges.push({
@@ -1117,14 +1187,7 @@ export function buildCabinetHardwareScene(
   // =========================================================================
   const drawerAssemblies = analyzeDrawerAssemblies(visibleParts);
 
-  const slotMat = new THREE.MeshStandardMaterial({
-    color: '#191D23',
-    metalness: 0.25,
-    roughness: 0.78,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -1,
-  });
+  const slotMat = hw.slotDark;
 
   for (const drw of drawerAssemblies) {
     const frontPos = partBasePos.get(drw.front.id);
@@ -1560,11 +1623,7 @@ export function buildCabinetHardwareScene(
   // =========================================================================
   // 3. STATIONARY TIP-ON MAGNETIC PUSH LATCHES (MOUNTED ON CARCASS, NOT DOOR)
   // =========================================================================
-  const tipOnBodyMat = new THREE.MeshStandardMaterial({
-    color: '#7A838F',
-    metalness: 0.22,
-    roughness: 0.5,
-  });
+  const tipOnBodyMat = hw.tipOnBody;
 
   for (const door of visibleParts) {
     if (door.kind !== 'door' || door.handleStyle !== 'tip_on') continue;
@@ -1618,7 +1677,7 @@ export function buildCabinetHardwareScene(
     plunger.position.z = basePlungerZ;
     latchGroup.add(adapterPlate, barrel, plunger);
 
-    markDisposable(latchGroup);
+    markDisposable(latchGroup, false);
     root.add(latchGroup);
 
     tipOnLatches.push({
@@ -1816,20 +1875,9 @@ export function buildCarpentryConnectorDetailGroup(part: FurniturePart): THREE.G
   const hy = h / 2;
   const hz = d / 2;
 
-  const holeDarkMat = new THREE.MeshStandardMaterial({
-    color: '#191D23',
-    metalness: 0.3,
-    roughness: 0.82,
-    polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -2,
-  });
-
-  const ribSteelMat = new THREE.MeshStandardMaterial({
-    color: part.materialId === 'steel_black' ? '#323842' : '#CDD5DF',
-    metalness: 0.92,
-    roughness: 0.22,
-  });
+  const hw = getSharedHardwareMats();
+  const holeDarkMat = hw.holeDark;
+  const ribSteelMat = part.materialId === 'steel_black' ? hw.ribSteelBlack : hw.galvSteel;
 
   interface HoleTransform {
     pos: THREE.Vector3;
@@ -1990,6 +2038,6 @@ export function buildCarpentryConnectorDetailGroup(part: FurniturePart): THREE.G
     group.add(inst);
   }
 
-  markDisposable(group);
+  markDisposable(group, false); // Flat 2mm nail-hole overlays & stamped ribs never need separate shadow casting
   return group;
 }

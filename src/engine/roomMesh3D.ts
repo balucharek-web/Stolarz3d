@@ -33,128 +33,394 @@ export interface ArchitecturalRoom3DOptions {
 
 const MM_TO_M = 0.001;
 
-// Cached procedural floor PBR textures keyed by finish so room redraws never leak GPU memory
-const floorTextureCache = new Map<RoomFloorFinish, THREE.CanvasTexture>();
+import { heightToNormalCanvas, generateProceduralWoodPBR } from './materials';
 
-function getFloorTexture(finish: RoomFloorFinish): THREE.CanvasTexture {
-  const cached = floorTextureCache.get(finish);
+// Cached procedural PBR floor texture triplets (albedo + normal + roughness) keyed by finish
+interface RoomFloorPbrMaps {
+  map: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+  normalScale: number;
+}
+
+const floorPbrCache = new Map<RoomFloorFinish, RoomFloorPbrMaps>();
+
+function configureRoomTex(
+  canvas: HTMLCanvasElement,
+  isColor: boolean,
+  repeatX: number,
+  repeatY = repeatX
+): THREE.CanvasTexture {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  tex.repeat.set(repeatX, repeatY);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function getFloorPbrMaps(finish: RoomFloorFinish): RoomFloorPbrMaps {
+  const cached = floorPbrCache.get(finish);
   if (cached) return cached;
 
   const size = 512;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const meta = FLOOR_FINISH_CATALOG[finish];
+  const albedoCanvas = document.createElement('canvas');
+  albedoCanvas.width = size;
+  albedoCanvas.height = size;
+  const ctx = albedoCanvas.getContext('2d')!;
 
+  const heightCanvas = document.createElement('canvas');
+  heightCanvas.width = size;
+  heightCanvas.height = size;
+  const hctx = heightCanvas.getContext('2d')!;
+
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = size;
+  roughCanvas.height = size;
+  const rctx = roughCanvas.getContext('2d')!;
+
+  const meta = FLOOR_FINISH_CATALOG[finish];
   ctx.fillStyle = meta.swatch;
   ctx.fillRect(0, 0, size, size);
+  hctx.fillStyle = '#B8B8B8';
+  hctx.fillRect(0, 0, size, size);
+  const baseRoughByte = Math.round(Math.max(60, Math.min(230, meta.roughness * 255)));
+  rctx.fillStyle = `rgb(${baseRoughByte},${baseRoughByte},${baseRoughByte})`;
+  rctx.fillRect(0, 0, size, size);
+
+  let normalStrength = 1.35;
+  let normalScale = 0.24;
 
   if (finish === 'oak_parquet' || finish === 'dark_walnut') {
     const plankCount = 8;
     const plankH = size / plankCount;
     for (let i = 0; i < plankCount; i++) {
       const y = i * plankH;
-      const shade = ((i * 37) % 14) - 7;
+      const shade = ((i * 37) % 16) - 8;
       ctx.fillStyle = adjustHex(meta.swatch, shade);
       ctx.fillRect(0, y, size, plankH);
 
-      // Subtle wood grain streaks
-      ctx.strokeStyle = adjustHex(meta.accent, -8);
-      ctx.globalAlpha = 0.22;
-      for (let g = 0; g < 6; g++) {
+      // Slight per-plank sheen variation in roughness map
+      const rPlank = Math.max(75, Math.min(210, baseRoughByte + ((i * 23) % 24) - 12));
+      rctx.fillStyle = `rgb(${rPlank},${rPlank},${rPlank})`;
+      rctx.fillRect(0, y, size, plankH);
+
+      // Fine longitudinal wood grain fibers in albedo + height + roughness
+      for (let g = 0; g < 14; g++) {
+        const gy = y + (g + 0.5) * (plankH / 14);
+        const wave = ((i * 7 + g * 13) % 5) - 2;
+        ctx.strokeStyle = g % 3 === 0 ? adjustHex(meta.accent, -10) : adjustHex(meta.swatch, -12);
+        ctx.globalAlpha = g % 3 === 0 ? 0.24 : 0.14;
+        ctx.lineWidth = g % 3 === 0 ? 1.4 : 0.9;
         ctx.beginPath();
-        const gy = y + (g + 0.5) * (plankH / 6);
         ctx.moveTo(0, gy);
-        ctx.bezierCurveTo(
-          size * 0.33,
-          gy + ((i + g) % 2 === 0 ? 3 : -3),
-          size * 0.66,
-          gy + ((i + g) % 2 === 0 ? -2 : 2),
-          size,
-          gy
-        );
-        ctx.lineWidth = 1.2;
+        ctx.bezierCurveTo(size * 0.33, gy + wave, size * 0.66, gy - wave * 0.8, size, gy);
         ctx.stroke();
+
+        // Micro wood vessel groove in height map
+        hctx.strokeStyle = 'rgba(70,70,70,0.28)';
+        hctx.lineWidth = 1.0;
+        hctx.beginPath();
+        hctx.moveTo(0, gy);
+        hctx.bezierCurveTo(size * 0.33, gy + wave, size * 0.66, gy - wave * 0.8, size, gy);
+        hctx.stroke();
       }
       ctx.globalAlpha = 1;
 
-      // Plank seams
-      ctx.fillStyle = adjustHex(meta.accent, -24);
-      ctx.fillRect(0, y, size, 1.5);
-      const staggerX = ((i * 193) % size);
-      ctx.fillRect(staggerX, y, 1.5, plankH);
+      // Recessed V-groove plank bevel seams (dark albedo, deep height valley, matte roughness)
+      ctx.fillStyle = adjustHex(meta.accent, -30);
+      ctx.fillRect(0, y, size, 2.0);
+      hctx.fillStyle = '#262626';
+      hctx.fillRect(0, y, size, 2.5);
+      rctx.fillStyle = '#E8E8E8';
+      rctx.fillRect(0, y, size, 2.5);
+
+      const staggerX = (i * 193) % size;
+      ctx.fillRect(staggerX, y, 2.0, plankH);
+      hctx.fillRect(staggerX, y, 2.5, plankH);
+      rctx.fillRect(staggerX, y, 2.5, plankH);
     }
+    normalStrength = 1.5;
+    normalScale = 0.28;
   } else if (finish === 'herringbone_oak') {
     const step = 64;
-    ctx.strokeStyle = adjustHex(meta.accent, -22);
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = adjustHex(meta.accent, -26);
+    ctx.lineWidth = 1.8;
+    hctx.strokeStyle = '#2A2A2A';
+    hctx.lineWidth = 2.4;
+    rctx.strokeStyle = '#ECECEC';
+    rctx.lineWidth = 2.4;
     for (let y = -size; y < size * 2; y += step) {
       for (let x = -size; x < size * 2; x += step) {
-        const even = ((Math.floor(x / step) + Math.floor(y / step)) & 1) === 0;
-        ctx.fillStyle = adjustHex(meta.swatch, even ? 6 : -6);
-        ctx.beginPath();
-        if (even) {
-          ctx.moveTo(x, y);
-          ctx.lineTo(x + step, y + step * 0.5);
-          ctx.lineTo(x + step, y + step * 1.5);
-          ctx.lineTo(x, y + step);
-        } else {
-          ctx.moveTo(x, y + step * 0.5);
-          ctx.lineTo(x + step, y);
-          ctx.lineTo(x + step, y + step);
-          ctx.lineTo(x, y + step * 1.5);
-        }
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
+        const ix = Math.floor(x / step);
+        const iy = Math.floor(y / step);
+        const even = ((ix + iy) & 1) === 0;
+        const delta = even ? 7 : -7;
+        const microTone = (((ix * 19 + iy * 31) & 7) - 3) * 2;
+        ctx.fillStyle = adjustHex(meta.swatch, delta + microTone);
+        const rVal = Math.max(85, Math.min(205, baseRoughByte + (even ? -10 : 10) + microTone * 2));
+        rctx.fillStyle = `rgb(${rVal},${rVal},${rVal})`;
+        hctx.fillStyle = even ? '#C2C2C2' : '#B4B4B4';
+
+        const drawBlock = (target: CanvasRenderingContext2D) => {
+          target.beginPath();
+          if (even) {
+            target.moveTo(x, y);
+            target.lineTo(x + step, y + step * 0.5);
+            target.lineTo(x + step, y + step * 1.5);
+            target.lineTo(x, y + step);
+          } else {
+            target.moveTo(x, y + step * 0.5);
+            target.lineTo(x + step, y);
+            target.lineTo(x + step, y + step);
+            target.lineTo(x, y + step * 1.5);
+          }
+          target.closePath();
+          target.fill();
+          target.stroke();
+        };
+        drawBlock(ctx);
+        drawBlock(hctx);
+        drawBlock(rctx);
       }
     }
+    normalStrength = 1.6;
+    normalScale = 0.3;
   } else if (finish === 'ceramic_tile') {
     const tiles = 2;
     const tileS = size / tiles;
+    // Recessed matte cement grout background
+    ctx.fillStyle = '#9EA3AA';
+    ctx.fillRect(0, 0, size, size);
+    hctx.fillStyle = '#202020';
+    hctx.fillRect(0, 0, size, size);
+    rctx.fillStyle = '#F2F2F2';
+    rctx.fillRect(0, 0, size, size);
+
     for (let row = 0; row < tiles; row++) {
       for (let col = 0; col < tiles; col++) {
+        const tx = col * tileS + 3;
+        const ty = row * tileS + 3;
+        const tw = tileS - 6;
         ctx.fillStyle = adjustHex(meta.swatch, (row + col) % 2 === 0 ? 3 : -3);
-        ctx.fillRect(col * tileS + 2, row * tileS + 2, tileS - 4, tileS - 4);
+        ctx.fillRect(tx, ty, tw, tw);
+
+        // Subtle porcelain mineral veining on each tile
+        for (let m = 0; m < 18; m++) {
+          const mx = tx + ((m * 59 + row * 83 + col * 41) % Math.max(10, tw - 10));
+          const my = ty + ((m * 97 + col * 71) % Math.max(10, tw - 10));
+          ctx.fillStyle = m % 2 === 0 ? 'rgba(255,255,255,0.045)' : 'rgba(60,65,72,0.035)';
+          ctx.beginPath();
+          ctx.arc(mx, my, 8 + (m % 16), 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Raised glazed porcelain surface (smooth low-roughness reflection vs rough matte grout!)
+        hctx.fillStyle = '#DCDCDC';
+        hctx.fillRect(tx, ty, tw, tw);
+        rctx.fillStyle = `rgb(${Math.round(baseRoughByte * 0.85)},${Math.round(baseRoughByte * 0.85)},${Math.round(baseRoughByte * 0.85)})`;
+        rctx.fillRect(tx, ty, tw, tw);
       }
     }
-    ctx.strokeStyle = '#9CA0A6';
-    ctx.lineWidth = 3;
-    for (let i = 0; i <= tiles; i++) {
-      const p = i * tileS;
-      ctx.beginPath();
-      ctx.moveTo(p, 0);
-      ctx.lineTo(p, size);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(0, p);
-      ctx.lineTo(size, p);
-      ctx.stroke();
-    }
+    normalStrength = 2.0;
+    normalScale = 0.32;
   } else {
-    // Concrete screed: subtle troweled mineral mottling
-    for (let i = 0; i < 420; i++) {
-      const rx = ((i * 73) % 512);
-      const ry = ((i * 151) % 512);
-      const rad = 10 + ((i * 19) % 36);
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.035)' : 'rgba(20,24,30,0.04)';
+    // Concrete screed: troweled architectural micro-cement with real height & sheen variation
+    for (let i = 0; i < 520; i++) {
+      const rx = (i * 73) % 512;
+      const ry = (i * 151) % 512;
+      const rad = 8 + ((i * 19) % 34);
+      const bright = i % 2 === 0;
+      ctx.fillStyle = bright ? 'rgba(255,255,255,0.04)' : 'rgba(20,24,30,0.045)';
       ctx.beginPath();
       ctx.arc(rx, ry, rad, 0, Math.PI * 2);
       ctx.fill();
+
+      hctx.fillStyle = bright ? 'rgba(220,220,220,0.08)' : 'rgba(70,70,70,0.08)';
+      hctx.beginPath();
+      hctx.arc(rx, ry, rad * 0.85, 0, Math.PI * 2);
+      hctx.fill();
+
+      rctx.fillStyle = bright ? 'rgba(130,130,130,0.12)' : 'rgba(225,225,225,0.12)';
+      rctx.beginPath();
+      rctx.arc(rx, ry, rad, 0, Math.PI * 2);
+      rctx.fill();
     }
+    normalStrength = 1.4;
+    normalScale = 0.22;
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 8;
-  // Repeat 1 tile per 1.2 meters for architectural scale
-  tex.repeat.set(0.85, 0.85);
-  tex.needsUpdate = true;
-  floorTextureCache.set(finish, tex);
-  return tex;
+  const normalCanvas = heightToNormalCanvas(heightCanvas, normalStrength);
+  const maps: RoomFloorPbrMaps = {
+    map: configureRoomTex(albedoCanvas, true, 0.85),
+    normalMap: configureRoomTex(normalCanvas, false, 0.85),
+    roughnessMap: configureRoomTex(roughCanvas, false, 0.85),
+    normalScale,
+  };
+  floorPbrCache.set(finish, maps);
+  return maps;
+}
+
+// Cached fine architectural plaster normal + roughness maps for interior walls
+let _wallPlasterCache: { normalMap: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture } | null = null;
+function getWallPlasterMaps(): { normalMap: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture } {
+  if (_wallPlasterCache) return _wallPlasterCache;
+  const size = 256;
+  const hCanvas = document.createElement('canvas');
+  hCanvas.width = size;
+  hCanvas.height = size;
+  const hctx = hCanvas.getContext('2d')!;
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = size;
+  rCanvas.height = size;
+  const rctx = rCanvas.getContext('2d')!;
+
+  const hImg = hctx.createImageData(size, size);
+  const rImg = rctx.createImageData(size, size);
+  let seed = 7919;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < size * size; i++) {
+    const n = rand();
+    const hVal = Math.round(112 + n * 34);
+    const rVal = Math.round(206 + (1 - n) * 32); // Matte gypsum paint roughness ~0.81..0.93
+    const idx = i * 4;
+    hImg.data[idx] = hVal;
+    hImg.data[idx + 1] = hVal;
+    hImg.data[idx + 2] = hVal;
+    hImg.data[idx + 3] = 255;
+    rImg.data[idx] = rVal;
+    rImg.data[idx + 1] = rVal;
+    rImg.data[idx + 2] = rVal;
+    rImg.data[idx + 3] = 255;
+  }
+  hctx.putImageData(hImg, 0, 0);
+  rctx.putImageData(rImg, 0, 0);
+  // Subtle broad troweled wall roller modulation
+  for (let k = 0; k < 90; k++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rad = 10 + rand() * 24;
+    hctx.fillStyle = k % 2 === 0 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.035)';
+    hctx.beginPath();
+    hctx.arc(x, y, rad, 0, Math.PI * 2);
+    hctx.fill();
+  }
+
+  const normalCanvas = heightToNormalCanvas(hCanvas, 0.85);
+  _wallPlasterCache = {
+    normalMap: configureRoomTex(normalCanvas, false, 1.35),
+    roughnessMap: configureRoomTex(rCanvas, false, 1.35),
+  };
+  return _wallPlasterCache;
+}
+
+// Shared pooled architectural room detail materials (eliminates dozens of duplicate material allocations per room)
+interface SharedRoomMats {
+  baseboard: THREE.MeshStandardMaterial;
+  windowFrame: THREE.MeshStandardMaterial;
+  windowSeal: THREE.MeshStandardMaterial;
+  windowSill: THREE.MeshStandardMaterial;
+  windowGlass: THREE.MeshPhysicalMaterial;
+  doorCasing: THREE.MeshStandardMaterial;
+  doorLeaf: THREE.MeshStandardMaterial;
+  doorHandleMetal: THREE.MeshPhysicalMaterial;
+  archTrim: THREE.MeshStandardMaterial;
+  radiatorBody: THREE.MeshStandardMaterial;
+  radiatorRib: THREE.MeshStandardMaterial;
+  pipeMetal: THREE.MeshPhysicalMaterial;
+}
+
+let _sharedRoomMats: SharedRoomMats | null = null;
+function getSharedRoomMats(): SharedRoomMats {
+  if (_sharedRoomMats) return _sharedRoomMats;
+
+  // Procedural subtle warm oak-ash grain for interior architectural doors
+  const doorWood = generateProceduralWoodPBR([218, 206, 188], 8411, 256);
+  const doorNormal = heightToNormalCanvas(doorWood.height, 0.75);
+
+  _sharedRoomMats = {
+    baseboard: new THREE.MeshStandardMaterial({
+      color: '#F8FAFC',
+      roughness: 0.42,
+      metalness: 0.02,
+    }),
+    windowFrame: new THREE.MeshStandardMaterial({
+      color: '#F1F5F9',
+      roughness: 0.34,
+      metalness: 0.06,
+    }),
+    windowSeal: new THREE.MeshStandardMaterial({
+      color: '#1E242B',
+      roughness: 0.82,
+      metalness: 0.04,
+    }),
+    windowSill: new THREE.MeshStandardMaterial({
+      color: '#E5E1D8',
+      roughness: 0.32,
+      metalness: 0.03,
+    }),
+    // Fast, crisp reflective architectural window glass (NO transmission pass -> zero double-pass GPU cost & zero double-attenuation!)
+    windowGlass: new THREE.MeshPhysicalMaterial({
+      color: '#D6ECF8',
+      roughness: 0.05,
+      metalness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      reflectivity: 0.92,
+      envMapIntensity: 1.55,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+    doorCasing: new THREE.MeshStandardMaterial({
+      color: '#E7E2D8',
+      roughness: 0.45,
+      metalness: 0.02,
+    }),
+    doorLeaf: new THREE.MeshStandardMaterial({
+      map: configureRoomTex(doorWood.albedo, true, 1.0, 2.0),
+      normalMap: configureRoomTex(doorNormal, false, 1.0, 2.0),
+      normalScale: new THREE.Vector2(0.14, 0.14),
+      roughnessMap: configureRoomTex(doorWood.roughness, false, 1.0, 2.0),
+      roughness: 0.86,
+      metalness: 0.02,
+    }),
+    doorHandleMetal: new THREE.MeshPhysicalMaterial({
+      color: '#2B2F36',
+      roughness: 0.26,
+      metalness: 0.88,
+      anisotropy: 0.4,
+      envMapIntensity: 1.2,
+    }),
+    archTrim: new THREE.MeshStandardMaterial({
+      color: '#E2E8F0',
+      roughness: 0.65,
+      metalness: 0.02,
+    }),
+    radiatorBody: new THREE.MeshStandardMaterial({
+      color: '#F1F5F9',
+      roughness: 0.3,
+      metalness: 0.26,
+    }),
+    radiatorRib: new THREE.MeshStandardMaterial({
+      color: '#CBD5E1',
+      roughness: 0.36,
+      metalness: 0.32,
+    }),
+    pipeMetal: new THREE.MeshPhysicalMaterial({
+      color: '#94A3B8',
+      roughness: 0.34,
+      metalness: 0.72,
+      anisotropy: 0.35,
+    }),
+  };
+  return _sharedRoomMats;
 }
 
 function adjustHex(hex: string, delta: number): string {
@@ -211,10 +477,15 @@ export function buildArchitecturalRoom3D(
   floorShape.closePath();
 
   const floorGeo = new THREE.ShapeGeometry(floorShape);
+  const floorPbr = getFloorPbrMaps(style.floorFinish);
   const floorMat = new THREE.MeshStandardMaterial({
-    map: getFloorTexture(style.floorFinish),
-    roughness: floorMeta.roughness,
+    map: floorPbr.map,
+    normalMap: floorPbr.normalMap,
+    normalScale: new THREE.Vector2(floorPbr.normalScale, floorPbr.normalScale),
+    roughnessMap: floorPbr.roughnessMap,
+    roughness: 1.0,
     metalness: 0.02,
+    envMapIntensity: 0.78,
   });
   const floorMesh = new THREE.Mesh(floorGeo, floorMat);
   floorMesh.rotation.x = -Math.PI / 2;
@@ -684,6 +955,29 @@ function buildMiteredWallGeometry(
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.computeVertexNormals();
+  // Box-planar metric UVs so plaster normal/roughness maps render cleanly on solid mitered walls
+  const posAttr = geo.getAttribute('position');
+  const normAttr = geo.getAttribute('normal');
+  const uvs = new Float32Array(posAttr.count * 2);
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    const nx = Math.abs(normAttr.getX(i));
+    const ny = Math.abs(normAttr.getY(i));
+    const nz = Math.abs(normAttr.getZ(i));
+    if (nz >= nx && nz >= ny) {
+      uvs[i * 2] = x;
+      uvs[i * 2 + 1] = y;
+    } else if (ny >= nx && ny >= nz) {
+      uvs[i * 2] = x;
+      uvs[i * 2 + 1] = z;
+    } else {
+      uvs[i * 2] = z;
+      uvs[i * 2 + 1] = y;
+    }
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   return geo;
 }
 
@@ -832,14 +1126,18 @@ function buildWallSegment3D(
     // Industry-standard architectural cutaway (PRO100 / IKEA / Planner 5D):
     // Interior wall plane uses FrontSide (+Z facing INTO the room), so walls between the
     // camera and furniture become cleanly transparent/invisible automatically, while walls
-    // behind the furniture render as 100% solid architectural plaster with shadows!
+    const plasterMaps = getWallPlasterMaps();
     const innerGeo = new THREE.ShapeGeometry(innerWallShape);
     const innerMat = new THREE.MeshStandardMaterial({
       color: isSelectedWall ? '#FDE68A' : wallColor,
       emissive: isSelectedWall ? '#D97706' : '#000000',
       emissiveIntensity: isSelectedWall ? 0.28 : 0,
-      roughness: wallRoughness,
-      metalness: 0.02,
+      normalMap: plasterMaps.normalMap,
+      normalScale: new THREE.Vector2(0.14, 0.14),
+      roughnessMap: plasterMaps.roughnessMap,
+      roughness: Math.min(1.0, wallRoughness + 0.08),
+      metalness: 0.01,
+      envMapIntensity: 0.65,
       side: roomEditMode && isSelectedWall ? THREE.DoubleSide : THREE.FrontSide,
     });
     const innerMesh = new THREE.Mesh(innerGeo, innerMat);
@@ -915,6 +1213,7 @@ function buildWallSegment3D(
       wallThickM
     );
     const isTranslucent = cutawayMode === 'translucent';
+    const plasterMaps = getWallPlasterMaps();
     const wallMat = new THREE.MeshStandardMaterial({
       color: isSelectedWall
         ? '#F59E0B'
@@ -925,8 +1224,12 @@ function buildWallSegment3D(
             : wallColor,
       emissive: isSelectedWall ? '#B45309' : '#000000',
       emissiveIntensity: isSelectedWall ? 0.3 : 0,
-      roughness: wallRoughness,
-      metalness: 0.02,
+      normalMap: isTranslucent || isHiddenGhost ? null : plasterMaps.normalMap,
+      normalScale: new THREE.Vector2(0.14, 0.14),
+      roughnessMap: isTranslucent || isHiddenGhost ? null : plasterMaps.roughnessMap,
+      roughness: isTranslucent || isHiddenGhost ? wallRoughness : Math.min(1.0, wallRoughness + 0.08),
+      metalness: 0.01,
+      envMapIntensity: 0.65,
       transparent: isTranslucent || isHiddenGhost,
       opacity: isHiddenGhost ? 0.12 : isSelectedWall && isTranslucent ? 0.42 : isTranslucent ? 0.22 : 1,
       depthWrite: !isTranslucent && !isHiddenGhost,
@@ -948,7 +1251,9 @@ function buildWallSegment3D(
     wallGroup.add(edges);
   }
 
-  // 3. ARCHITECTURAL BASEBOARDS (Listwy przypodłogowe) — split cleanly around floor-level openings!
+  const roomMats = getSharedRoomMats();
+
+  // 3. ARCHITECTURAL BASEBOARDS (Listwy przypodłogowe) — split cleanly around openings, beveled top chamfer!
   if (showBaseboards && cutawayMode !== 'translucent' && baseboardHM > 0.02) {
     const floorBreaks = validOpenings
       .filter((vo) => vo.y0 < baseboardHM + 0.02)
@@ -963,18 +1268,28 @@ function buildWallSegment3D(
     if (lenM - cursor > 0.03) spans.push([cursor, lenM]);
 
     const bbThick = 0.014;
+    const chamfer = Math.min(0.005, baseboardHM * 0.14);
+    const bbProfile = new THREE.Shape();
+    bbProfile.moveTo(0, 0);
+    bbProfile.lineTo(bbThick, 0);
+    bbProfile.lineTo(bbThick, baseboardHM - chamfer);
+    bbProfile.lineTo(bbThick - chamfer * 0.65, baseboardHM);
+    bbProfile.lineTo(0, baseboardHM);
+    bbProfile.closePath();
+
     for (const [s0, s1] of spans) {
       const spanLen = s1 - s0;
-      const bbGeo = new THREE.BoxGeometry(spanLen, baseboardHM, bbThick);
-      const bbMat = new THREE.MeshStandardMaterial({
-        color: '#F8FAFC',
-        roughness: 0.45,
-        metalness: 0.02,
+      const bbGeo = new THREE.ExtrudeGeometry(bbProfile, {
+        depth: spanLen,
+        bevelEnabled: false,
       });
-      const bbMesh = new THREE.Mesh(bbGeo, bbMat);
-      bbMesh.position.set((s0 + s1) / 2, baseboardHM / 2, bbThick / 2);
+      // Extrude runs along +Z; rotate so profile X -> +Z (out from wall), Y -> +Y, depth -> +X along wall
+      bbGeo.rotateY(Math.PI / 2);
+      const bbMesh = new THREE.Mesh(bbGeo, roomMats.baseboard);
+      bbMesh.position.set(s0, 0, 0);
       bbMesh.receiveShadow = true;
-      bbMesh.userData.disposeMaterial = true;
+      bbMesh.userData.sharedMaterial = true;
+      bbMesh.userData.disposeMaterial = false;
       wallGroup.add(bbMesh);
     }
   }
@@ -990,13 +1305,20 @@ function buildWallSegment3D(
 
     if (op.type === 'window' || op.type === 'window_balcony') {
       const frameThick = 0.055;
-      const frameColor = '#F1F5F9';
-      const addFrameBar = (bx: number, by: number, bw: number, bh: number, bd = frameDepth, bz = frameZ) => {
+      const addFrameBar = (
+        bx: number,
+        by: number,
+        bw: number,
+        bh: number,
+        bd = frameDepth,
+        bz = frameZ,
+        mat: THREE.Material = roomMats.windowFrame
+      ) => {
         const g = new THREE.BoxGeometry(bw, bh, bd);
-        const m = new THREE.MeshStandardMaterial({ color: frameColor, roughness: 0.35, metalness: 0.05 });
-        const mesh = new THREE.Mesh(g, m);
+        const mesh = new THREE.Mesh(g, mat);
         mesh.position.set(bx, by, bz);
-        mesh.userData.disposeMaterial = true;
+        mesh.userData.sharedMaterial = true;
+        mesh.userData.disposeMaterial = false;
         wallGroup.add(mesh);
       };
 
@@ -1006,53 +1328,60 @@ function buildWallSegment3D(
       addFrameBar(u0 + frameThick / 2, cy, frameThick, oh);
       addFrameBar(u1 - frameThick / 2, cy, frameThick, oh);
 
+      // Subtle dark EPDM inner glazing gasket perimeter for crisp architectural realism
+      const innerW = Math.max(0.06, ow - frameThick * 2);
+      const innerH = Math.max(0.06, oh - frameThick * 2);
+      const sealT = 0.008;
+      addFrameBar(cx, y1 - frameThick - sealT / 2, innerW, sealT, 0.022, frameZ, roomMats.windowSeal);
+      addFrameBar(cx, y0 + frameThick + sealT / 2, innerW, sealT, 0.022, frameZ, roomMats.windowSeal);
+      addFrameBar(u0 + frameThick + sealT / 2, cy, sealT, innerH, 0.022, frameZ, roomMats.windowSeal);
+      addFrameBar(u1 - frameThick - sealT / 2, cy, sealT, innerH, 0.022, frameZ, roomMats.windowSeal);
+
       // Center mullion for wide windows (>= 1100 mm)
       if (ow >= 1.1) {
-        addFrameBar(cx, cy, 0.045, oh - frameThick * 2, frameDepth * 0.72, frameZ);
+        addFrameBar(cx, cy, 0.045, innerH, frameDepth * 0.72, frameZ);
       }
 
-      // Window sill (parapet wewnętrzny) for standard windows
+      // Sculpted metallic window espagnolette handle on interior sash
+      const whX = ow >= 1.1 ? cx - 0.015 : u1 - frameThick * 0.52;
+      const whZ = frameZ + frameDepth * 0.5 + 0.006;
+      const whBase = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.056, 0.01), roomMats.doorHandleMetal);
+      whBase.position.set(whX, cy - 0.04, whZ);
+      whBase.userData.sharedMaterial = true;
+      const whLever = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.095, 0.012), roomMats.doorHandleMetal);
+      whLever.position.set(whX, cy - 0.082, whZ + 0.018);
+      whLever.userData.sharedMaterial = true;
+      const whStem = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.014, 0.022), roomMats.doorHandleMetal);
+      whStem.position.set(whX, cy - 0.04, whZ + 0.012);
+      whStem.userData.sharedMaterial = true;
+      wallGroup.add(whBase, whStem, whLever);
+
+      // Window sill (parapet wewnętrzny) with front drip edge for standard windows
       if (op.type === 'window' && y0 > 0.1) {
         const sillGeo = new THREE.BoxGeometry(ow + 0.09, 0.028, wallThickM + 0.07);
-        const sillMat = new THREE.MeshStandardMaterial({
-          color: '#E5E1D8',
-          roughness: 0.38,
-          metalness: 0.02,
-        });
-        const sillMesh = new THREE.Mesh(sillGeo, sillMat);
+        const sillMesh = new THREE.Mesh(sillGeo, roomMats.windowSill);
         sillMesh.position.set(cx, y0 - 0.008, -wallThickM / 2 + 0.032);
         sillMesh.receiveShadow = true;
-        sillMesh.userData.disposeMaterial = true;
+        sillMesh.userData.sharedMaterial = true;
+        sillMesh.userData.disposeMaterial = false;
         wallGroup.add(sillMesh);
       }
 
-      // Glass pane
-      const glassGeo = new THREE.PlaneGeometry(
-        Math.max(0.05, ow - frameThick * 2),
-        Math.max(0.05, oh - frameThick * 2)
-      );
-      const glassMat = new THREE.MeshPhysicalMaterial({
-        color: '#CFE8F7',
-        roughness: 0.08,
-        metalness: 0.05,
-        transmission: 0.35,
-        transparent: true,
-        opacity: 0.38,
-        side: THREE.DoubleSide,
-      });
-      const glassMesh = new THREE.Mesh(glassGeo, glassMat);
+      // Fast reflective architectural glass pane (no transmission double-render overhead!)
+      const glassGeo = new THREE.PlaneGeometry(Math.max(0.05, innerW - sealT * 2), Math.max(0.05, innerH - sealT * 2));
+      const glassMesh = new THREE.Mesh(glassGeo, roomMats.windowGlass);
       glassMesh.position.set(cx, cy, frameZ);
-      glassMesh.userData.disposeMaterial = true;
+      glassMesh.userData.sharedMaterial = true;
+      glassMesh.userData.disposeMaterial = false;
       wallGroup.add(glassMesh);
     } else if (op.type === 'door_single' || op.type === 'door_double') {
       const casingW = 0.065;
-      const casingMatColor = '#E7E2D8';
       const addCasing = (bx: number, by: number, bw: number, bh: number) => {
         const g = new THREE.BoxGeometry(bw, bh, wallThickM + 0.024);
-        const m = new THREE.MeshStandardMaterial({ color: casingMatColor, roughness: 0.48 });
-        const mesh = new THREE.Mesh(g, m);
+        const mesh = new THREE.Mesh(g, roomMats.doorCasing);
         mesh.position.set(bx, by, -wallThickM / 2);
-        mesh.userData.disposeMaterial = true;
+        mesh.userData.sharedMaterial = true;
+        mesh.userData.disposeMaterial = false;
         wallGroup.add(mesh);
       };
       // Left, right, and top jambs
@@ -1060,7 +1389,7 @@ function buildWallSegment3D(
       addCasing(u1 - casingW / 2, cy, casingW, oh);
       addCasing(cx, y1 - casingW / 2, ow, casingW);
 
-      // Slightly ajar architectural door leaf (28 deg) + floor swing arc indicator
+      // Slightly ajar architectural door leaf (26 deg) + floor swing arc indicator
       const isDouble = op.type === 'door_double';
       const leafW = isDouble ? (ow - casingW * 2) / 2 - 0.004 : ow - casingW * 2;
       const leafH = oh - casingW - 0.008;
@@ -1070,41 +1399,39 @@ function buildWallSegment3D(
         const pivot = new THREE.Group();
         pivot.position.set(hingeU, 0.006, swingDir > 0 ? 0.004 : -wallThickM - 0.004);
         const openAngleRad = THREE.MathUtils.degToRad(26);
-        // Right-hand rotation around +Y:
-        // If hinge is left (leaf extends +X): rotating by -angle moves tip toward +Z (inward)!
-        // If hinge is right (leaf extends -X): rotating by +angle moves tip toward +Z (inward)!
         pivot.rotation.y = isRightHinge
           ? swingDir * openAngleRad
           : -swingDir * openAngleRad;
 
         const leafGeo = new THREE.BoxGeometry(leafW, leafH, 0.04);
-        const leafMat = new THREE.MeshStandardMaterial({
-          color: '#DDD5C7',
-          roughness: 0.55,
-          metalness: 0.02,
-        });
-        const leafMesh = new THREE.Mesh(leafGeo, leafMat);
+        const leafMesh = new THREE.Mesh(leafGeo, roomMats.doorLeaf);
         leafMesh.position.set(isRightHinge ? -leafW / 2 : leafW / 2, leafH / 2, 0);
         leafMesh.castShadow = true;
         leafMesh.receiveShadow = true;
-        leafMesh.userData.disposeMaterial = true;
+        leafMesh.userData.sharedMaterial = true;
+        leafMesh.userData.disposeMaterial = false;
         pivot.add(leafMesh);
 
-        // Door lever handle
-        const handleGeo = new THREE.BoxGeometry(0.11, 0.018, 0.09);
-        const handleMat = new THREE.MeshStandardMaterial({
-          color: '#27272A',
-          roughness: 0.3,
-          metalness: 0.7,
-        });
-        const handleMesh = new THREE.Mesh(handleGeo, handleMat);
-        handleMesh.position.set(
-          isRightHinge ? -leafW + 0.09 : leafW - 0.09,
-          1.02,
-          0
-        );
-        handleMesh.userData.disposeMaterial = true;
-        pivot.add(handleMesh);
+        // Sculpted architectural lever handle with round rosettes & neck spindle on both sides
+        const hx = isRightHinge ? -leafW + 0.065 : leafW - 0.065;
+        const hy = 1.02;
+        const leverDir = isRightHinge ? 1 : -1;
+        const rosetteGeo = new THREE.CylinderGeometry(0.026, 0.026, 0.008, 18).rotateX(Math.PI / 2);
+        const neckGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.036, 12).rotateX(Math.PI / 2);
+        const gripGeo = new THREE.CylinderGeometry(0.0085, 0.0075, 0.118, 12).rotateZ(Math.PI / 2);
+
+        for (const sideZ of [-1, 1]) {
+          const ros = new THREE.Mesh(rosetteGeo, roomMats.doorHandleMetal);
+          ros.position.set(hx, hy, sideZ * 0.023);
+          ros.userData.sharedMaterial = true;
+          const neck = new THREE.Mesh(neckGeo, roomMats.doorHandleMetal);
+          neck.position.set(hx, hy, sideZ * 0.038);
+          neck.userData.sharedMaterial = true;
+          const grip = new THREE.Mesh(gripGeo, roomMats.doorHandleMetal);
+          grip.position.set(hx + leverDir * 0.052, hy, sideZ * 0.054);
+          grip.userData.sharedMaterial = true;
+          pivot.add(ros, neck, grip);
+        }
         wallGroup.add(pivot);
 
         // Floor 90° door swing clearance arc
@@ -1135,15 +1462,13 @@ function buildWallSegment3D(
         buildDoorLeaf(rightHinge ? u1 - casingW : u0 + casingW, rightHinge);
       }
     } else if (op.type === 'arch') {
-      // Clean finished portal reveal casing
       const trim = 0.032;
-      const matColor = '#E2E8F0';
       const addTrim = (bx: number, by: number, bw: number, bh: number) => {
         const g = new THREE.BoxGeometry(bw, bh, wallThickM + 0.01);
-        const m = new THREE.MeshStandardMaterial({ color: matColor, roughness: 0.7 });
-        const mesh = new THREE.Mesh(g, m);
+        const mesh = new THREE.Mesh(g, roomMats.archTrim);
         mesh.position.set(bx, by, -wallThickM / 2);
-        mesh.userData.disposeMaterial = true;
+        mesh.userData.sharedMaterial = true;
+        mesh.userData.disposeMaterial = false;
         wallGroup.add(mesh);
       };
       addTrim(u0 + trim / 2, cy, trim, oh);
@@ -1152,7 +1477,7 @@ function buildWallSegment3D(
     }
   }
 
-  // 5. WALL-MOUNTED OBSTACLES (Radiators, 230V Sockets, Switches, Pipes, Vents)
+  // 5. WALL-MOUNTED OBSTACLES (Radiators with InstancedMesh fins, 230V Sockets, Switches, Pipes, Vents)
   for (const obs of obstacles) {
     const ow = obs.widthMm * MM_TO_M;
     const oh = obs.heightMm * MM_TO_M;
@@ -1166,46 +1491,41 @@ function buildWallSegment3D(
       wcGroup.position.set(cx, obs.elevationMm * MM_TO_M, 0);
       wallGroup.add(wcGroup);
     } else if (obs.type === 'radiator') {
-      // Main panel radiator body + vertical fin ribs
+      // Main panel radiator body + single InstancedMesh for all vertical fin ribs (1 draw call instead of 28!)
       const bodyGeo = new THREE.BoxGeometry(ow, oh, od);
-      const bodyMat = new THREE.MeshStandardMaterial({
-        color: '#F1F5F9',
-        roughness: 0.32,
-        metalness: 0.25,
-      });
-      const body = new THREE.Mesh(bodyGeo, bodyMat);
+      const body = new THREE.Mesh(bodyGeo, roomMats.radiatorBody);
       body.position.set(cx, cy, cz);
       body.castShadow = true;
       body.receiveShadow = true;
-      body.userData.disposeMaterial = true;
+      body.userData.sharedMaterial = true;
+      body.userData.disposeMaterial = false;
       wallGroup.add(body);
 
       const ribs = Math.max(4, Math.min(28, Math.round(obs.widthMm / 55)));
-      const ribMat = new THREE.MeshStandardMaterial({
-        color: '#CBD5E1',
-        roughness: 0.4,
-        metalness: 0.3,
-      });
-      for (let r = 1; r < ribs; r++) {
-        const rx = obs.offsetMm * MM_TO_M + (r / ribs) * ow;
+      const ribCount = ribs - 1;
+      if (ribCount > 0) {
         const ribGeo = new THREE.BoxGeometry(0.008, oh - 0.03, 0.008);
-        const rib = new THREE.Mesh(ribGeo, ribMat);
-        rib.position.set(rx, cy, od + 0.002);
-        rib.userData.disposeMaterial = r === 1; // share material across ribs
-        wallGroup.add(rib);
+        const ribInst = new THREE.InstancedMesh(ribGeo, roomMats.radiatorRib, ribCount);
+        const dummy = new THREE.Object3D();
+        for (let r = 1; r < ribs; r++) {
+          const rx = obs.offsetMm * MM_TO_M + (r / ribs) * ow;
+          dummy.position.set(rx, cy, od + 0.002);
+          dummy.updateMatrix();
+          ribInst.setMatrixAt(r - 1, dummy.matrix);
+        }
+        ribInst.instanceMatrix.needsUpdate = true;
+        ribInst.userData.sharedMaterial = true;
+        ribInst.userData.disposeMaterial = false;
+        wallGroup.add(ribInst);
       }
     } else if (obs.type === 'pipe') {
       const radius = Math.max(0.025, Math.min(ow, od) / 2);
       const pipeGeo = new THREE.CylinderGeometry(radius, radius, oh, 18);
-      const pipeMat = new THREE.MeshStandardMaterial({
-        color: '#94A3B8',
-        roughness: 0.38,
-        metalness: 0.55,
-      });
-      const pipeMesh = new THREE.Mesh(pipeGeo, pipeMat);
+      const pipeMesh = new THREE.Mesh(pipeGeo, roomMats.pipeMetal);
       pipeMesh.position.set(cx, cy, radius);
       pipeMesh.castShadow = true;
-      pipeMesh.userData.disposeMaterial = true;
+      pipeMesh.userData.sharedMaterial = true;
+      pipeMesh.userData.disposeMaterial = false;
       wallGroup.add(pipeMesh);
     } else {
       // Socket / Switch / Vent plate

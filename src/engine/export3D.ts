@@ -18,6 +18,17 @@ import {
   buildSlidingTrackGroup,
 } from './hardware3D';
 import { buildArchitecturalRoom3D } from './roomMesh3D';
+import {
+  buildPhotoMapsFromImage,
+  generateAbsEdgeBandPBR,
+  generateOsbEdge,
+  generatePlywoodEdge,
+  generateProceduralWoodPBR,
+  generateRawChipboardEdgePBR,
+  getPhotoPbrProfile,
+  heightToNormalCanvas,
+  hexToRgbTuple,
+} from './materials';
 
 import texOsbUrl from '../assets/images/tex_osb3_board_1795690459304.jpg';
 import texOakUrl from '../assets/images/tex_oak_craft_1795344820546.jpg';
@@ -66,29 +77,47 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-/** Loads a bundled JPEG texture onto a 512×512 canvas so GLTFExporter embeds real wood/OSB/concrete PBR maps */
-function loadImageTexture(url: string): Promise<THREE.CanvasTexture | null> {
+interface ExportPbrBundle {
+  map: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+  normalScale: number;
+}
+
+function createExportTex(
+  canvas: HTMLCanvasElement,
+  isColor: boolean,
+  tileX = 1,
+  tileY = tileX
+): THREE.CanvasTexture {
+  const tex = new THREE.CanvasTexture(canvas);
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(tileX, tileY);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Loads a bundled JPEG texture and derives full PBR Albedo + Normal + Roughness maps for GLB export */
+function loadPhotoPbrBundle(
+  matId: MaterialId,
+  url: string
+): Promise<ExportPbrBundle | null> {
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
-        const size = 512;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(null);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, size, size);
-        const tex = new THREE.CanvasTexture(canvas);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.wrapS = THREE.RepeatWrapping;
-        tex.wrapT = THREE.RepeatWrapping;
-        tex.needsUpdate = true;
-        resolve(tex);
+        const profile = getPhotoPbrProfile(matId);
+        const { albedoCanvas, normalCanvas, roughnessCanvas } =
+          buildPhotoMapsFromImage(img, profile, 512, 256);
+        resolve({
+          map: createExportTex(albedoCanvas, true, profile.tileScale),
+          normalMap: createExportTex(normalCanvas, false, profile.tileScale),
+          roughnessMap: createExportTex(roughnessCanvas, false, profile.tileScale),
+          normalScale: profile.normalScale,
+        });
       } catch {
         resolve(null);
       }
@@ -98,30 +127,22 @@ function loadImageTexture(url: string): Promise<THREE.CanvasTexture | null> {
   });
 }
 
-function createProceduralWoodTexture(baseHex: string): THREE.CanvasTexture {
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = baseHex;
-  ctx.fillRect(0, 0, size, size);
-  for (let y = 0; y < size; y += 3) {
-    const wave = Math.sin(y * 0.14) * 14 + Math.cos(y * 0.05) * 8;
-    ctx.fillStyle = wave > 0 ? 'rgba(255,255,255,0.055)' : 'rgba(30,15,5,0.08)';
-    ctx.fillRect(0, y, size, 2);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  return tex;
+function createProceduralWoodPbrBundle(baseHex: string, seed: number): ExportPbrBundle {
+  const rgb = hexToRgbTuple(baseHex);
+  const set = generateProceduralWoodPBR(rgb, seed, 256);
+  const normalCanvas = heightToNormalCanvas(set.height, 1.2);
+  return {
+    map: createExportTex(set.albedo, true, 1.2),
+    normalMap: createExportTex(normalCanvas, false, 1.2),
+    roughnessMap: createExportTex(set.roughness, false, 1.2),
+    normalScale: 0.24,
+  };
 }
 
 /**
  * Builds a clean, self-contained Three.js Group of the current FurnitureProject
- * in true metric meters (1 unit = 1 m) with embedded PBR textures ready for Blender,
- * SketchUp, Fusion 360, AR viewers, or 3D printing slicers.
+ * in true metric meters (1 unit = 1 m) with embedded PBR textures (albedo + normal + roughness)
+ * and preserved board face/edge multi-material groups ready for Blender, SketchUp, Fusion 360, or AR.
  */
 async function buildExportSceneGroup(
   project: FurnitureProject,
@@ -135,21 +156,21 @@ async function buildExportSceneGroup(
   root.name = project.name || 'Stolarz3D_Project';
 
   const geometries: THREE.BufferGeometry[] = [];
-  const materials = new Map<string, THREE.MeshStandardMaterial>();
+  const materials = new Map<string, THREE.Material | THREE.Material[]>();
   const textures: THREE.Texture[] = [];
 
-  // Preload PBR photo maps for GLB so exported models look photorealistic in external 3D apps
-  const loadedTextures = new Map<string, THREE.CanvasTexture>();
+  // Preload full PBR photo & procedural bundles for GLB so exported models look photorealistic externally
+  const loadedBundles = new Map<string, ExportPbrBundle>();
   if (format === 'glb') {
     const usedIds = new Set(project.parts.filter((p) => !p.hidden).map((p) => p.materialId));
     await Promise.all(
       Array.from(usedIds).map(async (matId) => {
         const url = EXPORT_PHOTO_URLS[matId];
         if (url) {
-          const tex = await loadImageTexture(url);
-          if (tex) {
-            loadedTextures.set(matId, tex);
-            textures.push(tex);
+          const bundle = await loadPhotoPbrBundle(matId, url);
+          if (bundle) {
+            loadedBundles.set(matId, bundle);
+            textures.push(bundle.map, bundle.normalMap, bundle.roughnessMap);
           }
         } else if (
           matId === 'pine_timber' ||
@@ -160,9 +181,10 @@ async function buildExportSceneGroup(
           matId === 'larch_wood'
         ) {
           const meta = getMaterialMeta(matId);
-          const tex = createProceduralWoodTexture(meta.swatchFallbackHex || '#D4AC75');
-          loadedTextures.set(matId, tex);
-          textures.push(tex);
+          const seed = matId.length * 131 + 5101;
+          const bundle = createProceduralWoodPbrBundle(meta.swatchFallbackHex || '#D4AC75', seed);
+          loadedBundles.set(matId, bundle);
+          textures.push(bundle.map, bundle.normalMap, bundle.roughnessMap);
         }
       })
     );
@@ -268,37 +290,102 @@ async function buildExportSceneGroup(
     return clean;
   };
 
+  const buildEdgeExportMat = (
+    materialId: string,
+    isRawEdge: boolean
+  ): THREE.MeshStandardMaterial | null => {
+    if (format !== 'glb') return null;
+    if (
+      materialId === 'steel_black' ||
+      materialId === 'steel_galv' ||
+      materialId === 'glass_clear' ||
+      materialId === 'hdf_white' ||
+      materialId === 'hdf_black' ||
+      materialId === 'pine_timber' ||
+      materialId === 'spruce_plank' ||
+      materialId === 'larch_impregnated' ||
+      materialId === 'styrofoam_eps' ||
+      materialId === 'mineral_wool' ||
+      materialId === 'roof_shingle'
+    ) {
+      return null;
+    }
+    const meta = getMaterialMeta(materialId);
+    const set =
+      materialId === 'osb3'
+        ? generateOsbEdge(256)
+        : materialId === 'birch_plywood'
+          ? generatePlywoodEdge(256)
+          : isRawEdge
+            ? generateRawChipboardEdgePBR(256)
+            : generateAbsEdgeBandPBR(
+                hexToRgbTuple(meta.swatchFallbackHex || '#C59B5F'),
+                Boolean(meta.grainDirectional),
+                256
+              );
+    const tileX = materialId === 'osb3' || isRawEdge ? 4.0 : materialId === 'birch_plywood' ? 3.5 : 2.5;
+    const normalCanvas = heightToNormalCanvas(set.height, materialId === 'osb3' ? 2.0 : 1.1);
+    const mapTex = createExportTex(set.albedo, true, tileX, 1.0);
+    const normTex = createExportTex(normalCanvas, false, tileX, 1.0);
+    const roughTex = createExportTex(set.roughness, false, tileX, 1.0);
+    textures.push(mapTex, normTex, roughTex);
+    return new THREE.MeshStandardMaterial({
+      name: `${meta.name}_Krawedz`,
+      color: new THREE.Color('#ffffff'),
+      map: mapTex,
+      normalMap: normTex,
+      normalScale: new THREE.Vector2(0.28, 0.28),
+      roughnessMap: roughTex,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+  };
+
   const getExportMaterial = (
     materialId: string,
-    surfaceFinish?: string
-  ): THREE.MeshStandardMaterial => {
-    const key = `${materialId}__${surfaceFinish || 'matte'}`;
+    surfaceFinish?: string,
+    isRawEdge = false
+  ): THREE.Material | THREE.Material[] => {
+    const key = `${materialId}__${surfaceFinish || 'matte'}__${isRawEdge ? 'raw' : 'banded'}`;
     const cached = materials.get(key);
     if (cached) return cached;
     const meta = getMaterialMeta(materialId);
     const isMetal = meta.category === 'Stal i szkło' && Boolean(meta.barLengthMm);
     const isGlass = materialId === 'glass_clear';
-    const tex = loadedTextures.get(materialId) ?? null;
+    const bundle = loadedBundles.get(materialId) ?? null;
     const baseRoughness = isGlass
-      ? 0.08
+      ? 0.06
       : isMetal
-        ? 0.32
+        ? 0.3
         : surfaceFinish === 'gloss'
-          ? 0.14
+          ? 0.12
           : surfaceFinish === 'satin'
             ? 0.38
-            : 0.72;
-    const mat = new THREE.MeshStandardMaterial({
+            : bundle
+              ? 1.0
+              : 0.72;
+    const faceMat = new THREE.MeshStandardMaterial({
       name: meta.name,
-      color: tex ? new THREE.Color('#ffffff') : new THREE.Color(meta.swatchFallbackHex || '#C59B5F'),
-      map: tex,
+      color: bundle ? new THREE.Color('#ffffff') : new THREE.Color(meta.swatchFallbackHex || '#C59B5F'),
+      map: bundle?.map ?? null,
+      normalMap: bundle?.normalMap ?? null,
+      normalScale: bundle
+        ? new THREE.Vector2(
+            bundle.normalScale * (surfaceFinish === 'gloss' ? 0.3 : 1.0),
+            bundle.normalScale * (surfaceFinish === 'gloss' ? 0.3 : 1.0)
+          )
+        : new THREE.Vector2(1, 1),
+      roughnessMap: surfaceFinish === 'gloss' ? null : (bundle?.roughnessMap ?? null),
       roughness: baseRoughness,
-      metalness: isMetal ? 0.85 : 0.0,
+      metalness: isMetal ? 0.86 : 0.0,
       transparent: isGlass,
-      opacity: isGlass ? 0.35 : 1,
+      opacity: isGlass ? 0.32 : 1,
     });
-    materials.set(key, mat);
-    return mat;
+
+    const edgeMat = buildEdgeExportMat(materialId, isRawEdge);
+    const result: THREE.Material | THREE.Material[] = edgeMat ? [faceMat, edgeMat] : faceMat;
+    materials.set(key, result);
+    return result;
   };
 
   const furnitureGroup = new THREE.Group();
@@ -365,7 +452,10 @@ async function buildExportSceneGroup(
 
     const geo = sanitizeExportGeometry(buildPartGeometry(part));
     geometries.push(geo);
-    const mat = getExportMaterial(part.materialId, part.surfaceFinish);
+    const isRawEdge = Boolean(part.edgeBanding && part.edgeBanding.thicknessMm === 0);
+    const rawMat = getExportMaterial(part.materialId, part.surfaceFinish, isRawEdge);
+    // Use multi-material array only when geometry still carries face/edge groups
+    const mat = Array.isArray(rawMat) && geo.groups.length === 0 ? rawMat[0] : rawMat;
     const mesh = new THREE.Mesh(geo, mat);
     mesh.name = part.name;
     mesh.position.set(
@@ -446,14 +536,19 @@ async function buildExportSceneGroup(
   const dispose = () => {
     for (const g of geometries) g.dispose();
     for (const t of textures) t.dispose();
-    materials.forEach((m) => m.dispose());
+    materials.forEach((m) => {
+      if (Array.isArray(m)) m.forEach((sub) => sub.dispose());
+      else m.dispose();
+    });
     root.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
         obj.geometry?.dispose();
-        if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m.dispose());
-        } else if (obj.material) {
-          obj.material.dispose();
+        if (!obj.userData.sharedMaterial) {
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else if (obj.material) {
+            obj.material.dispose();
+          }
         }
       }
     });

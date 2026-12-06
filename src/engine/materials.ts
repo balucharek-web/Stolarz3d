@@ -45,6 +45,11 @@ interface PhotoPbrProfile {
   edgeStyle: 'osb' | 'plywood' | 'melamine' | 'metal';
   /** Base pigment RGB for matching ABS edge-band material */
   edgeRgb: [number, number, number];
+  /** Optional micro-cavity AO intensity (0..1) */
+  aoIntensity?: number;
+  /** Optional physical anisotropy (0..1) for brushed/spangled metals */
+  anisotropy?: number;
+  anisotropyRotation?: number;
 }
 
 const DEFAULT_CUSTOM_PROFILE: PhotoPbrProfile = {
@@ -82,6 +87,7 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     isSeamlessScan: true,
     edgeStyle: 'osb',
     edgeRgb: [204, 158, 96],
+    aoIntensity: 0.58,
   },
   oak_craft: {
     highPassRadius: 4,
@@ -99,6 +105,7 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     isSeamlessScan: true,
     edgeStyle: 'melamine',
     edgeRgb: [192, 146, 94],
+    aoIntensity: 0.48,
   },
   walnut: {
     highPassRadius: 4,
@@ -116,6 +123,7 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     isSeamlessScan: true,
     edgeStyle: 'melamine',
     edgeRgb: [96, 66, 46],
+    aoIntensity: 0.46,
   },
   birch_plywood: {
     highPassRadius: 4,
@@ -133,6 +141,7 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     isSeamlessScan: true,
     edgeStyle: 'plywood',
     edgeRgb: [228, 206, 174],
+    aoIntensity: 0.36,
   },
   concrete_top: {
     highPassRadius: 5,
@@ -150,6 +159,7 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     isSeamlessScan: true,
     edgeStyle: 'melamine',
     edgeRgb: [152, 155, 153],
+    aoIntensity: 0.52,
   },
   steel_galv: {
     highPassRadius: 4,
@@ -167,6 +177,9 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     isSeamlessScan: true,
     edgeStyle: 'metal',
     edgeRgb: [172, 179, 186],
+    aoIntensity: 0.28,
+    anisotropy: 0.38,
+    anisotropyRotation: 0.22,
   },
 };
 
@@ -314,7 +327,7 @@ function separableToroidalBlur(
 }
 
 /** Sobel filter converting a normalized height buffer/canvas into a crisp Tangent-Space Normal Map */
-function heightToNormalCanvas(
+export function heightToNormalCanvas(
   heightCanvas: HTMLCanvasElement,
   strength: number
 ): HTMLCanvasElement {
@@ -362,14 +375,51 @@ function heightToNormalCanvas(
   return outCanvas;
 }
 
+/** Extracts a subtle micro-cavity Ambient Occlusion canvas from a height map (pores/grooves darkened, ridges white) */
+export function heightToAoCanvas(
+  heightCanvas: HTMLCanvasElement,
+  cavityStrength = 0.7
+): HTMLCanvasElement {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const srcCtx = heightCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+  const count = w * h;
+  const heightArr = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    heightArr[i] = srcData[i * 4] / 255;
+  }
+  const blurR = Math.max(1, Math.round(w / 96));
+  const localAvg = w === h ? separableToroidalBlur(heightArr, w, blurR) : heightArr;
+
+  const [aoCanvas, aoCtx] = createCanvas(w);
+  aoCanvas.height = h;
+  const aoImg = aoCtx.createImageData(w, h);
+  const dst = aoImg.data;
+  for (let i = 0; i < count; i++) {
+    const hVal = heightArr[i];
+    // Darken only concave cavities (below local average or deep pits)
+    const cavity = Math.max(0, localAvg[i] - hVal) * 2.2 + Math.max(0, 0.45 - hVal) * 0.45;
+    const ao = Math.max(0.28, Math.min(1.0, 1.0 - cavity * cavityStrength));
+    const byte = Math.round(ao * 255);
+    const idx = i * 4;
+    dst[idx] = byte;
+    dst[idx + 1] = byte;
+    dst[idx + 2] = byte;
+    dst[idx + 3] = 255;
+  }
+  aoCtx.putImageData(aoImg, 0, 0);
+  return aoCanvas;
+}
+
 /**
  * Physically-calibrated PBR map extractor:
  * - Preserves 100% razor-sharp photographic Albedo (no destructive patch quilting!)
  * - Extracts High-Pass micro-pores / fibers / pinholes for Tangent-Space Normals so broad
  *   dark color clouds & knots never become bumpy plastic craters!
- * - Builds physically-grounded Roughness maps (micro-pores rougher, smooth ridges/crystals cleaner).
+ * - Builds physically-grounded Roughness & Micro-Cavity AO maps.
  */
-function buildPhotoMapsFromImage(
+export function buildPhotoMapsFromImage(
   img: HTMLImageElement,
   profile: PhotoPbrProfile,
   albedoSize: number,
@@ -378,6 +428,7 @@ function buildPhotoMapsFromImage(
   albedoCanvas: HTMLCanvasElement;
   normalCanvas: HTMLCanvasElement;
   roughnessCanvas: HTMLCanvasElement;
+  aoCanvas: HTMLCanvasElement;
 } {
   const rawSquare = drawSquareCropped(img, albedoSize);
   const albedoCanvas = profile.isSeamlessScan
@@ -406,6 +457,10 @@ function buildPhotoMapsFromImage(
   const roughImg = roughCtx.createImageData(derivedSize, derivedSize);
   const rDst = roughImg.data;
 
+  const [aoCanvas, aoCtx] = createCanvas(derivedSize);
+  const aoImg = aoCtx.createImageData(derivedSize, derivedSize);
+  const aDst = aoImg.data;
+
   const hpW = profile.highPassWeight;
   const macroW = 1 - hpW;
   const roughSpan = profile.roughMax - profile.roughMin;
@@ -433,17 +488,31 @@ function buildPhotoMapsFromImage(
     rDst[idx + 1] = rVal;
     rDst[idx + 2] = rVal;
     rDst[idx + 3] = 255;
+
+    // Micro-cavity AO: darken deep pores, wood grain fissures & OSB strand gaps while keeping flat faces 1.0
+    const cavityDepth = Math.max(0, -hp * 3.4);
+    const aoVal = Math.round(Math.max(0.32, Math.min(1.0, 1.0 - cavityDepth * 0.72)) * 255);
+    aDst[idx] = aoVal;
+    aDst[idx + 1] = aoVal;
+    aDst[idx + 2] = aoVal;
+    aDst[idx + 3] = 255;
   }
 
   lumCtx.putImageData(srcImg, 0, 0);
   roughCtx.putImageData(roughImg, 0, 0);
+  aoCtx.putImageData(aoImg, 0, 0);
 
   const normalCanvas = heightToNormalCanvas(lumCanvas, profile.normalStrength);
-  return { albedoCanvas, normalCanvas, roughnessCanvas: roughCanvas };
+  return { albedoCanvas, normalCanvas, roughnessCanvas: roughCanvas, aoCanvas };
+}
+
+/** Public lookup of photo PBR profile so export3D.ts generates identical PBR normal/roughness maps */
+export function getPhotoPbrProfile(id: MaterialId): PhotoPbrProfile {
+  return PHOTO_PROFILES[id] || DEFAULT_CUSTOM_PROFILE;
 }
 
 /** Compressed cross-section edge texture for cut OSB-3 board edges (color-matched to golden pine/spruce OSB-3) */
-function generateOsbEdge(size = 256): PBRCanvasSet {
+export function generateOsbEdge(size = 256): PBRCanvasSet {
   const rng = createRng(3099);
   const [albedo, ctx] = createCanvas(size);
   const [height, hctx] = createCanvas(size);
@@ -477,7 +546,7 @@ function generateOsbEdge(size = 256): PBRCanvasSet {
 }
 
 /** Authentic 13-ply laminated Baltic birch plywood edge texture with phenolic glue lines & end-grain pores */
-function generatePlywoodEdge(size = 256): PBRCanvasSet {
+export function generatePlywoodEdge(size = 256): PBRCanvasSet {
   const rng = createRng(4088);
   const [albedo, ctx] = createCanvas(size);
   const [height, hctx] = createCanvas(size);
@@ -535,7 +604,7 @@ function generatePlywoodEdge(size = 256): PBRCanvasSet {
  * Features matched decor pigment, fine longitudinal satin grain, and ultra-subtle hairline
  * adhesive seam right at the top/bottom 3.5% of board thickness (as seen in Egger/PRO100 renders).
  */
-function generateAbsEdgeBandPBR(
+export function generateAbsEdgeBandPBR(
   rgb: [number, number, number],
   hasWoodStreaks: boolean,
   size = 256
@@ -588,7 +657,7 @@ function generateAbsEdgeBandPBR(
  * Authentic 3-layer raw Kronospan/Egger P2 particleboard core edge (fine dense outer skins,
  * coarser pressed wood chip center) shown on explicitly unbanded cut edges (thicknessMm === 0).
  */
-function generateRawChipboardEdgePBR(size = 256): PBRCanvasSet {
+export function generateRawChipboardEdgePBR(size = 256): PBRCanvasSet {
   const rng = createRng(9127);
   const [albedo, ctx] = createCanvas(size);
   const [height, hctx] = createCanvas(size);
@@ -712,7 +781,7 @@ function generateArchitecturalMattePBR(
  * Uses multi-octave toroidal fBm value noise, stretched longitudinal wood vessels, subtle
  * warm/cool heartwood modulation, and pore-only micro-height (no synthetic zebra sine-stripes!).
  */
-function generateProceduralWoodPBR(
+export function generateProceduralWoodPBR(
   rgb: [number, number, number],
   seed: number,
   size = 512
@@ -1063,7 +1132,7 @@ function generatePlankCladdingPBR(
 /** UI Swatch URLs — supports custom uploaded photos as well as built-in studio scans */
 const swatchCache = new Map<MaterialId, string>();
 
-function hexToRgbTuple(hex: string): [number, number, number] {
+export function hexToRgbTuple(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
   const n = parseInt(clean.length === 6 ? clean : 'B89B72', 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
@@ -1332,18 +1401,31 @@ export class MaterialLibrary {
       envMapIntensity?: number;
       tileScaleX?: number;
       tileScaleY?: number;
+      aoIntensity?: number;
+      anisotropy?: number;
+      anisotropyRotation?: number;
     }
   ): THREE.MeshPhysicalMaterial {
     const normalCanvas = heightToNormalCanvas(set.height, opts.normalStrength);
     const tx = opts.tileScaleX ?? 1;
     const ty = opts.tileScaleY ?? tx;
+    let aoTex: THREE.CanvasTexture | null = null;
+    if ((opts.aoIntensity ?? 0) > 0.01 && !this.isSoftwareGl) {
+      const aoCanvas = heightToAoCanvas(set.height, 0.72);
+      aoTex = this.createCanvasTex(aoCanvas, false, tx, ty, ownerKey);
+      aoTex.channel = 0; // Reuse world-scale primary UV channel without duplicating uv1
+    }
     return new THREE.MeshPhysicalMaterial({
       map: this.createCanvasTex(set.albedo, true, tx, ty, ownerKey),
       normalMap: this.createCanvasTex(normalCanvas, false, tx, ty, ownerKey),
       normalScale: new THREE.Vector2(opts.normalScale, opts.normalScale),
       roughnessMap: this.createCanvasTex(set.roughness, false, tx, ty, ownerKey),
+      aoMap: aoTex,
+      aoMapIntensity: opts.aoIntensity ?? 0,
       roughness: opts.roughness,
       metalness: opts.metalness,
+      anisotropy: opts.anisotropy ?? 0,
+      anisotropyRotation: opts.anisotropyRotation ?? 0,
       clearcoat: opts.clearcoat ?? 0,
       clearcoatRoughness: opts.clearcoatRoughness ?? 0.5,
       specularIntensity: opts.specularIntensity ?? 0.5,
@@ -1362,6 +1444,8 @@ export class MaterialLibrary {
       color: new THREE.Color(FALLBACK_COLORS[id] ?? getMaterialMeta(id).swatchFallbackHex),
       roughness: 0.74,
       metalness: profile.metalness,
+      anisotropy: profile.anisotropy ?? 0,
+      anisotropyRotation: profile.anisotropyRotation ?? 0,
       clearcoat: profile.clearcoat,
       clearcoatRoughness: profile.clearcoatRoughness,
       specularIntensity: profile.specularIntensity,
@@ -1378,7 +1462,7 @@ export class MaterialLibrary {
       const albedoSize = this.isSoftwareGl ? 512 : this.isMobileGpu ? 512 : 1024;
       const derivedSize = this.isSoftwareGl ? 256 : this.isMobileGpu ? 384 : 512;
 
-      const { albedoCanvas, normalCanvas, roughnessCanvas } =
+      const { albedoCanvas, normalCanvas, roughnessCanvas, aoCanvas } =
         buildPhotoMapsFromImage(img, profile, albedoSize, derivedSize);
 
       const albedoTex = this.createCanvasTex(
@@ -1402,6 +1486,17 @@ export class MaterialLibrary {
         profile.tileScale,
         ownerKey
       );
+      let aoTex: THREE.CanvasTexture | null = null;
+      if ((profile.aoIntensity ?? 0) > 0.01 && !this.isSoftwareGl) {
+        aoTex = this.createCanvasTex(
+          aoCanvas,
+          false,
+          profile.tileScale,
+          profile.tileScale,
+          ownerKey
+        );
+        aoTex.channel = 0; // Sample micro-cavity AO using primary UV channel
+      }
 
       mat.color.set('#FFFFFF');
       mat.map = albedoTex;
@@ -1409,6 +1504,10 @@ export class MaterialLibrary {
       mat.normalScale = new THREE.Vector2(profile.normalScale, profile.normalScale);
       mat.roughnessMap = roughTex;
       mat.roughness = 1.0;
+      if (aoTex) {
+        mat.aoMap = aoTex;
+        mat.aoMapIntensity = profile.aoIntensity ?? 0.45;
+      }
       mat.needsUpdate = true;
 
       const xMat = this.xrayMaterials.get(id);
@@ -1432,6 +1531,10 @@ export class MaterialLibrary {
         );
         primary.roughnessMap = fin === 'gloss' ? null : roughTex;
         primary.roughness = fin === 'gloss' ? 0.12 : 0.52;
+        if (aoTex) {
+          primary.aoMap = aoTex;
+          primary.aoMapIntensity = (profile.aoIntensity ?? 0.45) * (fin === 'gloss' ? 0.45 : 0.8);
+        }
         primary.needsUpdate = true;
       });
 
@@ -1706,28 +1809,36 @@ export class MaterialLibrary {
           normalStrength: 0.65,
           normalScale: 0.1,
           roughness: 1.0,
-          metalness: 0.62,
+          metalness: 0.68,
+          anisotropy: 0.24,
+          anisotropyRotation: 0.0,
           clearcoat: 0.06,
           clearcoatRoughness: 0.44,
-          specularIntensity: 0.85,
-          envMapIntensity: 1.08,
+          specularIntensity: 0.88,
+          envMapIntensity: 1.12,
           tileScaleX: 10.0,
           tileScaleY: 10.0,
         }
       );
     } else if (id === 'glass_clear') {
+      // Physically-correct architectural float glass:
+      // GPU path uses transmission WITHOUT transparent:true (eliminates depth-sorting artifacts behind glass doors!)
+      // plus subtle float-glass green attenuationColor at edges. Software WebGL falls back to clean alpha glass.
       result = new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color('#D4ECEE'),
-        roughness: 0.05,
-        metalness: 0.04,
-        transmission: this.isSoftwareGl ? 0 : 0.88,
-        transparent: true,
-        opacity: this.isSoftwareGl ? 0.34 : 1,
+        color: new THREE.Color(this.isSoftwareGl ? '#D4ECEE' : '#F4FAFA'),
+        roughness: 0.04,
+        metalness: 0.02,
+        transmission: this.isSoftwareGl ? 0 : 0.9,
+        transparent: this.isSoftwareGl,
+        opacity: this.isSoftwareGl ? 0.32 : 1.0,
         ior: 1.52,
-        thickness: 0.012,
+        thickness: 0.014,
+        attenuationColor: new THREE.Color('#C4E6DE'),
+        attenuationDistance: 0.45,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.05,
-        depthWrite: false,
+        clearcoatRoughness: 0.04,
+        envMapIntensity: 1.25,
+        depthWrite: !this.isSoftwareGl,
       });
     } else if (id === 'pine_timber') {
       result = this.buildProceduralPbrMat(
@@ -1742,6 +1853,7 @@ export class MaterialLibrary {
           envMapIntensity: 0.56,
           tileScaleX: 1.2,
           tileScaleY: 1.2,
+          aoIntensity: 0.46,
         }
       );
     } else if (id === 'spruce_plank') {
@@ -1757,6 +1869,7 @@ export class MaterialLibrary {
           envMapIntensity: 0.56,
           tileScaleX: 1.35,
           tileScaleY: 1.35,
+          aoIntensity: 0.58,
         }
       );
     } else if (id === 'larch_impregnated') {
@@ -1772,6 +1885,7 @@ export class MaterialLibrary {
           envMapIntensity: 0.6,
           tileScaleX: 1.2,
           tileScaleY: 1.2,
+          aoIntensity: 0.48,
         }
       );
     } else if (id === 'styrofoam_eps') {
@@ -1787,6 +1901,7 @@ export class MaterialLibrary {
           envMapIntensity: 0.48,
           tileScaleX: 6.5,
           tileScaleY: 6.5,
+          aoIntensity: 0.44,
         }
       );
     } else if (id === 'mineral_wool') {
@@ -1802,6 +1917,7 @@ export class MaterialLibrary {
           envMapIntensity: 0.34,
           tileScaleX: 3.5,
           tileScaleY: 3.5,
+          aoIntensity: 0.55,
         }
       );
     } else if (id === 'roof_shingle') {
@@ -1817,6 +1933,7 @@ export class MaterialLibrary {
           envMapIntensity: 0.44,
           tileScaleX: 2.2,
           tileScaleY: 2.2,
+          aoIntensity: 0.65,
         }
       );
     } else {
@@ -1841,13 +1958,15 @@ export class MaterialLibrary {
         normalStrength: meta.grainDirectional ? 1.15 : isSteel ? 0.6 : 0.42,
         normalScale: meta.grainDirectional ? 0.2 : isSteel ? 0.1 : 0.08,
         roughness: 1.0,
-        metalness: isSteel ? 0.62 : 0.0,
+        metalness: isSteel ? 0.68 : 0.0,
+        anisotropy: isSteel ? 0.34 : 0,
         clearcoat: isSteel ? 0.06 : 0.0,
         clearcoatRoughness: 0.46,
-        specularIntensity: isSteel ? 0.82 : isSolidConstruction ? 0.3 : 0.45,
-        envMapIntensity: isSteel ? 1.05 : isSolidConstruction ? 0.5 : 0.66,
+        specularIntensity: isSteel ? 0.85 : isSolidConstruction ? 0.3 : 0.45,
+        envMapIntensity: isSteel ? 1.08 : isSolidConstruction ? 0.5 : 0.66,
         tileScaleX: meta.grainDirectional ? 1.0 : 8.0,
         tileScaleY: meta.grainDirectional ? 1.0 : 8.0,
+        aoIntensity: meta.grainDirectional ? 0.42 : 0,
       });
 
       if (isSteel || isSolidConstruction) {

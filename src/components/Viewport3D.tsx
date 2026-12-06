@@ -10,6 +10,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   CameraPreset,
   EditorTool,
@@ -974,12 +979,119 @@ function snapWorldPointToPartOsnap(
   };
 }
 
+/** Builds a lightweight studio cyclorama sky dome with smooth vertical photography gradient */
+function buildStudioCycloramaDome(): {
+  mesh: THREE.Mesh;
+  material: THREE.ShaderMaterial;
+} {
+  const geo = new THREE.SphereGeometry(32, 24, 16);
+  const material = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      uTopColor: { value: new THREE.Color('#DDE3EC') },
+      uHorizonColor: { value: new THREE.Color('#F2F4F8') },
+      uBottomColor: { value: new THREE.Color('#E3E7EE') },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uTopColor;
+      uniform vec3 uHorizonColor;
+      uniform vec3 uBottomColor;
+      varying vec3 vWorldPos;
+      void main() {
+        float h = normalize(vWorldPos).y;
+        vec3 col = h >= 0.0
+          ? mix(uHorizonColor, uTopColor, smoothstep(0.0, 0.72, h))
+          : mix(uHorizonColor, uBottomColor, smoothstep(0.0, 0.45, -h));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.renderOrder = -100;
+  mesh.frustumCulled = false;
+  return { mesh, material };
+}
+
+/** Bakes 3 thematic PMREM studio IBL reflection maps (neutral daylight, warm timber/home, dark studio) */
+function buildThematicEnvTextures(renderer: THREE.WebGLRenderer): {
+  neutral: THREE.Texture;
+  warm: THREE.Texture;
+  dark: THREE.Texture;
+} {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const bakeVariant = (tintHex: string, intensityScale: number): THREE.Texture => {
+    const envScene = new RoomEnvironment();
+    const tint = new THREE.Color(tintHex);
+    envScene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const mat = obj.material as THREE.MeshBasicMaterial | THREE.MeshStandardMaterial;
+        if ('emissive' in mat && mat.emissive) {
+          mat.emissive.multiply(tint);
+          if ('emissiveIntensity' in mat) {
+            mat.emissiveIntensity *= intensityScale;
+          }
+        }
+        if ('color' in mat && mat.color) {
+          mat.color.multiply(tint);
+        }
+      }
+    });
+    const rt = pmrem.fromScene(envScene, 0.04);
+    envScene.dispose();
+    return rt.texture;
+  };
+
+  const neutral = bakeVariant('#FFFFFF', 1.0);
+  const warm = bakeVariant('#FFF0D4', 0.96);
+  const dark = bakeVariant('#9BB0CC', 0.72);
+  pmrem.dispose();
+  return { neutral, warm, dark };
+}
+
+/** Subtle architectural diagonal wood-cut hatch texture for solid stencil section caps */
+function createSectionHatchTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#D9B68C';
+  ctx.fillRect(0, 0, size, size);
+  ctx.strokeStyle = 'rgba(92, 58, 28, 0.38)';
+  ctx.lineWidth = 2.5;
+  for (let i = -size; i < size * 2; i += 14) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + size, size);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.repeat.set(8, 8);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function disposeObjectTree(obj: THREE.Object3D) {
   obj.traverse((child) => {
     if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments || child instanceof THREE.Line) {
-      child.geometry?.dispose();
+      if (!child.userData.sharedGeometry) {
+        child.geometry?.dispose();
+      }
       // Only dispose non-pooled materials (outlines, handles, fasteners, guides)
-      if (child.userData.disposeMaterial) {
+      if (child.userData.disposeMaterial && !child.userData.sharedMaterial) {
         if (Array.isArray(child.material)) {
           child.material.forEach((m) => m.dispose());
         } else {
@@ -1146,6 +1258,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       contactShadow: THREE.Mesh;
       contactShadowMat: THREE.MeshBasicMaterial;
       gridHelper: THREE.GridHelper;
+      cycloramaMat: THREE.ShaderMaterial;
+      sectionHatchTex: THREE.CanvasTexture;
+      envTextures: { neutral: THREE.Texture; warm: THREE.Texture; dark: THREE.Texture };
+      composer: EffectComposer | null;
+      renderPass: RenderPass | null;
+      gtaoPass: GTAOPass | null;
+      bloomPass: UnrealBloomPass | null;
+      outputPass: OutputPass | null;
+      renderCurrentFrame: () => void;
       isSoftwareGl: boolean;
       clearPendingMeasure: () => void;
       requestRender: () => void;
@@ -1289,17 +1410,41 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           const targetMax = rt.isSoftwareGl ? Math.min(2560, maxTex) : Math.min(3840, maxTex);
           const outW = aspect >= 1 ? targetMax : Math.round(targetMax * aspect);
           const outH = aspect >= 1 ? Math.round(targetMax / aspect) : targetMax;
+          const prevShadowSize = rt.keyLight.shadow.mapSize.clone();
+          const boostedShadow = !rt.isSoftwareGl && maxTex >= 4096;
           try {
+            if (boostedShadow) {
+              rt.keyLight.shadow.mapSize.set(4096, 4096);
+              rt.keyLight.shadow.map?.dispose();
+              rt.keyLight.shadow.map = null;
+            }
             rt.renderer.setPixelRatio(1);
             rt.renderer.setSize(outW, outH, false);
-            rt.renderer.render(rt.scene, rt.camera);
+            if (rt.composer) {
+              rt.composer.setPixelRatio(1);
+              rt.composer.setSize(outW, outH);
+              rt.gtaoPass?.setSize(outW, outH);
+              rt.bloomPass?.setSize(outW, outH);
+            }
+            rt.renderCurrentFrame();
             dataUrl = rt.renderer.domElement.toDataURL('image/png');
           } finally {
+            if (boostedShadow) {
+              rt.keyLight.shadow.mapSize.copy(prevShadowSize);
+              rt.keyLight.shadow.map?.dispose();
+              rt.keyLight.shadow.map = null;
+            }
             rt.renderer.setPixelRatio(prevPr);
             rt.renderer.setSize(prevSize.x, prevSize.y, false);
+            if (rt.composer) {
+              rt.composer.setPixelRatio(prevPr);
+              rt.composer.setSize(prevSize.x, prevSize.y);
+              rt.gtaoPass?.setSize(prevSize.x, prevSize.y);
+              rt.bloomPass?.setSize(prevSize.x, prevSize.y);
+            }
           }
         } else {
-          rt.renderer.render(rt.scene, rt.camera);
+          rt.renderCurrentFrame();
           dataUrl = rt.renderer.domElement.toDataURL('image/png');
         }
 
@@ -1326,6 +1471,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       const renderer = new THREE.WebGLRenderer({
         antialias: !isSoftwareGl,
+        stencil: true,
         powerPreference: 'high-performance',
         preserveDrawingBuffer: false,
       });
@@ -1344,14 +1490,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       const scene = new THREE.Scene();
       const initialLight = LIGHTING_CONFIGS[propsRef.current.lighting];
       scene.background = new THREE.Color(initialLight.bg);
-      scene.fog = new THREE.Fog(initialLight.bg, 7.5, 22);
+      scene.fog = new THREE.Fog(initialLight.bg, 9.5, 28);
 
-      // Studio PBR Environment Reflections (on all devices)
-      const pmrem = new THREE.PMREMGenerator(renderer);
-      const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-      scene.environment = envTex;
+      // Studio Cyclorama vertical gradient backdrop dome
+      const { mesh: cycloramaDome, material: cycloramaMat } = buildStudioCycloramaDome();
+      scene.add(cycloramaDome);
+
+      // Thematic Studio PBR IBL Reflections (neutral daylight / warm timber / dark studio)
+      const envTextures = buildThematicEnvTextures(renderer);
+      scene.environment = envTextures.neutral;
       scene.environmentIntensity = initialLight.envIntensity;
-      pmrem.dispose();
 
       const isTouchDevice =
         (typeof window !== 'undefined' &&
@@ -1544,6 +1692,74 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       scene.add(sectionFrameRoot);
 
       const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+      const sectionHatchTex = createSectionHatchTexture();
+
+      // GPU Post-Processing Pipeline: 4x MSAA HDR RenderTarget -> GTAO (crevice AO) -> Subtle HDR LED Bloom -> ACES Output
+      let composer: EffectComposer | null = null;
+      let renderPass: RenderPass | null = null;
+      let gtaoPass: GTAOPass | null = null;
+      let bloomPass: UnrealBloomPass | null = null;
+      let outputPass: OutputPass | null = null;
+      let composerTarget: THREE.WebGLRenderTarget | null = null;
+
+      if (!isSoftwareGl && renderer.capabilities.isWebGL2) {
+        try {
+          composerTarget = new THREE.WebGLRenderTarget(Math.max(1, width), Math.max(1, height), {
+            samples: 4,
+            type: THREE.HalfFloatType,
+            stencilBuffer: true,
+          });
+          composer = new EffectComposer(renderer, composerTarget);
+          composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+          composer.setSize(Math.max(1, width), Math.max(1, height));
+
+          renderPass = new RenderPass(scene, camera);
+          composer.addPass(renderPass);
+
+          gtaoPass = new GTAOPass(scene, camera, Math.max(1, width), Math.max(1, height));
+          gtaoPass.output = GTAOPass.OUTPUT.Default;
+          gtaoPass.blendIntensity = 0.58;
+          gtaoPass.updateGtaoMaterial({
+            radius: 0.16,
+            distanceExponent: 1.4,
+            thickness: 0.12,
+            distanceFallOff: 0.9,
+            scale: 1.0,
+            samples: isTouchDevice ? 8 : 12,
+          });
+          gtaoPass.updatePdMaterial({
+            lumaPhi: 10,
+            depthPhi: 2,
+            normalPhi: 3,
+            radius: 4,
+            radiusExponent: 1.5,
+            rings: 2,
+            samples: isTouchDevice ? 8 : 12,
+          });
+          composer.addPass(gtaoPass);
+
+          bloomPass = new UnrealBloomPass(
+            new THREE.Vector2(Math.max(1, width), Math.max(1, height)),
+            0.22,
+            0.35,
+            1.08
+          );
+          bloomPass.enabled = false;
+          composer.addPass(bloomPass);
+
+          outputPass = new OutputPass();
+          composer.addPass(outputPass);
+        } catch {
+          // Graceful fallback to direct WebGLRenderer if GPU rejects HalfFloat MSAA targets
+          composerTarget?.dispose();
+          composerTarget = null;
+          composer = null;
+          renderPass = null;
+          gtaoPass = null;
+          bloomPass = null;
+          outputPass = null;
+        }
+      }
 
       // Screw placement hover preview marker (dynamically tinted Green=OK / Red=Invalid)
       const screwPreview = new THREE.Group();
@@ -1837,6 +2053,24 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         runtimeRef.current?.hardwareRuntime?.update(opnAmt, expAmt, partNodes);
       }
 
+      const renderCurrentFrame = () => {
+        const curProps = propsRef.current;
+        const useComposer = Boolean(composer && !isSoftwareGl);
+        if (useComposer && composer && renderPass && gtaoPass && bloomPass) {
+          renderPass.camera = camera;
+          gtaoPass.camera = camera;
+          // GTAO shines in solid perspective view; disable cleanly in X-ray, orthographic, or active stencil section cut
+          gtaoPass.enabled =
+            !curProps.xrayMode &&
+            currentProjection === 'perspective' &&
+            !curProps.sectionPlane?.enabled;
+          bloomPass.enabled = Boolean(curProps.ledUnderCabinet || curProps.presentationMode);
+          composer.render();
+        } else {
+          renderer.render(scene, camera);
+        }
+      };
+
       function requestRender() {
         if (disposed) return;
         if (renderBusy) {
@@ -1961,7 +2195,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             }
           }
 
-          renderer.render(scene, camera);
+          renderCurrentFrame();
           syncMeasureOverlay();
 
           const done = () => {
@@ -2171,6 +2405,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         camHasOrthoTarget = false;
         (orbit as unknown as { object: THREE.Camera }).object = camera;
         transform.camera = camera;
+        if (renderPass) renderPass.camera = camera;
+        if (gtaoPass) gtaoPass.camera = camera;
         if (runtimeRef.current) {
           runtimeRef.current.camera = camera;
         }
@@ -2512,6 +2748,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         contactShadow,
         contactShadowMat,
         gridHelper,
+        cycloramaMat,
+        sectionHatchTex,
+        envTextures,
+        composer,
+        renderPass,
+        gtaoPass,
+        bloomPass,
+        outputPass,
+        renderCurrentFrame,
         isSoftwareGl,
         clearPendingMeasure,
         requestRender,
@@ -4027,10 +4272,18 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         updateCameraLimits();
         clampCameraToProjectBounds();
         renderer.setSize(w, h, false);
+        if (composer) {
+          composer.setSize(w, h);
+          gtaoPass?.setSize(w, h);
+          bloomPass?.setSize(w, h);
+        }
         requestRender();
       });
       resizeObserver.observe(container);
       renderer.setSize(width, height, false);
+      if (composer) {
+        composer.setSize(width, height);
+      }
 
       if (!isSoftwareGl) {
         renderer.compile(scene, camera);
@@ -4072,11 +4325,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         contactShadow.geometry.dispose();
         contactShadowMat.dispose();
         contactShadowTex.dispose();
+        cycloramaDome.geometry.dispose();
+        cycloramaMat.dispose();
+        sectionHatchTex.dispose();
         ringGeo.dispose();
         ringMat.dispose();
         pinGeo.dispose();
         pinMat.dispose();
-        envTex.dispose();
+        envTextures.neutral.dispose();
+        envTextures.warm.dispose();
+        envTextures.dark.dispose();
+        gtaoPass?.dispose();
+        bloomPass?.dispose();
+        outputPass?.dispose();
+        composer?.dispose();
+        composerTarget?.dispose();
         renderer.dispose();
         if (dom.parentNode === container) {
           container.removeChild(dom);
@@ -4118,7 +4381,38 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       }
 
       rt.scene.background = new THREE.Color(bgColor);
-      rt.scene.fog = new THREE.Fog(bgColor, isPres ? 9.5 : 7.5, isPres ? 28 : 22);
+      rt.scene.fog = new THREE.Fog(bgColor, isPres ? 11.5 : 9.5, isPres ? 34 : 28);
+
+      // Sync thematic IBL reflection map & smooth Studio Cyclorama gradient backdrop
+      if (theme === 'workshop_dark') {
+        rt.scene.environment = rt.envTextures.dark;
+        rt.cycloramaMat.uniforms.uTopColor.value.set(isPres ? '#0B0E14' : '#10141D');
+        rt.cycloramaMat.uniforms.uHorizonColor.value.set(isPres ? '#1A202D' : '#1E2432');
+        rt.cycloramaMat.uniforms.uBottomColor.value.set('#0E1218');
+      } else if (theme === 'blueprint_sketch') {
+        rt.scene.environment = rt.envTextures.neutral;
+        rt.cycloramaMat.uniforms.uTopColor.value.set('#E2ECF8');
+        rt.cycloramaMat.uniforms.uHorizonColor.value.set('#F5F8FC');
+        rt.cycloramaMat.uniforms.uBottomColor.value.set('#EAF0F8');
+      } else if (props.lighting === 'warm') {
+        rt.scene.environment = rt.envTextures.warm;
+        rt.cycloramaMat.uniforms.uTopColor.value.set(isPres ? '#E6DED2' : '#E9E2D6');
+        rt.cycloramaMat.uniforms.uHorizonColor.value.set(isPres ? '#F6F1E9' : '#F4EFE7');
+        rt.cycloramaMat.uniforms.uBottomColor.value.set('#E6DFD3');
+      } else {
+        rt.scene.environment = rt.envTextures.neutral;
+        rt.cycloramaMat.uniforms.uTopColor.value.set(isPres ? '#DCE3ED' : '#E0E5ED');
+        rt.cycloramaMat.uniforms.uHorizonColor.value.set(isPres ? '#F4F6FA' : '#F2F4F8');
+        rt.cycloramaMat.uniforms.uBottomColor.value.set(isPres ? '#E2E6EE' : '#E5E9F0');
+      }
+
+      if (rt.gtaoPass) {
+        rt.gtaoPass.blendIntensity = isPres ? 0.68 : 0.56;
+      }
+      if (rt.bloomPass) {
+        rt.bloomPass.strength = props.ledUnderCabinet ? 0.25 : 0.14;
+      }
+
       rt.scene.environmentIntensity = cfg.envIntensity * envBoost;
       rt.keyLight.color.set(cfg.keyColor);
       rt.keyLight.intensity = cfg.keyIntensity * keyBoost;
@@ -4159,8 +4453,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         gridColorAttr.needsUpdate = true;
       }
 
-      // Grounding contact shadow feels richer in presentation studio mode
-      rt.contactShadowMat.opacity = isPres ? 0.9 : theme === 'workshop_dark' ? 0.55 : 0.75;
+      // Grounding contact shadow feels richer in presentation studio mode, softer inside architectural room
+      const inRoom = Boolean(props.room?.enabled);
+      rt.contactShadow.position.y = inRoom ? 0.0024 : 0.0005;
+      rt.contactShadowMat.opacity = inRoom
+        ? isPres ? 0.44 : 0.34
+        : isPres ? 0.9 : theme === 'workshop_dark' ? 0.55 : 0.75;
 
       // Hide CAD overlays cleanly in Presentation Mode
       rt.guidesRoot.visible = !isPres;
@@ -4175,7 +4473,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       rt.orbit.autoRotateSpeed = 1.15;
 
       rt.requestRender();
-    }, [props.lighting, props.sceneTheme, props.presentationMode, props.autoOrbit]);
+    }, [props.lighting, props.sceneTheme, props.presentationMode, props.autoOrbit, props.ledUnderCabinet, props.room?.enabled]);
 
     // Sync saved 3D Tape Measure segments
     useEffect(() => {
@@ -4456,7 +4754,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (detailGroup) {
               detailGroup.traverse((c) => {
                 if (c instanceof THREE.Mesh) {
-                  c.userData.disposeMaterial = true;
+                  if (!c.userData.sharedMaterial) c.userData.disposeMaterial = true;
                   c.userData.partId = part.id;
                   c.userData.raycastKind = 'part_mesh';
                   c.castShadow = !props.xrayMode;
@@ -4490,7 +4788,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (handleGroup) {
               handleGroup.traverse((c) => {
                 if (c instanceof THREE.Mesh) {
-                  c.userData.disposeMaterial = true;
+                  if (!c.userData.sharedMaterial) c.userData.disposeMaterial = true;
                   c.userData.partId = part.id;
                 }
               });
@@ -4502,7 +4800,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (hingesGroup) {
               hingesGroup.traverse((c) => {
                 if (c instanceof THREE.Mesh) {
-                  c.userData.disposeMaterial = true;
+                  if (!c.userData.sharedMaterial) c.userData.disposeMaterial = true;
                   c.userData.partId = part.id;
                 }
               });
@@ -4514,7 +4812,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (rollersGroup) {
               rollersGroup.traverse((c) => {
                 if (c instanceof THREE.Mesh) {
-                  c.userData.disposeMaterial = true;
+                  if (!c.userData.sharedMaterial) c.userData.disposeMaterial = true;
                   c.userData.partId = part.id;
                 }
               });
@@ -4526,7 +4824,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (machiningGroup) {
               machiningGroup.traverse((c) => {
                 if (c instanceof THREE.Mesh || c instanceof THREE.InstancedMesh) {
-                  c.userData.disposeMaterial = true;
+                  if (!c.userData.sharedMaterial) c.userData.disposeMaterial = true;
                   c.userData.partId = part.id;
                 }
               });
@@ -4538,7 +4836,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (connectorDetail) {
               connectorDetail.traverse((c) => {
                 if (c instanceof THREE.Mesh || c instanceof THREE.InstancedMesh) {
-                  c.userData.disposeMaterial = true;
+                  if (!c.userData.sharedMaterial) c.userData.disposeMaterial = true;
                   c.userData.partId = part.id;
                   c.userData.raycastKind = 'part_mesh';
                 }
@@ -4723,7 +5021,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         }
         const center = bounds.getCenter(new THREE.Vector3());
         const size = bounds.getSize(new THREE.Vector3());
-        const halfExtent = Math.max(1.15, Math.min(4.8, size.length() * 0.68 + 0.35));
+        // Full shadow frustum coverage up to 11.5 m (covers large sheds, gazebos & full kitchens without clipping)
+        const halfExtent = Math.max(1.15, Math.min(11.5, size.length() * 0.68 + 0.4));
         rt.keyLight.target.position.copy(center);
         rt.keyLight.target.updateMatrixWorld();
         rt.keyLight.position.set(
@@ -4735,8 +5034,32 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.keyLight.shadow.camera.right = halfExtent;
         rt.keyLight.shadow.camera.top = halfExtent;
         rt.keyLight.shadow.camera.bottom = -halfExtent;
-        rt.keyLight.shadow.camera.far = Math.max(14, halfExtent * 8);
+        rt.keyLight.shadow.camera.far = Math.max(16, halfExtent * 8);
+        // Adaptive normalBias prevents peter-panning on 18mm cabinet boards & shadow acne on 10m sheds
+        rt.keyLight.shadow.normalBias = THREE.MathUtils.clamp(halfExtent * 0.0032, 0.003, 0.018);
+        rt.keyLight.shadow.updateMatrices?.(rt.keyLight);
         rt.keyLight.shadow.camera.updateProjectionMatrix();
+
+        // Dynamically position studio RectAreaLight softboxes above/beside the project so they never clip inside tall builds!
+        if (rt.softboxLights.length >= 2) {
+          const overhead = rt.softboxLights[0];
+          const sideFill = rt.softboxLights[1];
+          const topY = bounds.max.y + Math.max(1.3, size.y * 0.65);
+          overhead.width = Math.max(2.2, Math.min(6.5, size.x * 1.35));
+          overhead.height = Math.max(1.2, Math.min(4.2, size.z * 1.35));
+          overhead.position.set(center.x + 0.25, topY, center.z + Math.max(0.7, size.z * 0.5));
+          overhead.lookAt(center.x, center.y, center.z);
+
+          sideFill.width = Math.max(1.5, Math.min(4.5, size.z * 1.2 + 0.6));
+          sideFill.height = Math.max(1.8, Math.min(4.0, size.y * 1.15 + 0.5));
+          sideFill.position.set(
+            bounds.min.x - Math.max(1.4, size.x * 0.65),
+            center.y + size.y * 0.35,
+            bounds.max.z + Math.max(1.2, size.z * 0.65)
+          );
+          sideFill.lookAt(center.x, center.y, center.z);
+        }
+
         rt.updateProjectCameraBounds(bounds);
       } else {
         rt.updateProjectCameraBounds(null);
@@ -4889,12 +5212,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         }
       }
 
-      // Update contact shadow size to match furniture footprint
+      // Update contact shadow size & elevation (sits cleanly ABOVE room floor y=0.0015 when room is enabled!)
       if (props.parts.length > 0) {
         const box = new THREE.Box3().setFromObject(rt.partsRoot);
         const size = box.getSize(new THREE.Vector3());
         const center = box.getCenter(new THREE.Vector3());
-        rt.contactShadow.position.set(center.x, 0.0005, center.z);
+        const contactY = props.room?.enabled ? 0.0024 : 0.0005;
+        rt.contactShadow.position.set(center.x, contactY, center.z);
         rt.contactShadow.scale.set(
           Math.max(0.6, size.x * 0.72),
           Math.max(0.5, size.z * 0.85),
@@ -4905,11 +5229,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.contactShadow.visible = false;
       }
 
-      // Rebuild Under-Cabinet & Milled LED-Groove Warm 3000K Strip Lighting when enabled
+      // Rebuild Under-Cabinet & Milled LED-Groove Warm 3000K Linear Strip Lighting when enabled
       disposeObjectTree(rt.ledRoot);
       rt.ledRoot.clear();
       if (props.ledUnderCabinet && props.explodedAmount < 0.01) {
-        let pointLightBudget = rt.isSoftwareGl ? 0 : 3;
+        let ledLightBudget = rt.isSoftwareGl ? 0 : 4;
         const litPartIds = new Set<string>();
 
         const addLedStripAt = (
@@ -4924,20 +5248,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           const aluGeo = new THREE.BoxGeometry(lenM, 0.006, widthM + 0.004);
           const aluMat = new THREE.MeshStandardMaterial({
             color: '#C8CDD3',
-            roughness: 0.35,
-            metalness: 0.85,
+            roughness: 0.32,
+            metalness: 0.88,
           });
           const aluMesh = new THREE.Mesh(aluGeo, aluMat);
           aluMesh.userData.disposeMaterial = true;
           g.add(aluMesh);
 
-          // Warm 3000K milky polycarbonate LED diffuser
+          // Warm 3000K HDR milky polycarbonate LED diffuser (triggers subtle UnrealBloom glow!)
           const diffGeo = new THREE.BoxGeometry(Math.max(0.05, lenM - 0.008), 0.004, widthM);
           const diffMat = new THREE.MeshStandardMaterial({
-            color: '#FFF4D8',
-            emissive: '#FFCC66',
-            emissiveIntensity: 2.5,
-            roughness: 0.22,
+            color: '#FFF6E0',
+            emissive: '#FFC966',
+            emissiveIntensity: 2.9,
+            roughness: 0.2,
+            toneMapped: false,
           });
           const diffMesh = new THREE.Mesh(diffGeo, diffMat);
           diffMesh.position.y = -0.002;
@@ -4948,11 +5273,18 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           if (quat) g.quaternion.copy(quat);
           rt.ledRoot.add(g);
 
-          if (pointLightBudget > 0) {
-            const pLight = new THREE.PointLight('#FFD796', 1.55, 2.4, 1.75);
-            pLight.position.copy(posM).add(lightDropM);
-            rt.ledRoot.add(pLight);
-            pointLightBudget--;
+          if (ledLightBudget > 0) {
+            // Continuous linear RectAreaLight bar casting authentic warm 3000K wash across worktop & backsplash
+            const rectLight = new THREE.RectAreaLight('#FFD38A', 4.8, Math.max(0.16, lenM), 0.036);
+            rectLight.position.copy(posM).add(lightDropM);
+            if (quat) {
+              rectLight.quaternion.copy(quat);
+              rectLight.rotateX(-Math.PI / 2); // Aim emissive face straight downward (-Y in strip frame)
+            } else {
+              rectLight.lookAt(posM.x, posM.y - 1.0, posM.z + 0.08);
+            }
+            rt.ledRoot.add(rectLight);
+            ledLightBudget--;
           }
         };
 
@@ -5306,7 +5638,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       applyClippingToTree(rt.partsRoot, planes);
       applyClippingToTree(rt.roomRoot, planes);
 
-      // Build subtle translucent amber section plane frame spanning project bounds
+      // Build subtle translucent amber section plane frame + SOLID STENCIL SECTION CAPS!
       rt.partsRoot.updateWorldMatrix(true, true);
       const box = new THREE.Box3();
       if (rt.partsRoot.children.length > 0) {
@@ -5328,15 +5660,100 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         planeH = Math.max(0.8, size.z);
       }
 
+      // 1. Solid Stencil Section Cap pass (fills sliced boards/beams with hatched wood cross-section instead of hollow boxes!)
+      if (!props.xrayMode) {
+        const backStencilMat = new THREE.MeshBasicMaterial({
+          depthWrite: false,
+          depthTest: false,
+          colorWrite: false,
+          stencilWrite: true,
+          stencilFunc: THREE.AlwaysStencilFunc,
+          side: THREE.BackSide,
+          stencilFail: THREE.IncrementWrapStencilOp,
+          stencilZFail: THREE.IncrementWrapStencilOp,
+          stencilZPass: THREE.IncrementWrapStencilOp,
+          clippingPlanes: planes,
+        });
+        const frontStencilMat = new THREE.MeshBasicMaterial({
+          depthWrite: false,
+          depthTest: false,
+          colorWrite: false,
+          stencilWrite: true,
+          stencilFunc: THREE.AlwaysStencilFunc,
+          side: THREE.FrontSide,
+          stencilFail: THREE.DecrementWrapStencilOp,
+          stencilZFail: THREE.DecrementWrapStencilOp,
+          stencilZPass: THREE.DecrementWrapStencilOp,
+          clippingPlanes: planes,
+        });
+
+        let firstStencilMesh = true;
+        rt.partsRoot.traverse((obj) => {
+          if (obj instanceof THREE.Mesh && obj.name === 'main_mesh' && obj.visible) {
+            const backMesh = new THREE.Mesh(obj.geometry, backStencilMat);
+            backMesh.matrixAutoUpdate = false;
+            backMesh.matrix.copy(obj.matrixWorld);
+            backMesh.renderOrder = 50;
+            backMesh.userData.sharedGeometry = true;
+            backMesh.userData.disposeMaterial = firstStencilMesh;
+
+            const frontMesh = new THREE.Mesh(obj.geometry, frontStencilMat);
+            frontMesh.matrixAutoUpdate = false;
+            frontMesh.matrix.copy(obj.matrixWorld);
+            frontMesh.renderOrder = 50;
+            frontMesh.userData.sharedGeometry = true;
+            frontMesh.userData.disposeMaterial = firstStencilMesh;
+            firstStencilMesh = false;
+
+            rt.sectionFrameRoot.add(backMesh, frontMesh);
+          }
+        });
+
+        if (firstStencilMesh) {
+          backStencilMat.dispose();
+          frontStencilMat.dispose();
+        } else {
+          const capGeo = new THREE.PlaneGeometry(planeW * 1.15, planeH * 1.15);
+          const capMat = new THREE.MeshStandardMaterial({
+            color: '#E7C89E',
+            map: rt.sectionHatchTex,
+            roughness: 0.72,
+            metalness: 0.04,
+            side: THREE.DoubleSide,
+            stencilWrite: true,
+            stencilRef: 0,
+            stencilFunc: THREE.NotEqualStencilFunc,
+            stencilFail: THREE.ZeroStencilOp,
+            stencilZFail: THREE.ZeroStencilOp,
+            stencilZPass: THREE.ZeroStencilOp,
+          });
+          const capMesh = new THREE.Mesh(capGeo, capMat);
+          capMesh.renderOrder = 51;
+          capMesh.userData.disposeMaterial = true;
+          if (sp.axis === 'x') {
+            capMesh.rotation.y = Math.PI / 2;
+            capMesh.position.set(offsetM, center.y, center.z);
+          } else if (sp.axis === 'y') {
+            capMesh.rotation.x = Math.PI / 2;
+            capMesh.position.set(center.x, offsetM, center.z);
+          } else {
+            capMesh.position.set(center.x, center.y, offsetM);
+          }
+          rt.sectionFrameRoot.add(capMesh);
+        }
+      }
+
+      // 2. Subtle amber section frame indicator
       const quadGeo = new THREE.PlaneGeometry(planeW, planeH);
       const quadMat = new THREE.MeshBasicMaterial({
         color: '#F59E0B',
         transparent: true,
-        opacity: 0.08,
+        opacity: 0.06,
         side: THREE.DoubleSide,
         depthWrite: false,
       });
       const quadMesh = new THREE.Mesh(quadGeo, quadMat);
+      quadMesh.userData.disposeMaterial = true;
 
       const borderGeo = new THREE.EdgesGeometry(quadGeo);
       const borderMat = new THREE.LineBasicMaterial({
@@ -5345,6 +5762,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         opacity: 0.85,
       });
       const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+      borderLines.userData.disposeMaterial = true;
 
       const frameGrp = new THREE.Group();
       frameGrp.add(quadMesh, borderLines);

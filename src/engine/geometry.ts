@@ -237,6 +237,127 @@ function assignFaceEdgeGroups(
 }
 
 /**
+ * Computes Face-Weighted Crease-Angle Smooth Normals on non-indexed ExtrudeGeometry:
+ * - Preserves vertex count & triangle order (zero impact on UVs or multi-material groups).
+ * - Smoothly interpolates normals across curved arches, rounded corners, bullnose edges, CNC holes,
+ *   and multi-segment bevels (angle <= creaseAngleDeg), using triangle area weighting so large flat
+ *   cabinet faces stay completely flat (no pillowy shading!) while bevels catch soft specular highlights.
+ * - Keeps sharp mechanical edges (> creaseAngleDeg, e.g. 90° corners & miter cuts) razor-crisp.
+ */
+function computeSmoothCreaseNormals(
+  geometry: THREE.BufferGeometry,
+  creaseAngleDeg = 42
+): void {
+  const pos = geometry.attributes.position;
+  if (!pos || geometry.index) {
+    geometry.computeVertexNormals();
+    return;
+  }
+  const vertCount = pos.count;
+  const triCount = Math.floor(vertCount / 3);
+  if (triCount === 0) return;
+
+  const cosThreshold = Math.cos((creaseAngleDeg * Math.PI) / 180);
+
+  // Per-triangle area-weighted normal (raw cross product) and unit face normal
+  const faceAreaN = new Float32Array(triCount * 3);
+  const faceUnitN = new Float32Array(triCount * 3);
+
+  // Spatial bucket mapping quantized position -> list of triangle indices touching that vertex
+  const buckets = new Map<string, number[]>();
+  const vertKeys = new Array<string>(vertCount);
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    const i1 = i0 + 1;
+    const i2 = i0 + 2;
+
+    const ax = pos.getX(i0), ay = pos.getY(i0), az = pos.getZ(i0);
+    const bx = pos.getX(i1), by = pos.getY(i1), bz = pos.getZ(i1);
+    const cx = pos.getX(i2), cy = pos.getY(i2), cz = pos.getZ(i2);
+
+    const ux = bx - ax, uy = by - ay, uz = bz - az;
+    const vx = cx - ax, vy = cy - ay, vz = cz - az;
+
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+
+    const t3 = t * 3;
+    faceAreaN[t3] = nx;
+    faceAreaN[t3 + 1] = ny;
+    faceAreaN[t3 + 2] = nz;
+    if (len > 1e-12) {
+      faceUnitN[t3] = nx / len;
+      faceUnitN[t3 + 1] = ny / len;
+      faceUnitN[t3 + 2] = nz / len;
+    }
+
+    const k0 = `${Math.round(ax * 1e4)},${Math.round(ay * 1e4)},${Math.round(az * 1e4)}`;
+    const k1 = `${Math.round(bx * 1e4)},${Math.round(by * 1e4)},${Math.round(bz * 1e4)}`;
+    const k2 = `${Math.round(cx * 1e4)},${Math.round(cy * 1e4)},${Math.round(cz * 1e4)}`;
+    vertKeys[i0] = k0;
+    vertKeys[i1] = k1;
+    vertKeys[i2] = k2;
+
+    let b0 = buckets.get(k0);
+    if (!b0) { b0 = []; buckets.set(k0, b0); }
+    b0.push(t);
+
+    let b1 = buckets.get(k1);
+    if (!b1) { b1 = []; buckets.set(k1, b1); }
+    b1.push(t);
+
+    let b2 = buckets.get(k2);
+    if (!b2) { b2 = []; buckets.set(k2, b2); }
+    b2.push(t);
+  }
+
+  const outNormals = new Float32Array(vertCount * 3);
+  for (let t = 0; t < triCount; t++) {
+    const t3 = t * 3;
+    const fnx = faceUnitN[t3];
+    const fny = faceUnitN[t3 + 1];
+    const fnz = faceUnitN[t3 + 2];
+
+    for (let c = 0; c < 3; c++) {
+      const vi = t * 3 + c;
+      const adj = buckets.get(vertKeys[vi]);
+      let sx = 0, sy = 0, sz = 0;
+      if (adj) {
+        for (let k = 0; k < adj.length; k++) {
+          const nt = adj[k];
+          const nt3 = nt * 3;
+          const dot =
+            fnx * faceUnitN[nt3] +
+            fny * faceUnitN[nt3 + 1] +
+            fnz * faceUnitN[nt3 + 2];
+          if (dot >= cosThreshold) {
+            sx += faceAreaN[nt3];
+            sy += faceAreaN[nt3 + 1];
+            sz += faceAreaN[nt3 + 2];
+          }
+        }
+      }
+      const slen = Math.hypot(sx, sy, sz);
+      const o3 = vi * 3;
+      if (slen > 1e-12) {
+        outNormals[o3] = sx / slen;
+        outNormals[o3 + 1] = sy / slen;
+        outNormals[o3 + 2] = sz / slen;
+      } else {
+        outNormals[o3] = fnx;
+        outNormals[o3 + 1] = fny;
+        outNormals[o3 + 2] = fnz;
+      }
+    }
+  }
+
+  geometry.setAttribute('normal', new THREE.BufferAttribute(outNormals, 3));
+}
+
+/**
  * Samples a smooth 2D arch curve from left spring point `(cx - halfSpan, ySpring)`
  * over apex `(cx, ySpring + rise)` to right spring point `(cx + halfSpan, ySpring)`.
  * Works in any consistent unit (mm or meters).
@@ -1139,6 +1260,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     geo.computeVertexNormals();
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id);
     assignFaceEdgeGroups(geo, [w, h, d]);
+    computeSmoothCreaseNormals(geo, 40);
     return geo;
   }
 
@@ -1161,14 +1283,15 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
       bevelEnabled: sideBevel > 0.0002,
       bevelThickness: sideBevel,
       bevelSize: sideBevel,
-      bevelSegments: 1,
-      curveSegments: 8,
+      bevelSegments: 2,
+      curveSegments: 12,
     });
     geo.rotateY(Math.PI / 2);
     geo.translate(-innerW / 2, 0, 0);
     geo.computeVertexNormals();
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id);
     assignFaceEdgeGroups(geo, [w, h, d]);
+    computeSmoothCreaseNormals(geo, 46);
     return geo;
   }
 
@@ -1201,6 +1324,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     geo.computeVertexNormals();
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'y', part.id);
     assignFaceEdgeGroups(geo, [w, h, d], 'y');
+    computeSmoothCreaseNormals(geo, 42);
     return geo;
   }
 
@@ -1232,6 +1356,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     geo.computeVertexNormals();
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'x', part.id);
     assignFaceEdgeGroups(geo, [w, h, d], 'x');
+    computeSmoothCreaseNormals(geo, 42);
     return geo;
   }
 
@@ -1295,6 +1420,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     geo.computeVertexNormals();
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'z', part.id, true);
     assignFaceEdgeGroups(geo, [w, h, d], 'z', true);
+    computeSmoothCreaseNormals(geo, 42);
     return geo;
   }
 
@@ -1412,6 +1538,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     const isLinearTimber = part.stockMode === 'linear';
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], 'z', part.id, isLinearTimber);
     assignFaceEdgeGroups(geo, [w, h, d], 'z', isLinearTimber);
+    computeSmoothCreaseNormals(geo, 42);
     return geo;
   }
 
@@ -1589,6 +1716,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
   const isProfile = part.kind === 'profile';
   applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id, isProfile);
   assignFaceEdgeGroups(geo, [w, h, d], undefined, isProfile);
+  computeSmoothCreaseNormals(geo, 42);
   return geo;
 }
 
@@ -1859,7 +1987,7 @@ export function buildDoorHandleGroup(part: FurniturePart): THREE.Group | null {
       // X (depth) -> +Z, Y (down from top edge) -> +Y, Z (length) -> +X
       jGeo.translate(0, 0, -stripLen / 2);
       jGeo.rotateY(-Math.PI / 2);
-      jGeo.computeVertexNormals();
+      computeSmoothCreaseNormals(jGeo, 42);
       const lip = new THREE.Mesh(jGeo, aluMat);
       lip.position.set(0, h / 2, 0);
       lip.castShadow = true;
@@ -1887,7 +2015,7 @@ export function buildDoorHandleGroup(part: FurniturePart): THREE.Group | null {
       } else {
         jGeo.rotateZ(-Math.PI / 2);
       }
-      jGeo.computeVertexNormals();
+      computeSmoothCreaseNormals(jGeo, 42);
       const lip = new THREE.Mesh(jGeo, aluMat);
       lip.position.set(side === 'left' ? -w / 2 : w / 2, 0, 0);
       lip.castShadow = true;
