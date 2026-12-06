@@ -70,10 +70,12 @@ import {
   type ClearanceGuide,
   type CountertopBridgeIssue,
   type DoorSwingCollision,
+  type DrawerPulloutCollision,
   type FastenerAudit,
   type FitSpaceAxisMode,
   type CarpentryJoineryActionMode,
   type ShelfDeflectionAudit,
+  type TimberDeflectionAudit,
 } from '../engine/carpentry';
 import type { CarpentryJoineryKind, CarpentryJoineryOp } from '../types/furniture';
 
@@ -101,7 +103,10 @@ interface InspectorDrawerProps {
   clearances: ClearanceGuide[];
   fastenerAuditMap: Map<string, FastenerAudit>;
   shelfDeflection?: ShelfDeflectionAudit;
+  timberDeflection?: TimberDeflectionAudit;
+  groupTimberAudits?: TimberDeflectionAudit[];
   doorSwingCollision?: DoorSwingCollision;
+  drawerPulloutCollision?: DrawerPulloutCollision;
   countertopBridgeIssues?: CountertopBridgeIssue[];
   countertopCount?: number;
   onClose: () => void;
@@ -274,7 +279,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   clearances,
   fastenerAuditMap,
   shelfDeflection,
+  timberDeflection,
+  groupTimberAudits = [],
   doorSwingCollision,
+  drawerPulloutCollision,
   countertopBridgeIssues = [],
   countertopCount = 0,
   onClose,
@@ -561,8 +569,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const hasSafetyAlerts =
     isColliding ||
     Boolean(doorSwingCollision) ||
+    Boolean(drawerPulloutCollision) ||
     countertopBridgeIssues.length > 0 ||
-    Boolean(shelfDeflection);
+    Boolean(shelfDeflection) ||
+    Boolean(timberDeflection);
 
   const machiningCount =
     (part.cutouts?.length ?? 0) +
@@ -689,6 +699,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             materialsVersion={materialsVersion}
             swatches={swatches}
             uiMode={uiMode}
+            timberAudits={groupTimberAudits}
             onUpdateTimber={onUpdateParametricTimber}
             onDuplicateGroup={() => onDuplicatePart(part.id)}
             onDeleteGroup={() => onDeletePart(part.id)}
@@ -705,6 +716,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             materialsVersion={materialsVersion}
             swatches={swatches}
             uiMode={uiMode}
+            timberAudits={groupTimberAudits}
             onUpdateRoof={onUpdateParametricRoof}
             onRefitRoofToWalls={onRefitStandaloneRoof}
             onDuplicateGroup={() => onDuplicatePart(part.id)}
@@ -828,6 +840,24 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 </div>
               )}
 
+              {drawerPulloutCollision && (
+                <div className="rounded-xl border border-amber-500/50 bg-amber-950/40 px-3 py-2 space-y-1 text-[11px] text-amber-100">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Kolizja wysuwu szuflady (max {drawerPulloutCollision.hitDistanceMm}/
+                      {drawerPulloutCollision.pulloutMm} mm)!
+                    </span>
+                  </div>
+                  <div>
+                    Blokuje: <strong>{drawerPulloutCollision.hitLabel}</strong>
+                  </div>
+                  <div className="text-[10px] text-amber-200/90 leading-snug">
+                    {drawerPulloutCollision.recommendation}
+                  </div>
+                </div>
+              )}
+
               {countertopBridgeIssues.map((iss, idx) => (
                 <div
                   key={`br_${idx}`}
@@ -872,6 +902,71 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   </div>
                   <div className="text-[10px] leading-snug opacity-90">
                     {shelfDeflection.recommendation}
+                  </div>
+                </div>
+              )}
+
+              {timberDeflection && (
+                <div
+                  className={`rounded-xl border px-3 py-2 space-y-1 text-[11px] ${
+                    timberDeflection.status === 'critical' || timberDeflection.thrustWarning
+                      ? 'border-red-500/50 bg-red-950/45 text-red-100'
+                      : timberDeflection.status === 'warning'
+                        ? 'border-amber-500/45 bg-amber-950/35 text-amber-100'
+                        : 'border-emerald-500/35 bg-emerald-950/25 text-emerald-100'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span>
+                      Analiza Eurokod 5 —{' '}
+                      {timberDeflection.memberKind === 'post'
+                        ? 'Słup (wyboczenie)'
+                        : timberDeflection.memberKind === 'rafter'
+                          ? 'Krokiew'
+                          : timberDeflection.memberKind === 'joist'
+                            ? 'Legar'
+                            : 'Belka'}{' '}
+                      (
+                      {timberDeflection.status === 'critical'
+                        ? 'PRZEKROCZENIE!'
+                        : timberDeflection.status === 'warning'
+                          ? 'Uwaga'
+                          : 'OK'}
+                      )
+                    </span>
+                    <span className="font-mono-num">
+                      {timberDeflection.memberKind === 'post'
+                        ? `${timberDeflection.bucklingUtilizationPct ?? 0}%`
+                        : `${timberDeflection.deflectionMm}/${timberDeflection.limitWarnMm} mm`}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] opacity-90 font-mono-num">
+                    <span>
+                      Przekrój: {timberDeflection.sectionWidthMm}×{timberDeflection.sectionHeightMm} mm
+                    </span>
+                    <span>
+                      {timberDeflection.memberKind === 'post' ? 'Wys.:' : 'Rozpiętość:'}{' '}
+                      {timberDeflection.spanMm} mm
+                    </span>
+                    {timberDeflection.memberKind === 'post' ? (
+                      <span>Smukłość λ={timberDeflection.slendernessRatio ?? 0}</span>
+                    ) : (
+                      <>
+                        <span>SGN zgin.: {timberDeflection.bendingUtilizationPct ?? 0}%</span>
+                        <span>ścin.: {timberDeflection.shearUtilizationPct ?? 0}%</span>
+                        {timberDeflection.snowZone && (
+                          <span>Strefa śnieg. {timberDeflection.snowZone}</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  {timberDeflection.thrustWarning && (
+                    <div className="rounded-lg border border-red-400/35 bg-red-950/55 px-2 py-1 text-[10px] text-red-200 leading-snug">
+                      ⚠ {timberDeflection.thrustWarning}
+                    </div>
+                  )}
+                  <div className="text-[10px] leading-snug opacity-90">
+                    {timberDeflection.recommendation}
                   </div>
                 </div>
               )}

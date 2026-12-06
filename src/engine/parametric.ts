@@ -3,8 +3,10 @@ import {
   CabinetPlacementMode,
   CabinetPresetId,
   DrawerSlideType,
+  DrawerStackPattern,
   Fastener,
   FurniturePart,
+  HandlePitchMm,
   HandleStyle,
   MaterialId,
   ParametricCabinetConfig,
@@ -113,7 +115,7 @@ export function getPresetCapabilities(preset: CabinetPresetId): PresetCapabiliti
       return {
         supportsBoardThickness: true,
         supportsShelves: false,
-        supportsDrawers: false,
+        supportsDrawers: true,
         supportsDividers: false,
         supportsDoors: true,
         supportsFrontType: false,
@@ -126,7 +128,7 @@ export function getPresetCapabilities(preset: CabinetPresetId): PresetCapabiliti
         supportsCornerBlind: false,
         supportsWardrobeRod: false,
         supportsLedGroove: false,
-        infoNote: 'Szafka pod zlew: pionowa trawersa tylna + otwarty tył pod syfon i wycięcie w blacie.',
+        infoNote: 'Szafka pod zlew: pionowa trawersa tylna, otwarty tył pod syfon oraz opcjonalna szuflada z wycięciem „U” pod syfon (ustaw liczbę szuflad ≥ 1).',
       };
     case 'dishwasher_bay':
       return {
@@ -820,6 +822,59 @@ export const CABINET_PRESETS: Record<
 };
 
 /**
+ * Computes exact zero-drift integer drawer front heights (ordered bottom-to-top)
+ * supporting classic kitchen stacks: equal, 1+2+2 (cutlery + 2 pots), 1+1+2, and fixed 140mm top cutlery.
+ */
+function computeDrawerRowHeights(
+  totalSpan: number,
+  rows: number,
+  pattern: DrawerStackPattern = 'equal'
+): number[] {
+  const safeTotal = Math.max(rows * 80, Math.round(totalSpan));
+  if (rows <= 1 || pattern === 'equal') {
+    return distributeIntegerSpan(safeTotal, Math.max(1, rows));
+  }
+
+  if (pattern === 'top_cutlery') {
+    const topH = Math.min(144, Math.max(96, Math.round(safeTotal * 0.24)));
+    const lowerHeights = distributeIntegerSpan(safeTotal - topH, rows - 1);
+    return [...lowerHeights, topH];
+  }
+
+  // Bottom-to-top weight vector (index 0 = bottom pot drawer, last index = top cutlery drawer)
+  let weights: number[];
+  if (pattern === 'kitchen_1_2_2') {
+    if (rows === 2) weights = [2, 1];
+    else if (rows === 3) weights = [2, 2, 1];
+    else if (rows === 4) weights = [2, 2, 1, 1];
+    else weights = [...Array(rows - 1).fill(2), 1];
+  } else {
+    // 'kitchen_1_1_2': deepest pot drawer at bottom, shallow equal drawers above
+    if (rows === 2) weights = [2, 1];
+    else if (rows === 3) weights = [2, 1, 1];
+    else weights = [2, ...Array(rows - 1).fill(1)];
+  }
+
+  const wSum = weights.reduce((a, b) => a + b, 0);
+  const raw = weights.map((w) => Math.max(80, Math.floor((safeTotal * w) / wSum)));
+  let remainder = safeTotal - raw.reduce((a, b) => a + b, 0);
+  // Distribute positive or negative integer remainder cleanly across rows (largest rows first)
+  let idx = 0;
+  while (remainder !== 0 && idx < rows * 4) {
+    const target = idx % rows;
+    if (remainder > 0) {
+      raw[target] += 1;
+      remainder -= 1;
+    } else if (raw[target] > 80) {
+      raw[target] -= 1;
+      remainder += 1;
+    }
+    idx += 1;
+  }
+  return raw;
+}
+
+/**
  * Generates a collision-free, workshop-accurate parametric cabinet assembly
  * with deterministic topological IDs (`p_<groupHash>__<role>`) and zero-drift integer math.
  */
@@ -867,6 +922,8 @@ export function buildParametricCabinet(
   const isCorner = cfg.preset === 'corner_l' || cfg.preset === 'wall_corner_l';
   const topType = cfg.topType ?? 'full_panel';
   const handleStyle: HandleStyle = cfg.handleStyle ?? 'bar';
+  const resolvedHandlePitch: HandlePitchMm | undefined =
+    handleStyle === 'bar' ? (cfg.handlePitchMm ?? (W >= 600 ? 160 : 128)) : undefined;
   const rawDividersCount = isCorner
     ? 0
     : (Math.max(0, Math.min(2, Math.round(cfg.verticalDividers ?? 0))) as 0 | 1 | 2);
@@ -1085,6 +1142,8 @@ export function buildParametricCabinet(
     );
 
     if (plinthH >= 20) {
+      const ventW = Math.min(380, Math.max(180, W - 180));
+      const ventH = Math.min(54, Math.max(24, plinthH - 34));
       parts.push(
         {
           id: uid('oven_plinth_f'),
@@ -1097,6 +1156,20 @@ export function buildParametricCabinet(
           position: [offsetXmm, baseY + plinthH / 2, offsetZmm + D / 2 - 45 - t / 2],
           rotation: [0, 0, 0],
           edgeBanding: { thicknessMm: 0.8, top: true, bottom: true },
+          cutouts:
+            plinthH >= 60
+              ? [
+                  {
+                    id: uid('oven_vent_cut'),
+                    shape: 'rect',
+                    xMm: 0,
+                    yMm: 0,
+                    widthMm: ventW,
+                    heightMm: ventH,
+                    label: 'Kratka wentylacyjna piekarnika',
+                  },
+                ]
+              : undefined,
           groupId,
         },
         {
@@ -1112,6 +1185,21 @@ export function buildParametricCabinet(
           groupId,
         }
       );
+      if (plinthH >= 60) {
+        parts.push({
+          id: uid('oven_vent_grille'),
+          name: `${cfg.name} — Kratka wentylacyjna cokołu ${ventW}×${ventH}`,
+          kind: 'profile',
+          materialId: 'steel_black',
+          hardwareTag: 'vent_grille',
+          width: ventW + 10,
+          height: ventH + 8,
+          depth: 8,
+          position: [offsetXmm, baseY + plinthH / 2, offsetZmm + D / 2 - 45 + 2],
+          rotation: [0, 0, 0],
+          groupId,
+        });
+      }
     }
 
     // Oven niche geometry (standard 600 mm oven: 595 mm tall, sits ~760-780 mm from floor)
@@ -1242,6 +1330,8 @@ export function buildParametricCabinet(
         grainRotated: lowDoorH > doorW,
         handleSide: isLeftHinged ? 'right' : 'left',
         handleStyle,
+        handlePitchMm: resolvedHandlePitch,
+        handleOrientation: 'vertical',
         hingeSide: isLeftHinged ? 'left' : 'right',
         hingeCount: 2,
         edgeBanding: allEdge08Oven,
@@ -1262,6 +1352,8 @@ export function buildParametricCabinet(
         grainRotated: topDoorH > doorW,
         handleSide: isLeftHinged ? 'right' : 'left',
         handleStyle,
+        handlePitchMm: resolvedHandlePitch,
+        handleOrientation: 'vertical',
         hingeSide: isLeftHinged ? 'left' : 'right',
         hingeCount: topDoorH > 900 ? 3 : 2,
         edgeBanding: allEdge08Oven,
@@ -1384,11 +1476,252 @@ export function buildParametricCabinet(
       );
     }
 
-    // Double doors (or single if narrow <= 550 mm)
+    // Sink U-drawer mode (when drawerCount >= 1) OR classic hinged sink doors
     const doorZ = offsetZmm + D / 2 + t / 2 + 1;
     const doorH = bodyH - gap;
     const useTopPull = handleStyle === 'gola_j' || handleStyle === 'chamfer_45';
-    if (W <= 550) {
+    const sinkDrawerCount = Math.max(0, Math.min(2, Math.round(cfg.drawerCount ?? 0)));
+
+    if (sinkDrawerCount >= 1) {
+      const sinkSlideType = cfg.slideType === 'none' ? 'undermount_blum' : cfg.slideType;
+      const isTandembox = sinkSlideType === 'tandembox_metabox';
+      const isUndermount = sinkSlideType === 'undermount_blum';
+      const boxThickness = isTandembox ? 14 : 16;
+      const boxSideMat = isTandembox ? 'steel_black' : 'birch_plywood';
+      const nominalSlideLen = Math.min(450, Math.max(300, Math.floor((D - 60) / 50) * 50));
+      const boxDepth = isUndermount ? nominalSlideLen - 10 : nominalSlideLen;
+      const boxOuterW = isTandembox
+        ? Math.max(120, innerW - 47)
+        : Math.max(120, innerW - (isUndermount ? 10 : 26));
+      const boxInnerW = isTandembox
+        ? Math.max(80, innerW - 75)
+        : Math.max(80, boxOuterW - 2 * boxThickness);
+      const frontInnerFaceZ = doorZ - t / 2;
+      const boxCenterZ = Math.round((frontInnerFaceZ - 1 - boxDepth / 2) * 10) / 10;
+
+      const rowHeights = computeDrawerRowHeights(
+        bodyH - (sinkDrawerCount + 1) * gap,
+        sinkDrawerCount,
+        cfg.drawerStackPattern ?? 'equal'
+      );
+      let cursorY = bodyBottomY + gap / 2;
+      for (let i = 0; i < sinkDrawerCount; i++) {
+        const rowH = rowHeights[i];
+        const isTopSiphonDrawer = i === sinkDrawerCount - 1;
+        const frontCy = Math.round((cursorY + rowH / 2) * 10) / 10;
+        const boxH = Math.max(70, Math.min(isTopSiphonDrawer ? 120 : 165, rowH - 42));
+        const boxCy = Math.round(cursorY + 20 + boxH / 2);
+        cursorY += rowH + gap;
+
+        parts.push({
+          id: uid(`sink_drw_f_${i + 1}`),
+          name: isTopSiphonDrawer
+            ? `${cfg.name} — Front szuflady pod zlew (wycięcie U)`
+            : `${cfg.name} — Front szuflady dolnej (kosze)`,
+          kind: 'door',
+          materialId: cfg.frontMaterialId,
+          surfaceFinish: cfg.frontFinish,
+          width: W - gap,
+          height: rowH,
+          depth: t,
+          position: [offsetXmm, frontCy, doorZ],
+          rotation: [0, 0, 0],
+          handleSide: 'top',
+          handleStyle,
+          handlePitchMm: resolvedHandlePitch,
+          handleOrientation: 'horizontal',
+          edgeBanding: allEdge08Sink,
+          drawerSlideType: sinkSlideType,
+          drawerNominalLengthMm: nominalSlideLen,
+          hardwareTag: 'drawer_front',
+          groupId,
+        });
+
+        // Left & Right sides of drawer box
+        parts.push(
+          {
+            id: uid(`sink_drw_l_${i + 1}`),
+            name: `${cfg.name} — Szuflada ${i + 1} (bok L, NL${nominalSlideLen})`,
+            kind: 'panel',
+            materialId: boxSideMat,
+            width: boxThickness,
+            height: boxH,
+            depth: boxDepth,
+            position: [offsetXmm - boxOuterW / 2 + boxThickness / 2, boxCy, boxCenterZ],
+            rotation: [0, 0, 0],
+            drawerNominalLengthMm: nominalSlideLen,
+            hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
+            groupId,
+          },
+          {
+            id: uid(`sink_drw_r_${i + 1}`),
+            name: `${cfg.name} — Szuflada ${i + 1} (bok P, NL${nominalSlideLen})`,
+            kind: 'panel',
+            materialId: boxSideMat,
+            width: boxThickness,
+            height: boxH,
+            depth: boxDepth,
+            position: [offsetXmm + boxOuterW / 2 - boxThickness / 2, boxCy, boxCenterZ],
+            rotation: [0, 0, 0],
+            drawerNominalLengthMm: nominalSlideLen,
+            hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
+            groupId,
+          }
+        );
+
+        // Siphon U-notch geometry on top drawer (open rear center 180×220 mm for sink bowl & trap)
+        if (isTopSiphonDrawer && boxInnerW >= 320) {
+          const uCutW = Math.min(220, Math.round(boxInnerW * 0.44));
+          const uCutD = Math.min(220, Math.round(boxDepth * 0.52));
+          const wingW = Math.max(50, Math.floor((boxInnerW - uCutW) / 2));
+          // Left & right rear back wings flanking the siphon U-channel
+          parts.push(
+            {
+              id: uid(`sink_drw_bk_l_${i + 1}`),
+              name: `${cfg.name} — Szuflada U (tył lewy obok syfonu)`,
+              kind: 'panel',
+              materialId: 'birch_plywood',
+              width: wingW,
+              height: boxH,
+              depth: boxThickness,
+              position: [
+                offsetXmm - boxInnerW / 2 + wingW / 2,
+                boxCy,
+                boxCenterZ - boxDepth / 2 + boxThickness / 2,
+              ],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            },
+            {
+              id: uid(`sink_drw_bk_r_${i + 1}`),
+              name: `${cfg.name} — Szuflada U (tył prawy obok syfonu)`,
+              kind: 'panel',
+              materialId: 'birch_plywood',
+              width: wingW,
+              height: boxH,
+              depth: boxThickness,
+              position: [
+                offsetXmm + boxInnerW / 2 - wingW / 2,
+                boxCy,
+                boxCenterZ - boxDepth / 2 + boxThickness / 2,
+              ],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            },
+            // U-channel inner collar walls enclosing the siphon recess
+            {
+              id: uid(`sink_drw_u_l_${i + 1}`),
+              name: `${cfg.name} — Ścianka wycięcia U (lewa)`,
+              kind: 'panel',
+              materialId: 'birch_plywood',
+              width: boxThickness,
+              height: boxH,
+              depth: uCutD,
+              position: [
+                offsetXmm - uCutW / 2 - boxThickness / 2,
+                boxCy,
+                boxCenterZ - boxDepth / 2 + uCutD / 2,
+              ],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            },
+            {
+              id: uid(`sink_drw_u_r_${i + 1}`),
+              name: `${cfg.name} — Ścianka wycięcia U (prawa)`,
+              kind: 'panel',
+              materialId: 'birch_plywood',
+              width: boxThickness,
+              height: boxH,
+              depth: uCutD,
+              position: [
+                offsetXmm + uCutW / 2 + boxThickness / 2,
+                boxCy,
+                boxCenterZ - boxDepth / 2 + uCutD / 2,
+              ],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            },
+            {
+              id: uid(`sink_drw_u_f_${i + 1}`),
+              name: `${cfg.name} — Przegroda przednia syfonu U`,
+              kind: 'panel',
+              materialId: 'birch_plywood',
+              width: uCutW + boxThickness * 2,
+              height: boxH,
+              depth: boxThickness,
+              position: [
+                offsetXmm,
+                boxCy,
+                boxCenterZ - boxDepth / 2 + uCutD + boxThickness / 2,
+              ],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            },
+            // Drawer bottom panel with U-shaped open-edge cutout for CNC nesting!
+            {
+              id: uid(`sink_drw_btm_${i + 1}`),
+              name: `${cfg.name} — Dno szuflady z wycięciem U pod syfon`,
+              kind: 'panel',
+              materialId: cfg.corpusMaterialId,
+              width: boxInnerW,
+              height: 16,
+              depth: boxDepth - boxThickness,
+              position: [offsetXmm, Math.round(boxCy - boxH / 2 + 8), boxCenterZ],
+              rotation: [0, 0, 0],
+              cutouts: [
+                {
+                  id: uid(`sink_u_cut_${i + 1}`),
+                  shape: 'rect',
+                  xMm: 0,
+                  yMm: -Math.round((boxDepth - boxThickness) / 2 - uCutD / 2),
+                  widthMm: uCutW,
+                  heightMm: uCutD,
+                  openEdge: 'bottom',
+                  label: 'Wycięcie U pod syfon',
+                },
+              ],
+              hardwareTag: 'drawer_box',
+              groupId,
+            }
+          );
+        } else {
+          // Standard full bottom drawer under sink (for waste bins)
+          parts.push(
+            {
+              id: uid(`sink_drw_bk_${i + 1}`),
+              name: `${cfg.name} — Szuflada ${i + 1} (tył)`,
+              kind: 'panel',
+              materialId: 'birch_plywood',
+              width: boxInnerW,
+              height: boxH,
+              depth: boxThickness,
+              position: [offsetXmm, boxCy, boxCenterZ - boxDepth / 2 + boxThickness / 2],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            },
+            {
+              id: uid(`sink_drw_btm_${i + 1}`),
+              name: `${cfg.name} — Szuflada ${i + 1} (dno 16 mm pod kosze)`,
+              kind: 'panel',
+              materialId: cfg.corpusMaterialId,
+              width: boxInnerW,
+              height: 16,
+              depth: boxDepth - boxThickness,
+              position: [offsetXmm, Math.round(boxCy - boxH / 2 + 8), boxCenterZ],
+              rotation: [0, 0, 0],
+              hardwareTag: 'drawer_box',
+              groupId,
+            }
+          );
+        }
+      }
+    } else if (W <= 550) {
       parts.push({
         id: uid('sink_door'),
         name: `${cfg.name} — Front pod zlew`,
@@ -1403,6 +1736,8 @@ export function buildParametricCabinet(
         grainRotated: doorH > W - gap,
         handleSide: useTopPull ? 'top' : 'right',
         handleStyle,
+        handlePitchMm: resolvedHandlePitch,
+        handleOrientation: 'vertical',
         hingeSide: 'left',
         hingeCount: 2,
         edgeBanding: allEdge08Sink,
@@ -1428,6 +1763,8 @@ export function buildParametricCabinet(
           grainRotated: doorH > doorWL,
           handleSide: useTopPull ? 'top' : 'right',
           handleStyle,
+          handlePitchMm: resolvedHandlePitch,
+          handleOrientation: 'vertical',
           hingeSide: 'left',
           hingeCount: 2,
           edgeBanding: allEdge08Sink,
@@ -1448,6 +1785,8 @@ export function buildParametricCabinet(
           grainRotated: doorH > doorWR,
           handleSide: useTopPull ? 'top' : 'left',
           handleStyle,
+          handlePitchMm: resolvedHandlePitch,
+          handleOrientation: 'vertical',
           hingeSide: 'right',
           hingeCount: 2,
           edgeBanding: allEdge08Sink,
@@ -1542,6 +1881,8 @@ export function buildParametricCabinet(
       grainRotated: dwFrontH > dwFrontW,
       handleSide: 'top',
       handleStyle,
+      handlePitchMm: resolvedHandlePitch,
+      handleOrientation: 'horizontal',
       edgeBanding: allEdge08Dw,
       hardwareTag: 'door_overlay',
       groupId,
@@ -1721,9 +2062,11 @@ export function buildParametricCabinet(
       groupId,
     });
 
-    // 6. Recessed plinth with ventilation gap
+    // 6. Recessed plinth with ventilation gap & 3D catalog vent grille
     if (plinthH > 0) {
       const plinthSetback = 50;
+      const ventW = Math.min(420, Math.max(180, W - 160));
+      const ventH = Math.min(54, Math.max(24, plinthH - 34));
       parts.push({
         id: uid('fr_plinth'),
         name: `${cfg.name} — Cokół wentylowany`,
@@ -1741,13 +2084,28 @@ export function buildParametricCabinet(
             shape: 'rect',
             xMm: 0,
             yMm: 0,
-            widthMm: Math.min(420, Math.max(180, W - 160)),
-            heightMm: Math.min(54, Math.max(24, plinthH - 34)),
+            widthMm: ventW,
+            heightMm: ventH,
             label: 'Kratka wentylacyjna lodówki',
           },
         ],
         groupId,
       });
+      if (plinthH >= 60) {
+        parts.push({
+          id: uid('fr_vent_grille_part'),
+          name: `${cfg.name} — Kratka wentylacyjna cokołu ${ventW}×${ventH}`,
+          kind: 'profile',
+          materialId: 'steel_black',
+          hardwareTag: 'vent_grille',
+          width: ventW + 10,
+          height: ventH + 8,
+          depth: 8,
+          position: [offsetXmm, baseY + plinthH / 2, offsetZmm + D / 2 - plinthSetback + t / 2 + 2],
+          rotation: [0, 0, 0],
+          groupId,
+        });
+      }
     }
 
     // 7. Split refrigerator fronts (Lower freezer door + Upper fridge door + Top storage door)
@@ -1772,6 +2130,8 @@ export function buildParametricCabinet(
       grainRotated: true,
       handleSide,
       handleStyle,
+      handlePitchMm: resolvedHandlePitch,
+      handleOrientation: 'vertical',
       hingeSide,
       hingeCount: 2,
       edgeBanding: allEdge08,
@@ -1793,6 +2153,8 @@ export function buildParametricCabinet(
       grainRotated: true,
       handleSide,
       handleStyle,
+      handlePitchMm: resolvedHandlePitch,
+      handleOrientation: 'vertical',
       hingeSide,
       hingeCount: upperFridgeH >= 1000 ? 3 : 2,
       edgeBanding: allEdge08,
@@ -2461,16 +2823,16 @@ export function buildParametricCabinet(
       80 * rowsPerCol,
       Math.round(drawerZoneExternalH - (rowsPerCol - 1) * gap)
     );
-    const rowFrontHeights = distributeIntegerSpan(totalDrawerFrontSpanH, rowsPerCol);
-    const eachFrontH = rowFrontHeights[0];
+    const rowFrontHeights = computeDrawerRowHeights(
+      totalDrawerFrontSpanH,
+      rowsPerCol,
+      cfg.drawerStackPattern ?? 'equal'
+    );
     const drawerZoneCeilingY =
       isHybridCabinet && separatorCenterY !== null
         ? separatorCenterY - separatorT / 2
         : bodyBottomY + bodyH - topDeckT - (useGolaTopProfile ? 14 : 0);
     const drawerZoneFloorY = bodyBottomY + t;
-    const nominalBoxH = isTandembox
-      ? Math.max(68, Math.min(eachFrontH - 42, 115))
-      : Math.max(68, Math.min(eachFrontH - 36, 175));
 
     const undermountGroove = isUndermount
       ? { enabled: true, edge: 'bottom' as const, insetMm: 13, widthMm: 4, depthMm: 7 }
@@ -2519,6 +2881,11 @@ export function buildParametricCabinet(
         const frontCenterY = Math.round((frontBottomY + rowH / 2) * 10) / 10;
         topDrawerFrontTopY = Math.max(topDrawerFrontTopY ?? 0, frontBottomY + rowH);
 
+        // Per-row drawer box height adapts cleanly to asymmetric stacks (shallow cutlery vs deep pot drawer!)
+        const rowNominalBoxH = isTandembox
+          ? Math.max(68, Math.min(rowH - 42, 175))
+          : Math.max(68, Math.min(rowH - 36, 210));
+
         // Real Blum Movento/Tandem needs >= 14 mm under lowest box for locking devices (sprzęgła) + slide body
         const minBottomClearance = isUndermount ? 14 : isTandembox ? 12 : 8;
         const minBoxBottomY = Math.max(
@@ -2526,13 +2893,13 @@ export function buildParametricCabinet(
           Math.round(frontBottomY + 18)
         );
         const maxBoxTopY = Math.min(
-          Math.round(frontBottomY + eachFrontH - 12),
+          Math.round(frontBottomY + rowH - 12),
           Math.round(drawerZoneCeilingY - 8)
         );
-        const thisBoxH = Math.max(56, Math.min(nominalBoxH, maxBoxTopY - minBoxBottomY));
+        const thisBoxH = Math.max(56, Math.min(rowNominalBoxH, maxBoxTopY - minBoxBottomY));
         const boxCenterY = Math.round(minBoxBottomY + thisBoxH / 2);
 
-        // Drawer Front
+        // Drawer Front (uses exact per-row rowH — zero overlap or gap drift!)
         parts.push({
           id: uid(`cab_drw_f_${drawerIdx}`),
           name: `${cfg.name} — Front szuflady ${drawerIdx}`,
@@ -2540,12 +2907,14 @@ export function buildParametricCabinet(
           materialId: cfg.frontMaterialId,
           surfaceFinish: cfg.frontFinish,
           width: frontW,
-          height: eachFrontH,
+          height: rowH,
           depth: t,
           position: [frontCenterX, frontCenterY, frontZ],
           rotation: [0, 0, 0],
           handleSide: 'top',
           handleStyle,
+          handlePitchMm: resolvedHandlePitch,
+          handleOrientation: 'horizontal',
           edgeBanding: allEdge08,
           drawerSlideType: cfg.slideType === 'none' ? 'ball_26mm' : cfg.slideType,
           drawerNominalLengthMm: nominalSlideLengthMm,
@@ -2598,7 +2967,7 @@ export function buildParametricCabinet(
         });
 
         // Drawer Back (real Blum Tandembox LW − 87 mm; Undermount includes rear hook notch label)
-        const backH = isTandembox && eachFrontH >= 200 ? Math.min(maxBoxTopY - minBoxBottomY, thisBoxH + 54) : thisBoxH;
+        const backH = isTandembox && rowH >= 200 ? Math.min(maxBoxTopY - minBoxBottomY, thisBoxH + 54) : thisBoxH;
         const backCenterY = Math.round(minBoxBottomY + backH / 2);
         parts.push({
           id: uid(`cab_drw_bk_${drawerIdx}`),
@@ -2885,6 +3254,8 @@ export function buildParametricCabinet(
           ? 'top'
           : 'left',
       handleStyle,
+      handlePitchMm: resolvedHandlePitch,
+      handleOrientation: 'vertical',
       hingeSide: 'right',
       hingeCount: hingesPerDoor,
       edgeBanding: allEdge08,
@@ -2940,6 +3311,8 @@ export function buildParametricCabinet(
         grainRotated: doorH > doorW,
         handleSide: useTopEdgePull ? 'top' : isLeftHinged ? 'right' : 'left',
         handleStyle,
+        handlePitchMm: resolvedHandlePitch,
+        handleOrientation: 'vertical',
         hingeSide: isLeftHinged ? 'left' : 'right',
         hingeCount: hingesPerDoor,
         edgeBanding: allEdge08,
@@ -2965,6 +3338,8 @@ export function buildParametricCabinet(
         grainRotated: doorH > doorWL,
         handleSide: useTopEdgePull ? 'top' : 'right',
         handleStyle,
+        handlePitchMm: resolvedHandlePitch,
+        handleOrientation: 'vertical',
         hingeSide: 'left',
         hingeCount: hingesPerDoor,
         edgeBanding: allEdge08,
@@ -2985,6 +3360,8 @@ export function buildParametricCabinet(
         grainRotated: doorH > doorWR,
         handleSide: useTopEdgePull ? 'top' : 'left',
         handleStyle,
+        handlePitchMm: resolvedHandlePitch,
+        handleOrientation: 'vertical',
         hingeSide: 'right',
         hingeCount: hingesPerDoor,
         edgeBanding: allEdge08,
@@ -3020,6 +3397,8 @@ export function buildParametricCabinet(
           grainRotated: false,
           handleSide: 'none',
           handleStyle,
+          handlePitchMm: resolvedHandlePitch,
+          handleOrientation: 'horizontal',
           hingeSide: 'top',
           hingeCount: flapHinges,
           edgeBanding: allEdge08,

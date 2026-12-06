@@ -80,6 +80,29 @@ export type HandleSide = 'left' | 'right' | 'top' | 'none';
 
 export type HandleStyle = 'bar' | 'tip_on' | 'gola_j' | 'chamfer_45';
 
+export type HandlePitchMm = 96 | 128 | 160 | 192 | 320;
+
+export type DrawerStackPattern = 'equal' | 'kitchen_1_2_2' | 'kitchen_1_1_2' | 'top_cutlery';
+
+/** Polish snow load zones per PN-EN 1991-1-3 (charakterystyczne obciążenie śniegiem gruntu sk [kN/m²]) */
+export type SnowLoadZone = 1 | 2 | 3 | 4 | 5;
+
+export const SNOW_ZONE_LOAD_KN_M2: Record<SnowLoadZone, number> = {
+  1: 0.7,
+  2: 0.9,
+  3: 1.2,
+  4: 1.6,
+  5: 2.0,
+};
+
+export const SNOW_ZONE_LABELS: Record<SnowLoadZone, string> = {
+  1: 'Strefa I (0,7 kN/m² — zachód PL)',
+  2: 'Strefa II (0,9 kN/m² — centrum PL)',
+  3: 'Strefa III (1,2 kN/m² — wschód / północ PL)',
+  4: 'Strefa IV (1,6 kN/m² — Suwalszczyzna / podgórze)',
+  5: 'Strefa V (2,0 kN/m² — tereny górskie)',
+};
+
 export type SurfaceFinish = 'matte' | 'satin' | 'gloss';
 
 export type DrawerSlideType = 'none' | 'ball_26mm' | 'undermount_blum' | 'tandembox_metabox';
@@ -338,6 +361,10 @@ export interface FurniturePart {
   handleSide?: HandleSide;
   /** Front opening style: classic bar handle, handleless Tip-On, Gola J-profile, or 45° chamfer pull */
   handleStyle?: HandleStyle;
+  /** Center-to-center screw pitch for bar handles (96 / 128 / 160 / 192 / 320 mm) */
+  handlePitchMm?: HandlePitchMm;
+  /** Handle mounting orientation on front face */
+  handleOrientation?: 'vertical' | 'horizontal';
   /** Rotate texture grain 90 degrees */
   grainRotated?: boolean;
   /** Custom 2D polygon vertices [xMm, yMm] centered around (0, 0) for kind === 'custom' */
@@ -386,7 +413,10 @@ export interface FurniturePart {
     | 'sliding_door'
     | 'flap_door'
     | 'wall_filler'
-    | 'timber_connector';
+    | 'timber_connector'
+    | 'post_anchor'
+    | 'vent_grille'
+    | 'countertop_bolt';
   /** Structural carpentry joinery notches (half-lap, mortise, tenon, dovetail) */
   joinery?: CarpentryJoineryOp[];
   /** Galvanized structural timber connector type (when hardwareTag === 'timber_connector') */
@@ -474,6 +504,14 @@ export interface QuoteSettings {
   cncDrillingPerBoardPln?: number;
   /** Countertop miter joint with tension bolts (śruby rzymskie) in PLN/joint */
   countertopMiterJointPricePln?: number;
+  /** Galvanized steel H/U timber post anchor base (PLN/pc) */
+  postAnchorPricePln?: number;
+  /** Plinth ventilation grille 200 cm² for built-in fridge/oven (PLN/pc) */
+  ventGrillePricePln?: number;
+  /** Silicone plinth floor sealing strip (PLN/mb) */
+  plinthSealPerMPln?: number;
+  /** Countertop tension bolt "śruba rzymska" M6/M8 (PLN/pc, 3 pcs per L-joint) */
+  countertopBoltPricePln?: number;
   laborHours: number;
   laborRatePln: number;
   marginPercent: number;
@@ -512,6 +550,10 @@ export const DEFAULT_QUOTE_SETTINGS: QuoteSettings = {
   ledGroovePerMPln: 18,
   cncDrillingPerBoardPln: 12,
   countertopMiterJointPricePln: 120,
+  postAnchorPricePln: 34,
+  ventGrillePricePln: 28,
+  plinthSealPerMPln: 9,
+  countertopBoltPricePln: 6.5,
   laborHours: 8,
   laborRatePln: 110,
   marginPercent: 20,
@@ -750,10 +792,14 @@ export interface ParametricCabinetConfig {
   verticalDividers: 0 | 1 | 2;
   shelfCount: number;
   drawerCount: number;
+  /** Drawer front height distribution pattern (equal vs asymmetric kitchen stacks) */
+  drawerStackPattern?: DrawerStackPattern;
   doorMode: 'none' | 'single_left' | 'single_right' | 'double' | 'flap_up';
   frontType: 'overlay' | 'inset';
   frontGapMm: number;
   handleStyle: HandleStyle;
+  /** Bar handle screw pitch in mm (96 / 128 / 160 / 192 / 320) for CNC drilling maps */
+  handlePitchMm?: HandlePitchMm;
   backType: 'hdf_grooved' | 'hdf_nailed' | 'none';
   slideType: DrawerSlideType;
   /** Optional wall filler strip (blenda przyścienna) for flush installation against uneven walls */
@@ -810,6 +856,10 @@ export interface TimberStructureConfig {
   addKneeBraces?: boolean;
   /** Horizontal gable collar ties (jętki dachowe) stiffening opposing rafters */
   addCollarTies?: boolean;
+  /** Counter-battens 25×50 + roof battens 40×50 @ 350 mm on sloped roof planes */
+  addRoofBattens?: boolean;
+  /** Polish PN-EN 1991-1-3 snow load zone (1..5) for Eurocode 5 structural checks */
+  snowZone?: SnowLoadZone;
   insulation: TimberInsulationType;
   claddingStyle: TimberCladdingStyle;
   claddingMaterial: MaterialId;
@@ -858,6 +908,10 @@ export interface StandaloneRoofConfig {
   includeRidgeCap?: boolean;
   includeCollarTies?: boolean;
   includeRoofCovering?: boolean;
+  /** Counter-battens 25×50 + roof battens 40×50 @ 350 mm on sloped roof planes */
+  includeRoofBattens?: boolean;
+  /** Polish PN-EN 1991-1-3 snow load zone (1..5) for Eurocode 5 structural checks */
+  snowZone?: SnowLoadZone;
   autoFasteners?: boolean;
   groupRoof: boolean;
   /** Persistent extra Y-axis rotation in degrees */

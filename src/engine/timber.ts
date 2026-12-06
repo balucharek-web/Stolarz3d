@@ -371,6 +371,104 @@ function buildBirdsmouthRafterSpec(params: {
   };
 }
 
+interface ShedBirdsmouthRafterSpec {
+  width: number;
+  height: number;
+  worldZ: number;
+  worldY: number;
+  rotZDeg: number;
+  customPolygon: [number, number][];
+}
+
+/**
+ * Builds an exact Eurocode-5 double bird's-mouth shed rafter (low wall seat cut + high wall seat cut)
+ * oriented for `rotation = [0, -90, pitchDeg]` where local X runs up-slope along +Z and local Z is rafter thickness along X.
+ */
+function buildShedBirdsmouthRafterSpec(params: {
+  run: number;
+  overhangEave: number;
+  fasciaInset: number;
+  baseY: number;
+  pitchRad: number;
+  rafterH: number;
+  seatW: number;
+}): ShedBirdsmouthRafterSpec {
+  const { run, overhangEave, fasciaInset, baseY, pitchRad, rafterH, seatW } = params;
+  const tanP = Math.tan(pitchRad);
+  const cosP = Math.cos(pitchRad);
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+
+  const yUnder = (z: number) => baseY + (z + run / 2 - seatW) * tanP;
+  const yTop = (z: number) => yUnder(z) + rafterH / cosP;
+
+  const effOverhang = Math.max(0, overhangEave - fasciaInset);
+  const zLowOuter = -(run / 2 + effOverhang);
+  const zLowWall = -run / 2;
+  const zLowSeatInner = -run / 2 + seatW;
+  const zHighWallInner = run / 2 - seatW;
+  const zHighWallOuter = run / 2;
+  const zHighOuter = run / 2 + effOverhang;
+  const yHighPlate = baseY + (run - seatW) * tanP;
+
+  const worldPts: [number, number][] = [];
+  if (seatW > 2 && run > 2 * seatW + 30) {
+    if (zLowOuter < zLowWall - 2) {
+      worldPts.push([zLowOuter, yUnder(zLowOuter)], [zLowWall, yUnder(zLowWall)]);
+    }
+    worldPts.push([zLowWall, baseY], [zLowSeatInner, baseY]);
+    worldPts.push([zHighWallInner, yUnder(zHighWallInner)], [zHighWallInner, yHighPlate], [zHighWallOuter, yHighPlate]);
+    if (zHighOuter > zHighWallOuter + 2) {
+      worldPts.push([zHighOuter, yUnder(zHighOuter)], [zHighOuter, yTop(zHighOuter)]);
+    } else {
+      worldPts.push([zHighWallOuter, yTop(zHighWallOuter)]);
+    }
+    worldPts.push([zLowOuter < zLowWall - 2 ? zLowOuter : zLowWall, yTop(zLowOuter < zLowWall - 2 ? zLowOuter : zLowWall)]);
+  } else {
+    worldPts.push(
+      [zLowOuter, yUnder(zLowOuter)],
+      [zHighOuter, yUnder(zHighOuter)],
+      [zHighOuter, yTop(zHighOuter)],
+      [zLowOuter, yTop(zLowOuter)]
+    );
+  }
+
+  const rotZRad = pitchRad;
+  const cInv = Math.cos(-rotZRad);
+  const sInv = Math.sin(-rotZRad);
+  const localPts: [number, number][] = worldPts.map(([wz, wy]) => [
+    wz * cInv - wy * sInv,
+    wz * sInv + wy * cInv,
+  ]);
+
+  let minLx = Infinity;
+  let maxLx = -Infinity;
+  let minLy = Infinity;
+  let maxLy = -Infinity;
+  for (const [lx, ly] of localPts) {
+    if (lx < minLx) minLx = lx;
+    if (lx > maxLx) maxLx = lx;
+    if (ly < minLy) minLy = ly;
+    if (ly > maxLy) maxLy = ly;
+  }
+
+  const cxL = (minLx + maxLx) / 2;
+  const cyL = (minLy + maxLy) / 2;
+  const cFwd = Math.cos(rotZRad);
+  const sFwd = Math.sin(rotZRad);
+
+  return {
+    width: Math.max(12, maxLx - minLx),
+    height: Math.max(12, maxLy - minLy),
+    worldZ: cxL * cFwd - cyL * sFwd,
+    worldY: cxL * sFwd + cyL * cFwd,
+    rotZDeg: Math.round(((rotZRad * 180) / Math.PI) * 10) / 10,
+    customPolygon: localPts.map(([lx, ly]): [number, number] => [
+      r2(lx - cxL),
+      r2(ly - cyL),
+    ]),
+  };
+}
+
 /**
  * Builds an 8-vertex sealed gable infill polygon rising flush to the roof deck underside
  * with a clean 3-sided rectangular notch around the ridge board (0.0 mm gap, 0.0 mm collision).
@@ -753,15 +851,15 @@ export function buildTimberStructure(
       }
     }
 
-    // 1c. Optional galvanized steel H-anchors under corner posts (when no floor deck is present)
-    if (!cfg.addFloor && cfg.addPostAnchors) {
+    // 1c. Optional galvanized steel H-anchors under structural corner posts (protects timber from ground moisture)
+    if (cfg.addPostAnchors) {
       const anchorW = P + 12;
       const anchorH = Math.min(180, Math.max(100, Math.round(P * 1.5)));
       const postCorners: Array<[number, number, string]> = [
-        [-W / 2 + P / 2, D / 2 - P / 2, 'Kotwa słupowa H PL'],
-        [W / 2 - P / 2, D / 2 - P / 2, 'Kotwa słupowa H PP'],
-        [-W / 2 + P / 2, -D / 2 + P / 2, 'Kotwa słupowa H TL'],
-        [W / 2 - P / 2, -D / 2 + P / 2, 'Kotwa słupowa H TP'],
+        [-W / 2 + P / 2, D / 2 - P / 2, 'Kotwa słupowa H PL (+30 mm)'],
+        [W / 2 - P / 2, D / 2 - P / 2, 'Kotwa słupowa H PP (+30 mm)'],
+        [-W / 2 + P / 2, -D / 2 + P / 2, 'Kotwa słupowa H TL (+30 mm)'],
+        [W / 2 - P / 2, -D / 2 + P / 2, 'Kotwa słupowa H TP (+30 mm)'],
       ];
       for (const [cx, cz, label] of postCorners) {
         parts.push({
@@ -769,7 +867,7 @@ export function buildTimberStructure(
           name: label,
           kind: 'profile',
           materialId: 'steel_galv',
-          hardwareTag: 'timber_connector',
+          hardwareTag: 'post_anchor',
           connectorKind: 'angle_bracket_90',
           width: anchorW,
           height: anchorH,
@@ -1375,22 +1473,63 @@ export function buildTimberStructure(
           }
         );
       }
+
+      // Optional counter-battens (kontrłaty 25×50) & tile battens (łaty 40×50 @ 350 mm) above roof deck
+      if (cfg.addRoofBattens) {
+        const cbH = 25;
+        const cbW = 50;
+        const batH = 40;
+        const batW = 50;
+        const battenSpacing = 350;
+        const cbLen = deckRunX / cosP;
+        const cbOffsetY = (roofDeckT + cbH / 2) / cosP;
+        const leftCbY = yDeckUnder(leftDeckX) + cbOffsetY;
+        for (let i = 0; i < rafterZs.length; i++) {
+          const rz = rafterZs[i];
+          addBeam(`Kontrłata 25×50 L #${i + 1}`, cbLen, cbH, cbW, leftDeckX, leftCbY, rz, [0, 0, pitchDeg]);
+          addBeam(`Kontrłata 25×50 P #${i + 1}`, cbLen, cbH, cbW, -leftDeckX, leftCbY, rz, [0, 0, -pitchDeg]);
+        }
+        const slopeLen = deckRunX / cosP;
+        const battenRows = Math.max(2, Math.floor((slopeLen - 60) / battenSpacing) + 1);
+        for (let r = 0; r < battenRows; r++) {
+          const distFromEave = 45 + (r / Math.max(1, battenRows - 1)) * Math.max(0, slopeLen - 90);
+          const bxAbs = Math.max(30, deckRunX - distFromEave * cosP);
+          const batY = yDeckUnder(-bxAbs) + (roofDeckT + cbH + batH / 2) / cosP;
+          addBeam(`Łata dachowa 40×50 L #${r + 1}`, batW, batH, roofLenZ, -bxAbs, batY, 0, [0, 0, pitchDeg]);
+          addBeam(`Łata dachowa 40×50 P #${r + 1}`, batW, batH, roofLenZ, bxAbs, batY, 0, [0, 0, -pitchDeg]);
+        }
+      }
     } else if (cfg.roofType === 'shed') {
       const pitchDeg = r1((pitchRad * 180) / Math.PI);
       const tanP = Math.tan(pitchRad);
       const cosP = Math.cos(pitchRad);
       const totalRunZ = D + 2 * overhang;
       const roofW = W + 2 * overhang + (cfg.claddingStyle !== 'none' ? 2 * cladT : 0);
-      const underCenterY = baseY + H + (D / 2) * tanP;
+      const seatW = tanP > 0.03 ? Math.min(P, (rafterH * 0.28) / tanP) : 0;
+      const seatDrop = seatW * tanP;
+      const underCenterY = baseY + H + (D / 2 - seatW) * tanP;
       const yUnderZ = (z: number) => underCenterY + z * tanP;
       const yDeckUnderZ = (z: number) => yUnderZ(z) + rafterH / cosP;
 
       const fasciaT = Math.min(24, Math.max(16, cladT));
       const hasFascia = overhang >= fasciaT + 25;
-      const rafterRunZ = D + 2 * Math.max(0, overhang - (hasFascia ? fasciaT : 0));
+      const fasciaInset = hasFascia ? fasciaT : 0;
+      const rafterRunZ = D + 2 * Math.max(0, overhang - fasciaInset);
 
       const rafterLenZ = rafterRunZ / cosP + rafterH * tanP;
       const rafterCenterY = underCenterY + (rafterH / 2) / cosP;
+      const shedRafterSpec =
+        seatW > 2
+          ? buildShedBirdsmouthRafterSpec({
+              run: D,
+              overhangEave: overhang,
+              fasciaInset,
+              baseY: baseY + H,
+              pitchRad,
+              rafterH,
+              seatW,
+            })
+          : null;
 
       const usableSpan = Math.max(0, W - rafterW);
       const rafterCount = Math.max(2, Math.floor(usableSpan / Math.max(180, cfg.rafterSpacingMm)) + 1);
@@ -1399,18 +1538,39 @@ export function buildTimberStructure(
         const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
         const rx = -W / 2 + rafterW / 2 + t * usableSpan;
         rafterXs.push(rx);
-        addBeam(
-          `Krokiew dachowa #${i + 1}`,
-          rafterW,
-          rafterH,
-          rafterLenZ,
-          rx,
-          rafterCenterY,
-          0,
-          [-pitchDeg, 0, 0],
-          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
-        );
+        if (shedRafterSpec) {
+          addBeam(
+            `Krokiew dachowa #${i + 1}`,
+            shedRafterSpec.width,
+            shedRafterSpec.height,
+            rafterW,
+            rx,
+            shedRafterSpec.worldY,
+            shedRafterSpec.worldZ,
+            [0, -90, shedRafterSpec.rotZDeg],
+            {
+              kind: 'custom',
+              stockMode: 'linear',
+              customPolygon: shedRafterSpec.customPolygon,
+              beamCutStartDeg: -pitchDeg,
+              beamCutEndDeg: pitchDeg,
+            }
+          );
+        } else {
+          addBeam(
+            `Krokiew dachowa #${i + 1}`,
+            rafterW,
+            rafterH,
+            rafterLenZ,
+            rx,
+            rafterCenterY,
+            0,
+            [-pitchDeg, 0, 0],
+            { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
+          );
+        }
       }
+      void seatDrop;
 
       // Beveled inter-rafter eave blocking above front (high) and back (low) top plates
       if (cfg.claddingStyle !== 'none') {
@@ -1535,6 +1695,25 @@ export function buildTimberStructure(
             beamCutAxis: 'z',
           }
         );
+      }
+      if (cfg.addRoofBattens) {
+        const cbH = 25;
+        const cbW = 50;
+        const batH = 40;
+        const batW = 50;
+        const battenSpacing = 350;
+        const cbLenZ = totalRunZ / cosP;
+        const cbCenterY = underCenterY + (rafterH + roofDeckT + cbH / 2) / cosP;
+        for (let i = 0; i < rafterXs.length; i++) {
+          addBeam(`Kontrłata 25×50 #${i + 1}`, cbW, cbH, cbLenZ, rafterXs[i], cbCenterY, 0, [-pitchDeg, 0, 0]);
+        }
+        const battenRows = Math.max(2, Math.floor((cbLenZ - 60) / battenSpacing) + 1);
+        for (let r = 0; r < battenRows; r++) {
+          const frac = r / Math.max(1, battenRows - 1);
+          const bz = -(totalRunZ / 2 - 40) + frac * Math.max(0, totalRunZ - 80);
+          const batY = yDeckUnderZ(bz) + (roofDeckT + cbH + batH / 2) / cosP;
+          addBeam(`Łata dachowa 40×50 #${r + 1}`, roofW, batH, batW, 0, batY, bz, [-pitchDeg, 0, 0]);
+        }
       }
     } else if (cfg.roofType === 'flat') {
       const roofW = W + 2 * overhang;
@@ -2331,6 +2510,33 @@ export function buildStandaloneRoof(
           { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
         );
       }
+      // 5. Optional counter-battens (25×50) & roof tile battens (40×50 @ 350 mm) on gable standalone roof
+      if (cfg.includeRoofBattens) {
+        const cbH = 25;
+        const cbW = 50;
+        const batH = 40;
+        const batW = 50;
+        const battenSpacing = 350;
+        const baseSurfH = deckT;
+        const cbLen = deckRunX / cosP;
+        const leftCbY = yDeckUnder(leftDeckX) + (baseSurfH + cbH / 2) / cosP;
+        const battenUsable = Math.max(0, run - rafterW);
+        const cbCount = Math.max(2, Math.ceil(battenUsable / spacing) + 1);
+        for (let i = 0; i < cbCount; i++) {
+          const t = cbCount === 1 ? 0.5 : i / (cbCount - 1);
+          const rz = -run / 2 + rafterW / 2 + t * battenUsable;
+          pushPart('rb', `Kontrłata 25×50 L #${i + 1}`, 'profile', cbLen, cbH, cbW, [leftDeckX, leftCbY, rz], [0, 0, pitchDeg], cfg.rafterMaterial);
+          pushPart('rb', `Kontrłata 25×50 P #${i + 1}`, 'profile', cbLen, cbH, cbW, [-leftDeckX, leftCbY, rz], [0, 0, -pitchDeg], cfg.rafterMaterial);
+        }
+        const battenRows = Math.max(2, Math.floor((cbLen - 60) / battenSpacing) + 1);
+        for (let r = 0; r < battenRows; r++) {
+          const distFromEave = 45 + (r / Math.max(1, battenRows - 1)) * Math.max(0, cbLen - 90);
+          const bxAbs = Math.max(30, deckRunX - distFromEave * cosP);
+          const batY = yDeckUnder(-bxAbs) + (baseSurfH + cbH + batH / 2) / cosP;
+          pushPart('rb', `Łata dachowa 40×50 L #${r + 1}`, 'profile', batW, batH, roofLenZ, [-bxAbs, batY, 0], [0, 0, pitchDeg], cfg.rafterMaterial);
+          pushPart('rb', `Łata dachowa 40×50 P #${r + 1}`, 'profile', batW, batH, roofLenZ, [bxAbs, batY, 0], [0, 0, -pitchDeg], cfg.rafterMaterial);
+        }
+      }
     }
     void seatDrop;
   } else if (cfg.roofType === 'shed') {
@@ -2344,9 +2550,11 @@ export function buildStandaloneRoof(
     const useEaveBlocking = cfg.includeRafters && (cfg.includeEaveBlocking ?? cfg.includeGables);
     const fasciaT = Math.min(24, Math.max(16, gableT));
     const useFascia = cfg.includeRafters && (cfg.includeFascia ?? true) && overhangEave >= fasciaT + 25;
+    const fasciaInset = useFascia ? fasciaT : 0;
 
-    // Low edge at z = -run/2 rests EXACTLY on baseY -> underside height at z = 0 is baseY + (run/2)*tan(p)
-    const underCenterY = baseY + (run / 2) * tanP;
+    // Eurocode-5 bird's-mouth seat depth <= 28% rafter height on both low & high plates
+    const seatW = cfg.includeRafters && tanP > 0.03 ? Math.min(Math.max(70, gableT), (rafterH * 0.28) / tanP) : 0;
+    const underCenterY = baseY + (run / 2 - seatW) * tanP;
     const yUnderZ = (z: number) => underCenterY + z * tanP;
     const yDeckUnderZ = (z: number) => yUnderZ(z) + (cfg.includeRafters ? rafterH / cosP : 0);
 
@@ -2402,11 +2610,23 @@ export function buildStandaloneRoof(
       }
     }
 
-    // 2. Optional shed rafters + inter-rafter blocking + front/back fascia boards
+    // 2. Optional shed rafters (with Eurocode-5 double bird's-mouth notches) + inter-rafter blocking + fascia boards
     if (cfg.includeRafters) {
-      const rafterRunZ = run + 2 * Math.max(0, overhangEave - (useFascia ? fasciaT : 0));
+      const rafterRunZ = run + 2 * Math.max(0, overhangEave - fasciaInset);
       const rafterLenZ = rafterRunZ / cosP + rafterH * tanP;
       const rafterCenterY = underCenterY + (rafterH / 2) / cosP;
+      const shedSpec =
+        seatW > 2
+          ? buildShedBirdsmouthRafterSpec({
+              run,
+              overhangEave,
+              fasciaInset,
+              baseY,
+              pitchRad,
+              rafterH,
+              seatW,
+            })
+          : null;
       const usableSpan = Math.max(0, span - rafterW);
       const rafterCount = Math.max(2, Math.ceil(usableSpan / spacing) + 1);
       const rafterXs: number[] = [];
@@ -2414,18 +2634,38 @@ export function buildStandaloneRoof(
         const t = rafterCount === 1 ? 0.5 : i / (rafterCount - 1);
         const rx = -span / 2 + rafterW / 2 + t * usableSpan;
         rafterXs.push(rx);
-        pushPart(
-          'rr',
-          `Krokiew dachowa #${i + 1}`,
-          'profile',
-          rafterW,
-          rafterH,
-          rafterLenZ,
-          [rx, rafterCenterY, 0],
-          [-pitchDeg, 0, 0],
-          cfg.rafterMaterial,
-          { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
-        );
+        if (shedSpec) {
+          pushPart(
+            'rr',
+            `Krokiew dachowa #${i + 1}`,
+            'custom',
+            shedSpec.width,
+            shedSpec.height,
+            rafterW,
+            [rx, shedSpec.worldY, shedSpec.worldZ],
+            [0, -90, shedSpec.rotZDeg],
+            cfg.rafterMaterial,
+            {
+              stockMode: 'linear',
+              customPolygon: shedSpec.customPolygon,
+              beamCutStartDeg: -pitchDeg,
+              beamCutEndDeg: pitchDeg,
+            }
+          );
+        } else {
+          pushPart(
+            'rr',
+            `Krokiew dachowa #${i + 1}`,
+            'profile',
+            rafterW,
+            rafterH,
+            rafterLenZ,
+            [rx, rafterCenterY, 0],
+            [-pitchDeg, 0, 0],
+            cfg.rafterMaterial,
+            { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
+          );
+        }
       }
 
       // Beveled inter-rafter eave blocking above high and low walls
@@ -2572,6 +2812,30 @@ export function buildStandaloneRoof(
           'roof_shingle',
           { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'z' }
         );
+      }
+      if (cfg.includeRoofBattens) {
+        const cbH = 25;
+        const cbW = 50;
+        const batH = 40;
+        const batW = 50;
+        const battenSpacing = 350;
+        const cbLenZ = totalRunZ / cosP;
+        const cbCenterY =
+          underCenterY + ((cfg.includeRafters ? rafterH : 0) + deckT + cbH / 2) / cosP;
+        const battenUsable = Math.max(0, span - rafterW);
+        const cbCount = Math.max(2, Math.ceil(battenUsable / spacing) + 1);
+        for (let i = 0; i < cbCount; i++) {
+          const t = cbCount === 1 ? 0.5 : i / (cbCount - 1);
+          const rx = -span / 2 + rafterW / 2 + t * battenUsable;
+          pushPart('rb', `Kontrłata 25×50 #${i + 1}`, 'profile', cbW, cbH, cbLenZ, [rx, cbCenterY, 0], [-pitchDeg, 0, 0], cfg.rafterMaterial);
+        }
+        const battenRows = Math.max(2, Math.floor((cbLenZ - 60) / battenSpacing) + 1);
+        for (let r = 0; r < battenRows; r++) {
+          const frac = r / Math.max(1, battenRows - 1);
+          const bz = -(totalRunZ / 2 - 40) + frac * Math.max(0, totalRunZ - 80);
+          const batY = yDeckUnderZ(bz) + (deckT + cbH + batH / 2) / cosP;
+          pushPart('rb', `Łata dachowa 40×50 #${r + 1}`, 'profile', roofW, batH, batW, [0, batY, bz], [-pitchDeg, 0, 0], cfg.rafterMaterial);
+        }
       }
     }
   } else {

@@ -1018,7 +1018,8 @@ export function exportSingleBoardCnc(
 
 export function exportProjectCncZip(
   project: FurnitureProject,
-  format: CncMachineFormat
+  format: CncMachineFormat,
+  preEdgeBandingMode = false
 ): { filename: string; boardCount: number } {
   const boards = project.parts.filter(
     (p) => p.kind !== 'profile' && !isCatalogHardwarePart(p)
@@ -1029,6 +1030,11 @@ export function exportProjectCncZip(
     `STOLARZ3D PROJEKT — PACZKA CNC (${format.toUpperCase()})`,
     `Projekt: ${project.name}`,
     `Data: ${new Date().toLocaleString('pl-PL')}`,
+    `Tryb wiercenia CNC: ${
+      preEdgeBandingMode
+        ? 'PRZED OKLEINA (nesting — wymiary i X/Y skorygowane o grubosc obrzeza ABS)'
+        : 'PO OKLEINIE (wymiar gotowy formatki)'
+    }`,
     `Format maszyn: ${
       format === 'mpr'
         ? 'HOMAG / Weeke WoodWOP (.mpr)'
@@ -1041,7 +1047,9 @@ export function exportProjectCncZip(
   ];
 
   boards.forEach((part, idx) => {
-    const map = extractBoardDrillingMap(part, project.parts, project.fasteners);
+    const map = extractBoardDrillingMap(part, project.parts, project.fasteners, {
+      preEdgeBandingMode,
+    });
     const code =
       format === 'mpr'
         ? generateWoodWopMpr(map, project.name)

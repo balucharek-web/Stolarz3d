@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Copy,
   Hammer,
   Home,
   Layers,
   Palette,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Triangle,
@@ -15,6 +17,8 @@ import {
   MaterialId,
   RoofRidgeAxis,
   ShedSlopeDirection,
+  SNOW_ZONE_LABELS,
+  SnowLoadZone,
   StandaloneRoofConfig,
   StandaloneRoofType,
   TimberCladdingStyle,
@@ -22,6 +26,7 @@ import {
   TimberRoofType,
   TimberStructureConfig,
 } from '../types/furniture';
+import type { TimberDeflectionAudit } from '../engine/carpentry';
 import { NumericInput } from './NumericInput';
 
 type TimberTab = 'geometry' | 'roof' | 'materials';
@@ -34,6 +39,7 @@ interface TimberInspectorContentProps {
   materialsVersion: number;
   swatches: Partial<Record<MaterialId, string>>;
   uiMode: 'simple' | 'expert';
+  timberAudits?: TimberDeflectionAudit[];
   onUpdateTimber?: (groupId: string, nextCfg: TimberStructureConfig) => void;
   onUpdateRoof?: (groupId: string, nextCfg: StandaloneRoofConfig) => void;
   onRefitRoofToWalls?: (groupId: string) => void;
@@ -78,6 +84,7 @@ export const TimberInspectorContent: React.FC<TimberInspectorContentProps> = ({
   materialsVersion,
   swatches,
   uiMode,
+  timberAudits = [],
   onUpdateTimber,
   onUpdateRoof,
   onRefitRoofToWalls,
@@ -201,6 +208,90 @@ export const TimberInspectorContent: React.FC<TimberInspectorContentProps> = ({
 
       {/* Body */}
       <div className="cad-scroll flex-1 overflow-y-auto px-4 py-3.5 space-y-4">
+        {/* Live Eurocode 5 Structural Engineering Summary */}
+        {timberAudits.length > 0 && (() => {
+          const beamAudits = timberAudits.filter((a) => a.memberKind !== 'post');
+          const postAudits = timberAudits.filter((a) => a.memberKind === 'post');
+          const worstBeam = beamAudits.reduce<TimberDeflectionAudit | null>(
+            (acc, cur) =>
+              !acc ||
+              Math.max(cur.bendingUtilizationPct ?? 0, cur.shearUtilizationPct ?? 0, (cur.deflectionMm / Math.max(0.1, cur.limitWarnMm)) * 100) >
+                Math.max(acc.bendingUtilizationPct ?? 0, acc.shearUtilizationPct ?? 0, (acc.deflectionMm / Math.max(0.1, acc.limitWarnMm)) * 100)
+                ? cur
+                : acc,
+            null
+          );
+          const worstPost = postAudits.reduce<TimberDeflectionAudit | null>(
+            (acc, cur) =>
+              !acc || (cur.bucklingUtilizationPct ?? 0) > (acc.bucklingUtilizationPct ?? 0)
+                ? cur
+                : acc,
+            null
+          );
+          const thrustAudit = timberAudits.find((a) => a.thrustWarning);
+          const hasCritical =
+            timberAudits.some((a) => a.status === 'critical') || Boolean(thrustAudit);
+          const hasWarning = timberAudits.some((a) => a.status === 'warning');
+          const activeZone: SnowLoadZone =
+            (mode === 'roof' ? roofConfig?.snowZone : timberConfig?.snowZone) ?? 2;
+          return (
+            <div
+              className={`rounded-xl border px-3 py-2.5 space-y-1.5 text-[11px] ${
+                hasCritical
+                  ? 'border-red-500/45 bg-red-950/35 text-red-100'
+                  : hasWarning
+                    ? 'border-amber-500/45 bg-amber-950/30 text-amber-100'
+                    : 'border-emerald-500/35 bg-emerald-950/25 text-emerald-100'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <span className="flex items-center gap-1.5">
+                  {hasCritical || hasWarning ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  )}
+                  <span>
+                    Eurokod 5 ({hasCritical ? 'PRZEKROCZENIE!' : hasWarning ? 'Uwaga' : 'OK'})
+                  </span>
+                </span>
+                <span className="text-[10px] font-mono-num opacity-85">
+                  Strefa {activeZone}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-mono-num opacity-90">
+                {worstBeam && (
+                  <>
+                    <span>
+                      SGU ugięcie: {worstBeam.deflectionMm}/{worstBeam.limitWarnMm} mm
+                    </span>
+                    <span>
+                      SGN zgin.: {worstBeam.bendingUtilizationPct ?? 0}% · ścin.:{' '}
+                      {worstBeam.shearUtilizationPct ?? 0}%
+                    </span>
+                  </>
+                )}
+                {worstPost && (
+                  <span className="col-span-2">
+                    Wyboczenie słupa: {worstPost.bucklingUtilizationPct ?? 0}% (λ=
+                    {worstPost.slendernessRatio ?? 0})
+                  </span>
+                )}
+              </div>
+              {thrustAudit?.thrustWarning && (
+                <div className="rounded-lg border border-red-400/35 bg-red-950/50 px-2 py-1 text-[10px] text-red-200 leading-snug">
+                  ⚠ {thrustAudit.thrustWarning}
+                </div>
+              )}
+              {worstBeam && (worstBeam.status !== 'ok' || (worstPost && worstPost.status !== 'ok')) && (
+                <div className="text-[10px] leading-snug opacity-90">
+                  {worstBeam.status !== 'ok' ? worstBeam.recommendation : worstPost?.recommendation}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {mode === 'timber' && timberConfig && tab === 'geometry' && (
           <>
             <div className="space-y-1">
@@ -314,6 +405,15 @@ export const TimberInspectorContent: React.FC<TimberInspectorContentProps> = ({
                   type="checkbox"
                   checked={Boolean(timberConfig.addKneeBraces)}
                   onChange={(e) => patchTimber({ addKneeBraces: e.target.checked })}
+                  className="h-4 w-4 accent-amber-500"
+                />
+              </label>
+              <label className="flex items-center justify-between text-xs text-zinc-200 cursor-pointer">
+                <span>Kotwy słupów H (+30 mm od podłoża)</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(timberConfig.addPostAnchors)}
+                  onChange={(e) => patchTimber({ addPostAnchors: e.target.checked })}
                   className="h-4 w-4 accent-amber-500"
                 />
               </label>
@@ -454,6 +554,35 @@ export const TimberInspectorContent: React.FC<TimberInspectorContentProps> = ({
                     />
                   </label>
                 )}
+                {(timberConfig.roofType === 'gable' || timberConfig.roofType === 'shed') && (
+                  <label className="flex items-center justify-between text-xs text-zinc-200 cursor-pointer">
+                    <span>Kontrłaty 25×50 + łaty dachowe 40×50</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(timberConfig.addRoofBattens)}
+                      onChange={(e) => patchTimber({ addRoofBattens: e.target.checked })}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+                )}
+                <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+                  <span className="text-[10px] font-medium text-zinc-400">
+                    Strefa śniegowa (PN-EN 1991-1-3)
+                  </span>
+                  <select
+                    value={timberConfig.snowZone ?? 2}
+                    onChange={(e) =>
+                      patchTimber({ snowZone: Number(e.target.value) as SnowLoadZone })
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-white focus:border-amber-500 focus:outline-none"
+                  >
+                    {([1, 2, 3, 4, 5] as SnowLoadZone[]).map((z) => (
+                      <option key={z} value={z}>
+                        {SNOW_ZONE_LABELS[z]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
 
@@ -762,6 +891,35 @@ export const TimberInspectorContent: React.FC<TimberInspectorContentProps> = ({
                   className="h-4 w-4 accent-amber-500"
                 />
               </label>
+              {(roofConfig.roofType === 'gable' || roofConfig.roofType === 'shed') && (
+                <label className="flex items-center justify-between text-xs text-zinc-200 cursor-pointer">
+                  <span>Kontrłaty 25×50 + łaty 40×50 (co 350 mm)</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(roofConfig.includeRoofBattens)}
+                    onChange={(e) => patchRoof({ includeRoofBattens: e.target.checked })}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+              )}
+              <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+                <span className="text-[10px] font-medium text-zinc-400">
+                  Strefa śniegowa (PN-EN 1991-1-3)
+                </span>
+                <select
+                  value={roofConfig.snowZone ?? 2}
+                  onChange={(e) =>
+                    patchRoof({ snowZone: Number(e.target.value) as SnowLoadZone })
+                  }
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-white focus:border-amber-500 focus:outline-none"
+                >
+                  {([1, 2, 3, 4, 5] as SnowLoadZone[]).map((z) => (
+                    <option key={z} value={z}>
+                      {SNOW_ZONE_LABELS[z]}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
           </>
         )}

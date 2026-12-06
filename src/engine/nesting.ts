@@ -108,6 +108,10 @@ export interface LinearCutPlacement {
   oversized?: boolean;
   beamCutStartDeg?: number;
   beamCutEndDeg?: number;
+  /** Length saved by nesting complementary angled bevel cuts head-to-tail (mm) */
+  bevelSavedMm?: number;
+  /** Workshop splice / KVH stock guidance when a beam exceeds standard commercial bar length */
+  spliceNote?: string;
 }
 
 export interface LinearStockBar {
@@ -165,6 +169,9 @@ export function isCatalogHardwarePart(part: FurniturePart): boolean {
   if (part.kind === 'appliance') return true;
   if (
     part.hardwareTag === 'timber_connector' ||
+    part.hardwareTag === 'post_anchor' ||
+    part.hardwareTag === 'vent_grille' ||
+    part.hardwareTag === 'countertop_bolt' ||
     part.hardwareTag === 'tandembox_side' ||
     part.hardwareTag === 'gola_profile' ||
     part.hardwareTag === 'wall_hanger'
@@ -975,27 +982,49 @@ export function nestLinearProfiles(
       cuts: LinearCutPlacement[];
     }> = [];
 
+    const computeBevelOverlapMm = (
+      prevEndDeg: number | undefined,
+      nextStartDeg: number | undefined,
+      pieceLenMm: number
+    ): number => {
+      const a1 = Math.abs(prevEndDeg ?? 0);
+      const a2 = Math.abs(nextStartDeg ?? 0);
+      if (a1 < 8 || a2 < 8) return 0;
+      // Complementary/matching bevel angles (within 4°) allow flipping the next beam to nest triangles head-to-tail
+      if (Math.abs(a1 - a2) > 4) return 0;
+      const rad = (Math.min(60, (a1 + a2) / 2) * Math.PI) / 180;
+      const triangleOverlap = Math.round(g.secD * Math.tan(rad) * 0.85);
+      return Math.max(0, Math.min(triangleOverlap, Math.round(pieceLenMm * 0.25)));
+    };
+
     for (const piece of sorted) {
       const needMm = piece.lengthMm;
       let bestBarIdx = -1;
       let bestLeftover = Infinity;
+      let bestBevelSaved = 0;
 
       for (let i = 0; i < openBars.length; i++) {
         const bar = openBars[i];
         const extraKerf = bar.cuts.length > 0 ? kerfMm : 0;
-        const required = needMm + extraKerf;
+        const prevCut = bar.cuts.length > 0 ? bar.cuts[bar.cuts.length - 1] : undefined;
+        const bevelSaved = prevCut
+          ? computeBevelOverlapMm(prevCut.beamCutEndDeg, piece.beamCutStartDeg, needMm)
+          : 0;
+        const required = Math.max(10, needMm + extraKerf - bevelSaved);
         if (required <= bar.remainingMm) {
           const leftover = bar.remainingMm - required;
           if (leftover < bestLeftover) {
             bestLeftover = leftover;
             bestBarIdx = i;
+            bestBevelSaved = bevelSaved;
           }
         }
       }
 
       if (bestBarIdx >= 0) {
         const bar = openBars[bestBarIdx];
-        const startMm = bar.cursorMm + (bar.cuts.length > 0 ? kerfMm : 0);
+        const advanceKerf = bar.cuts.length > 0 ? kerfMm : 0;
+        const startMm = Math.max(endTrimMm, bar.cursorMm + advanceKerf - bestBevelSaved);
         bar.cuts.push({
           partId: piece.partId,
           partName: piece.partName,
@@ -1004,6 +1033,7 @@ export function nestLinearProfiles(
           lengthMm: needMm,
           beamCutStartDeg: piece.beamCutStartDeg,
           beamCutEndDeg: piece.beamCutEndDeg,
+          bevelSavedMm: bestBevelSaved > 0 ? bestBevelSaved : undefined,
         });
         bar.cursorMm = startMm + needMm;
         bar.remainingMm = Math.max(0, stockLengthMm - endTrimMm - bar.cursorMm);
@@ -1022,6 +1052,9 @@ export function nestLinearProfiles(
               oversized,
               beamCutStartDeg: piece.beamCutStartDeg,
               beamCutEndDeg: piece.beamCutEndDeg,
+              spliceNote: oversized
+                ? `Długość ${needMm} mm > sztanga ${stockLengthMm} mm: połącz na nakładkę skośną nad podporą lub zamów dłużycę KVH/BSH.`
+                : undefined,
             },
           ],
         });

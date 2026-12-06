@@ -90,6 +90,7 @@ import {
   alignSelectedParts,
   analyzeCountertopCutouts,
   analyzeDoorSwingCollisions,
+  analyzeDrawerPulloutCollisions,
   analyzeFasteners,
   analyzeShelfDeflection,
   analyzeTimberMemberDeflection,
@@ -4823,33 +4824,21 @@ export default function App() {
     return n;
   }, [fastenerAuditMap]);
 
-  const shelfDeflectionMap = useMemo(() => {
-    const map = analyzeShelfDeflection(project.parts);
-    const timberMap = analyzeTimberMemberDeflection(project.parts);
-    timberMap.forEach((ta, id) => {
-      if (map.has(id)) return;
-      const loadKgPerM = Math.round(ta.designLoadKnM2 * (ta.tributarySpacingMm / 1000) * 102);
-      const spanLoadKg = Math.round(loadKgPerM * (ta.spanMm / 1000) * 10) / 10;
-      const safeMaxLoadKg =
-        ta.deflectionMm > 0.01
-          ? Math.min(1500, Math.round(spanLoadKg * (ta.limitWarnMm / ta.deflectionMm)))
-          : 1500;
-      map.set(id, {
-        partId: ta.partId,
-        partName: ta.partName,
-        maxUnsupportedSpanMm: ta.spanMm,
-        thicknessMm: ta.sectionHeightMm,
-        depthMm: ta.sectionWidthMm,
-        loadKgPerM,
-        spanLoadKg,
-        deflectionMm: ta.deflectionMm,
-        safeMaxLoadKg,
-        status: ta.status,
-        recommendation: ta.recommendation,
-      });
-    });
-    return map;
-  }, [project.parts]);
+  const shelfDeflectionMap = useMemo(
+    () => analyzeShelfDeflection(project.parts),
+    [project.parts]
+  );
+
+  const timberDeflectionMap = useMemo(
+    () =>
+      analyzeTimberMemberDeflection(
+        project.parts,
+        1.2,
+        project.timberConfigs,
+        project.roofConfigs
+      ),
+    [project.parts, project.timberConfigs, project.roofConfigs]
+  );
 
   const criticalSagCount = useMemo(() => {
     let n = 0;
@@ -4859,6 +4848,14 @@ export default function App() {
     return n;
   }, [shelfDeflectionMap]);
 
+  const criticalTimberCount = useMemo(() => {
+    let n = 0;
+    timberDeflectionMap.forEach((a) => {
+      if (a.status === 'critical' || Boolean(a.thrustWarning)) n++;
+    });
+    return n;
+  }, [timberDeflectionMap]);
+
   const roomIssues = useMemo(
     () => auditRoomClearances(project.parts, project.room),
     [project.parts, project.room]
@@ -4866,6 +4863,11 @@ export default function App() {
 
   const doorSwingCollisions = useMemo(
     () => analyzeDoorSwingCollisions(project.parts, project.room),
+    [project.parts, project.room]
+  );
+
+  const drawerPulloutCollisions = useMemo(
+    () => analyzeDrawerPulloutCollisions(project.parts, project.room),
     [project.parts, project.room]
   );
 
@@ -4883,24 +4885,32 @@ export default function App() {
     let mergedCount = 0;
     let mergedPlinths = 0;
     let needsMiterJoint = false;
+    let euroJointCount = 0;
     commitProject((prev) => {
       const res = mergeCountertopsForRow(prev.parts);
       mergedCount = res.mergedCount;
       needsMiterJoint = res.needsMiterJoint;
+      euroJointCount = res.euroJointCount;
       const plinthRes = mergePlinthsForRow(res.parts);
       mergedPlinths = plinthRes.mergedCount;
-      if (mergedCount === 0 && mergedPlinths === 0) return prev;
+      if (mergedCount === 0 && mergedPlinths === 0 && euroJointCount === 0) return prev;
       const syncedParts = syncApplianceCutoutsOnCountertops(plinthRes.parts).parts;
       return { ...prev, parts: syncedParts };
     });
-    if (mergedCount > 0 || mergedPlinths > 0) {
+    if (mergedCount > 0 || mergedPlinths > 0 || euroJointCount > 0) {
       const plinthNote = mergedPlinths > 0 ? ` + ciągły cokół (${mergedPlinths} odc.)` : '';
+      const euroNote =
+        euroJointCount > 0
+          ? ` + dopasowano ${euroJointCount} narożnik(i) L/U (śruby rzymskie)`
+          : '';
       showToast(
         mergedCount > 0
           ? needsMiterJoint
-            ? `Połączono ${mergedCount} blaty w ciąg (wymagane łączenie śrubami rzymskimi)${plinthNote}`
-            : `Połączono ${mergedCount} sąsiednie blaty w 1 ciągły blat${plinthNote}`
-          : `Połączono ${mergedPlinths} odcinki cokołu kuchennego w 1 listwę ciągłą`
+            ? `Połączono ${mergedCount} blaty w ciąg${euroNote}${plinthNote}`
+            : `Połączono ${mergedCount} sąsiednie blaty w 1 ciągły blat${euroNote}${plinthNote}`
+          : euroJointCount > 0
+            ? `Dopasowano ${euroJointCount} narożnik(i) blatów L/U na eurozłącze (śruby rzymskie)${plinthNote}`
+            : `Połączono ${mergedPlinths} odcinki cokołu kuchennego w 1 listwę ciągłą`
       );
     } else {
       showToast('Brak sąsiadujących blatów lub cokołów tej samej wysokości do połączenia');
@@ -5293,13 +5303,17 @@ export default function App() {
         {(collisionReport.pairs.length > 0 ||
           faultyFastenerCount > 0 ||
           criticalSagCount > 0 ||
+          criticalTimberCount > 0 ||
           roomIssues.length > 0 ||
           doorSwingCollisions.length > 0 ||
+          drawerPulloutCollisions.length > 0 ||
           countertopBridgeIssues.length > 0) && (
           <button
             type="button"
             onClick={() =>
-              roomIssues.length > 0 || doorSwingCollisions.length > 0
+              roomIssues.length > 0 ||
+              doorSwingCollisions.length > 0 ||
+              drawerPulloutCollisions.length > 0
                 ? setRoomModalOpen(true)
                 : collisionReport.pairs.length > 0
                   ? setLeftDrawerMode('parts')
@@ -5313,8 +5327,10 @@ export default function App() {
                 collisionReport.pairs.length > 0 ? `${collisionReport.pairs.length} kolizji` : null,
                 faultyFastenerCount > 0 ? `${faultyFastenerCount} wkręt.` : null,
                 criticalSagCount > 0 ? `${criticalSagCount} ugięcie półki` : null,
+                criticalTimberCount > 0 ? `${criticalTimberCount} Eurokod 5` : null,
                 roomIssues.length > 0 ? `${roomIssues.length} wnęka/skos` : null,
                 doorSwingCollisions.length > 0 ? `${doorSwingCollisions.length} otwieranie frontu` : null,
+                drawerPulloutCollisions.length > 0 ? `${drawerPulloutCollisions.length} wysuw szuflady` : null,
                 countertopBridgeIssues.length > 0 ? `${countertopBridgeIssues.length} mostek blatu` : null,
               ]
                 .filter(Boolean)
@@ -6679,9 +6695,27 @@ export default function App() {
         clearances={selectedClearances}
         fastenerAuditMap={fastenerAuditMap}
         shelfDeflection={selectedPart ? shelfDeflectionMap.get(selectedPart.id) : undefined}
+        timberDeflection={selectedPart ? timberDeflectionMap.get(selectedPart.id) : undefined}
+        groupTimberAudits={(() => {
+          const gId = selectedSingleTimber?.groupId ?? selectedSingleRoof?.groupId;
+          if (!gId) return [];
+          const out = [];
+          for (const p of project.parts) {
+            if (p.groupId === gId) {
+              const audit = timberDeflectionMap.get(p.id);
+              if (audit) out.push(audit);
+            }
+          }
+          return out;
+        })()}
         doorSwingCollision={
           selectedPart
             ? doorSwingCollisions.find((c) => c.doorId === selectedPart.id)
+            : undefined
+        }
+        drawerPulloutCollision={
+          selectedPart
+            ? drawerPulloutCollisions.find((c) => c.drawerId === selectedPart.id)
             : undefined
         }
         countertopBridgeIssues={
@@ -6838,8 +6872,10 @@ export default function App() {
         materialsVersion={materialsVersion}
         fastenerAuditMap={fastenerAuditMap}
         shelfDeflectionMap={shelfDeflectionMap}
+        timberDeflectionMap={timberDeflectionMap}
         roomIssues={roomIssues}
         doorSwingCollisions={doorSwingCollisions}
+        drawerPulloutCollisions={drawerPulloutCollisions}
         countertopBridgeIssues={countertopBridgeIssues}
         collisionCount={collisionReport.pairs.length}
         quoteSettings={quoteSettings}

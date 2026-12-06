@@ -48,7 +48,8 @@ export interface DrillHole2D {
     | 'hinge_plate'
     | 'slide_rail'
     | 'shelf_pin'
-    | 'dowel';
+    | 'dowel'
+    | 'handle';
   label: string;
 }
 
@@ -60,8 +61,23 @@ export interface BoardDrillingMap {
   thinAxis: 'x' | 'y' | 'z';
   holes: DrillHole2D[];
   cutouts: PartCutout[];
-  /** Optional workshop / CNC production warnings (two-sided boring, shifted hinges, edge bores) */
+  /** True when dimensions and X/Y coordinates are offset for pre-edge-banding nesting CNC */
+  preEdgeBandingMode?: boolean;
+  /** Optional workshop / CNC production warnings (two-sided boring, thin board, shifted hinges) */
   warnings?: string[];
+}
+
+export interface CarpentryJoineryScheduleRow {
+  index: number;
+  partId: string;
+  partName: string;
+  materialLabel: string;
+  sectionLabel: string;
+  lengthMm: number;
+  startAngleDeg: number;
+  endAngleDeg: number;
+  birdsmouthSummary: string;
+  joinerySummary: string;
 }
 
 export interface HardwareBomSummary {
@@ -80,6 +96,10 @@ export interface HardwareBomSummary {
   wallHangerPairs: number;
   mountingRailLinearM: number;
   timberConnectorsCount: number;
+  postAnchorsCount: number;
+  ventGrillesCount: number;
+  plinthSealLinearM: number;
+  countertopBoltsCount: number;
   fastenersTotal: number;
   appliancesCount: number;
   appliancesCostPln: number;
@@ -358,14 +378,26 @@ function localPointToBoard2D(
 export function extractBoardDrillingMap(
   part: FurniturePart,
   allParts: FurniturePart[],
-  fasteners: Fastener[]
+  fasteners: Fastener[],
+  options?: { preEdgeBandingMode?: boolean }
 ): BoardDrillingMap {
   const { thinAxis, faceW, faceH, thickness } = getBoardPrimaryPlane(part);
   const holes: DrillHole2D[] = [];
+  const warnings: string[] = [];
   const partMap = new Map(allParts.map((p) => [p.id, p]));
 
   const invPartQuat = getPartQuaternion(part).invert();
   const partPos = new THREE.Vector3(...part.position);
+
+  // Safe blind-pocket depth clamping on thin boards (<= 16 mm) to avoid CNC through-blowout!
+  const safeMinifixDepth =
+    thickness <= 16 ? Math.max(9.5, Math.min(11.5, Math.round((thickness - 3.5) * 10) / 10)) : 13;
+  const safeHingeCupDepth =
+    thickness <= 16 ? Math.max(10.0, Math.min(11.5, Math.round((thickness - 3.5) * 10) / 10)) : 13;
+  const safeHingeScrewDepth =
+    thickness <= 16 ? Math.max(8.5, Math.min(9.5, Math.round((thickness - 4.5) * 10) / 10)) : 11;
+  let warnedThinMinifix = false;
+  let warnedThinHinge = false;
 
   for (const f of fasteners) {
     const meta = SCREW_MAP[f.type];
@@ -401,33 +433,47 @@ export function extractBoardDrillingMap(
       const rel = hitW.sub(partPos).applyQuaternion(invPartQuat);
       const [xMm, yMm] = localPointToBoard2D([rel.x, rel.y, rel.z], thinAxis, faceW, faceH);
 
+      if (f.type === 'minifix_15' && !warnedThinMinifix) {
+        if (thickness < 14) {
+          warnedThinMinifix = true;
+          warnings.push(
+            `Uwaga CNC: płyta ${Math.round(thickness)} mm jest za cienka pod puszkę Minifix Ø15 (ryzyko przebicia na wylot)!`
+          );
+        } else if (thickness <= 16) {
+          warnedThinMinifix = true;
+          warnings.push(
+            `Płyta ${Math.round(thickness)} mm: ograniczono głębokość puszki Minifix Ø15 do ${safeMinifixDepth} mm (ochrona przed przebiciem).`
+          );
+        }
+      }
+
       holes.push({
         id: `${f.id}_target`,
         xMm: Math.max(0, Math.min(faceW, xMm)),
         yMm: Math.max(0, Math.min(faceH, yMm)),
         diameterMm: f.type === 'minifix_15' ? 15 : meta.diameterMm,
-        depthMm: f.type === 'minifix_15' ? 13 : Math.max(12, meta.lengthMm - 18),
+        depthMm: f.type === 'minifix_15' ? safeMinifixDepth : Math.max(12, meta.lengthMm - 18),
         face: f.type === 'minifix_15' ? 'Tył/Wnętrze' : 'Krawędź',
         kind: f.type === 'minifix_15' ? 'minifix_cam' : f.type === 'dowel_8x35' ? 'dowel' : 'screw',
         label:
           f.type === 'minifix_15'
-            ? 'Puszka Minifix Ø15×13'
+            ? `Puszka Minifix Ø15×${safeMinifixDepth}`
             : `${meta.shortName} (w krawędź)`,
       });
     }
   }
 
-  const warnings: string[] = [];
-
   // Helper: computes hinge Y positions (world mm) avoiding collisions with internal shelves / drawers (±26 mm zone)
+  // Uses rotation-invariant local-frame projection so 90°/180° rotated cabinets detect interior shelves accurately!
   const computeSafeDoorHingeWorldYs = (door: FurniturePart): { ys: number[]; shiftedCount: number } => {
     const db = getPartWorldBox(door);
+    const invDoorQuat = getPartQuaternion(door).invert();
+    const doorCenter = new THREE.Vector3(...door.position);
     const count = Math.max(
       2,
       Math.min(5, door.hingeCount ?? (door.height > 1500 ? 4 : door.height > 950 ? 3 : 2))
     );
     const margin = Math.min(100, door.height * 0.18);
-    // Find interior horizontal shelves / separator decks inside the same cabinet overlapping this door's X span
     const blockingYs: number[] = [];
     for (const other of allParts) {
       if (other.id === door.id || other.kind !== 'panel') continue;
@@ -435,8 +481,12 @@ export function extractBoardDrillingMap(
       const ob = getPartWorldBox(other);
       const ody = ob.maxY - ob.minY;
       if (ody > 45) continue; // horizontal boards only
-      const xOverlap = Math.min(db.maxX, ob.maxX) - Math.max(db.minX, ob.minX);
-      if (xOverlap < 30) continue;
+      const otherRel = new THREE.Vector3(...other.position)
+        .sub(doorCenter)
+        .applyQuaternion(invDoorQuat);
+      // Shelf must lie behind the door (negative local Z) and span horizontally across its width
+      if (Math.abs(otherRel.x) > door.width / 2 + Math.max(other.width, other.depth) / 2 - 20) continue;
+      if (otherRel.z > 40 || otherRel.z < -(Math.max(other.width, other.depth) + 80)) continue;
       if (ob.maxY > db.minY + 45 && ob.minY < db.maxY - 45) {
         blockingYs.push((ob.minY + ob.maxY) / 2);
       }
@@ -466,6 +516,20 @@ export function extractBoardDrillingMap(
 
   // Add Ø35 mm cup hinge drillings + Blum 45 mm mounting screw bores (Ø8/Ø2.5 mm, +9.5 mm from cup center) on cabinet doors
   if (part.kind === 'door' && part.hingeSide && part.hingeSide !== 'none') {
+    if (!warnedThinHinge) {
+      if (thickness < 14) {
+        warnedThinHinge = true;
+        warnings.push(
+          `Uwaga CNC: front ${Math.round(thickness)} mm jest za cienki pod puszkę zawiasu Ø35 (min. 16 mm; ryzyko przebicia)!`
+        );
+      } else if (thickness <= 16) {
+        warnedThinHinge = true;
+        warnings.push(
+          `Front ${Math.round(thickness)} mm: ograniczono głębokość puszki zawiasu Ø35 do ${safeHingeCupDepth} mm (zalecany zawias do cienkich frontów).`
+        );
+      }
+    }
+
     const count = Math.max(2, Math.min(5, part.hingeCount ?? (part.height > 1500 ? 4 : part.height > 950 ? 3 : 2)));
     const isInsetDoor = part.hardwareTag === 'door_inset';
     // Blum standard K=5 mm for 18 mm overlay -> 17.5 + 5 = 22.5 mm; inset K=4 mm -> 21.5 mm
@@ -487,17 +551,17 @@ export function extractBoardDrillingMap(
             xMm,
             yMm,
             diameterMm: 35,
-            depthMm: 13,
+            depthMm: safeHingeCupDepth,
             face: 'Tył/Wnętrze',
             kind: 'hinge_cup',
-            label: `Puszka zawiasu Ø35×13 #${i + 1}`,
+            label: `Puszka zawiasu Ø35×${safeHingeCupDepth} #${i + 1}`,
           },
           {
             id: `${part.id}_hinge_${i}_s1`,
             xMm: Math.round((xMm - screwHalfPitch) * 10) / 10,
             yMm: sy,
             diameterMm: 8,
-            depthMm: 11,
+            depthMm: safeHingeScrewDepth,
             face: 'Tył/Wnętrze',
             kind: 'hinge_cup',
             label: `Wkręt/kołek puszki 45mm #${i + 1}A`,
@@ -507,7 +571,7 @@ export function extractBoardDrillingMap(
             xMm: Math.round((xMm + screwHalfPitch) * 10) / 10,
             yMm: sy,
             diameterMm: 8,
-            depthMm: 11,
+            depthMm: safeHingeScrewDepth,
             face: 'Tył/Wnętrze',
             kind: 'hinge_cup',
             label: `Wkręt/kołek puszki 45mm #${i + 1}B`,
@@ -534,17 +598,17 @@ export function extractBoardDrillingMap(
             xMm,
             yMm,
             diameterMm: 35,
-            depthMm: 13,
+            depthMm: safeHingeCupDepth,
             face: 'Tył/Wnętrze',
             kind: 'hinge_cup',
-            label: `Puszka zawiasu Ø35×13 #${i + 1}`,
+            label: `Puszka zawiasu Ø35×${safeHingeCupDepth} #${i + 1}`,
           },
           {
             id: `${part.id}_hinge_${i}_s1`,
             xMm: sx,
             yMm: Math.round((yMm - screwHalfPitch) * 10) / 10,
             diameterMm: 8,
-            depthMm: 11,
+            depthMm: safeHingeScrewDepth,
             face: 'Tył/Wnętrze',
             kind: 'hinge_cup',
             label: `Wkręt/kołek puszki 45mm #${i + 1}A`,
@@ -554,7 +618,7 @@ export function extractBoardDrillingMap(
             xMm: sx,
             yMm: Math.round((yMm + screwHalfPitch) * 10) / 10,
             diameterMm: 8,
-            depthMm: 11,
+            depthMm: safeHingeScrewDepth,
             face: 'Tył/Wnętrze',
             kind: 'hinge_cup',
             label: `Wkręt/kołek puszki 45mm #${i + 1}B`,
@@ -564,27 +628,134 @@ export function extractBoardDrillingMap(
     }
   }
 
-  // System 32 auto-drilling on vertical side walls (thinAxis === 'x')
+  // Bar Handle Through-Bores (2× Ø5 mm, standard pitch 96/128/160/192/320 mm) on doors & drawer fronts
+  if (
+    part.kind === 'door' &&
+    (part.handleStyle === 'bar' || !part.handleStyle) &&
+    part.hardwareTag !== 'sliding_door' &&
+    (part.handlePitchMm || (part.handleSide && part.handleSide !== 'none'))
+  ) {
+    const pitch = part.handlePitchMm ?? (faceW >= 600 ? 160 : 128);
+    const isHorizontal =
+      part.handleOrientation === 'horizontal' ||
+      part.hardwareTag === 'drawer_front' ||
+      part.hingeSide === 'top' ||
+      part.handleSide === 'top';
+    const throughDepth = Math.round(thickness);
+
+    if (isHorizontal && faceW >= pitch + 48) {
+      const cx = faceW / 2;
+      const cy =
+        part.hingeSide === 'top'
+          ? Math.min(faceH - 28, 45)
+          : part.hardwareTag === 'drawer_front'
+            ? faceH >= 240
+              ? faceH - 65
+              : faceH / 2
+            : Math.max(28, faceH - 45);
+      const ySafe = Math.max(24, Math.min(faceH - 24, Math.round(cy * 10) / 10));
+      holes.push(
+        {
+          id: `${part.id}_hdl_1`,
+          xMm: Math.round((cx - pitch / 2) * 10) / 10,
+          yMm: ySafe,
+          diameterMm: 5,
+          depthMm: throughDepth,
+          face: 'Lico',
+          kind: 'handle',
+          label: `Uchwyt reling ${pitch} mm (otwór L)`,
+        },
+        {
+          id: `${part.id}_hdl_2`,
+          xMm: Math.round((cx + pitch / 2) * 10) / 10,
+          yMm: ySafe,
+          diameterMm: 5,
+          depthMm: throughDepth,
+          face: 'Lico',
+          kind: 'handle',
+          label: `Uchwyt reling ${pitch} mm (otwór P)`,
+        }
+      );
+    } else if (!isHorizontal && faceH >= pitch + 48 && part.handleSide && part.handleSide !== 'none') {
+      const edgeSetback = 40;
+      const hx =
+        part.handleSide === 'left'
+          ? Math.min(faceW - 24, edgeSetback)
+          : Math.max(24, faceW - edgeSetback);
+      const isUpperWallDoor = part.position[1] > 1250;
+      const cy = isUpperWallDoor
+        ? Math.min(faceH - pitch / 2 - 28, Math.max(pitch / 2 + 40, 120))
+        : faceH <= 950
+          ? Math.max(pitch / 2 + 28, faceH - 120)
+          : Math.round(faceH * 0.5);
+      const y1 = Math.max(24, Math.min(faceH - 24, Math.round((cy - pitch / 2) * 10) / 10));
+      const y2 = Math.max(24, Math.min(faceH - 24, Math.round((cy + pitch / 2) * 10) / 10));
+      holes.push(
+        {
+          id: `${part.id}_hdl_1`,
+          xMm: Math.round(hx * 10) / 10,
+          yMm: y1,
+          diameterMm: 5,
+          depthMm: throughDepth,
+          face: 'Lico',
+          kind: 'handle',
+          label: `Uchwyt reling ${pitch} mm (dolny)`,
+        },
+        {
+          id: `${part.id}_hdl_2`,
+          xMm: Math.round(hx * 10) / 10,
+          yMm: y2,
+          diameterMm: 5,
+          depthMm: throughDepth,
+          face: 'Lico',
+          kind: 'handle',
+          label: `Uchwyt reling ${pitch} mm (górny)`,
+        }
+      );
+    }
+  }
+
+  // Helper: transforms a point from `other`'s local space into `part`'s local space (rotation-invariant!)
+  const otherLocalToPartLocal = (other: FurniturePart, localPt: [number, number, number]): THREE.Vector3 => {
+    const oQuat = getPartQuaternion(other);
+    return new THREE.Vector3(...localPt)
+      .applyQuaternion(oQuat)
+      .add(new THREE.Vector3(...other.position))
+      .sub(partPos)
+      .applyQuaternion(invPartQuat);
+  };
+
+  // System 32 auto-drilling on vertical side walls (thinAxis === 'x') — FULL 3D ROTATION-INVARIANT PROJECTION!
   if (thinAxis === 'x' && part.kind === 'panel' && faceW >= 200 && faceH >= 200) {
-    const sideBox = getPartWorldBox(part);
     const frontEdgeX = faceW; // local +Z maps to X = faceW on vertical side walls
+    const halfD = part.depth / 2;
+    const halfH = part.height / 2;
 
     // 1. Matching System 32 Hinge Mounting Plates (37 mm for overlay; 37 + frontThickness + 2 mm for inset doors!)
     for (const other of allParts) {
       if (other.id === part.id || other.kind !== 'door') continue;
       if (!other.hingeSide || other.hingeSide === 'none' || other.hingeSide === 'top') continue;
-      const ob = getPartWorldBox(other);
-      // Door must sit near the front face of this side wall
-      if (Math.abs(ob.minZ - sideBox.maxZ) > 35 && Math.abs(ob.maxZ - sideBox.maxZ) > 35) continue;
-      const hingeWorldX = other.hingeSide === 'left' ? ob.minX : ob.maxX;
-      if (Math.abs(hingeWorldX - part.position[0]) > 35) continue;
+      if (part.groupId && other.groupId && part.groupId !== other.groupId) continue;
 
-      const isInsetDoor = other.hardwareTag === 'door_inset' || ob.maxZ <= sideBox.maxZ + 1.5;
+      const hingeLocalX = other.hingeSide === 'left' ? -other.width / 2 : other.width / 2;
+      const hingeBackInPart = otherLocalToPartLocal(other, [hingeLocalX, 0, -other.depth / 2]);
+      const hingeFrontInPart = otherLocalToPartLocal(other, [hingeLocalX, 0, other.depth / 2]);
+      // Hinge edge must lie close to THIS side wall (local X ≈ 0) and near front face (local Z ≈ +halfD)
+      if (Math.abs(hingeBackInPart.x) > 38 && Math.abs(hingeFrontInPart.x) > 38) continue;
+      if (
+        Math.abs(hingeBackInPart.z - halfD) > 38 &&
+        Math.abs(hingeFrontInPart.z - halfD) > 38
+      ) {
+        continue;
+      }
+
+      const isInsetDoor =
+        other.hardwareTag === 'door_inset' || hingeFrontInPart.z <= halfD + 1.5;
       const plateSetbackMm = isInsetDoor ? 37 + Math.round(other.depth) + 2 : 37;
       const { ys } = computeSafeDoorHingeWorldYs(other);
 
       ys.forEach((hingeWorldY, i) => {
-        const localY = hingeWorldY - sideBox.minY;
+        const localY = hingeWorldY - (part.position[1] - halfH);
         if (localY < 24 || localY > faceH - 24) return;
         const px = Math.max(12, Math.round((frontEdgeX - plateSetbackMm) * 10) / 10);
         holes.push(
@@ -593,7 +764,7 @@ export function extractBoardDrillingMap(
             xMm: px,
             yMm: Math.round((localY - 16) * 10) / 10,
             diameterMm: 5,
-            depthMm: 12,
+            depthMm: Math.min(12, Math.round(thickness - 4)),
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
             label: `Prowadnik zawiasu S32 (${plateSetbackMm}mm${isInsetDoor ? ' wpuszcz.' : ''}) #${i + 1}A`,
@@ -603,7 +774,7 @@ export function extractBoardDrillingMap(
             xMm: px,
             yMm: Math.round((localY + 16) * 10) / 10,
             diameterMm: 5,
-            depthMm: 12,
+            depthMm: Math.min(12, Math.round(thickness - 4)),
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
             label: `Prowadnik zawiasu S32 (${plateSetbackMm}mm${isInsetDoor ? ' wpuszcz.' : ''}) #${i + 1}B`,
@@ -612,24 +783,34 @@ export function extractBoardDrillingMap(
       });
     }
 
-    // 2. Matching System 32 Drawer Slide Rail Holes (37 mm from front + 32 mm multiples)
+    // 2. Matching System 32 Drawer Slide Rail Holes (37 mm from front + 32 mm multiples) — rotation-invariant!
     for (const other of allParts) {
       if (other.id === part.id || !other.drawerSlideType || other.drawerSlideType === 'none') continue;
-      const ob = getPartWorldBox(other);
-      // Drawer must lie within this side wall's vertical range and flank this side in X
-      if (ob.maxY < sideBox.minY + 10 || ob.minY > sideBox.maxY - 10) continue;
+      if (part.groupId && other.groupId && part.groupId !== other.groupId) continue;
+
+      const leftEdgeInPart = otherLocalToPartLocal(other, [-other.width / 2, 0, 0]);
+      const rightEdgeInPart = otherLocalToPartLocal(other, [other.width / 2, 0, 0]);
+      const centerInPart = otherLocalToPartLocal(other, [0, 0, 0]);
+
+      const otherMinYLocal = centerInPart.y - other.height / 2;
+      const otherMaxYLocal = centerInPart.y + other.height / 2;
+      if (otherMaxYLocal < -halfH + 10 || otherMinYLocal > halfH - 10) continue;
+      if (Math.abs(centerInPart.z) > halfD + 45) continue;
+
+      const halfT = part.width / 2;
       const nearSideX =
-        Math.abs(ob.minX - sideBox.maxX) <= 45 ||
-        Math.abs(ob.maxX - sideBox.minX) <= 45 ||
-        Math.abs(ob.minX - sideBox.minX) <= 30 ||
-        Math.abs(ob.maxX - sideBox.maxX) <= 30;
+        Math.abs(leftEdgeInPart.x - halfT) <= 48 ||
+        Math.abs(rightEdgeInPart.x + halfT) <= 48 ||
+        Math.abs(leftEdgeInPart.x + halfT) <= 32 ||
+        Math.abs(rightEdgeInPart.x - halfT) <= 32;
       if (!nearSideX) continue;
 
-      const railY = Math.round(
-        (other.drawerSlideType === 'undermount_blum'
-          ? ob.minY + 28 - sideBox.minY
-          : (ob.minY + ob.maxY) / 2 - sideBox.minY) * 10
-      ) / 10;
+      const railY =
+        Math.round(
+          (other.drawerSlideType === 'undermount_blum'
+            ? otherMinYLocal + 28 + halfH
+            : centerInPart.y + halfH) * 10
+        ) / 10;
       if (railY < 20 || railY > faceH - 20) continue;
 
       const railOffsets = [37, 37 + 96, 37 + 224].filter((off) => frontEdgeX - off >= 35);
@@ -639,7 +820,7 @@ export function extractBoardDrillingMap(
           xMm: Math.round((frontEdgeX - off) * 10) / 10,
           yMm: railY,
           diameterMm: 5,
-          depthMm: 12,
+          depthMm: Math.min(12, Math.round(thickness - 4)),
           face: 'Tył/Wnętrze',
           kind: 'slide_rail',
           label: `Prowadnica S32 (${off}mm od przodu)`,
@@ -661,7 +842,7 @@ export function extractBoardDrillingMap(
           xMm: Math.round(colFrontX * 10) / 10,
           yMm: y,
           diameterMm: 5,
-          depthMm: 12,
+          depthMm: Math.min(12, Math.round(thickness - 4)),
           face: 'Tył/Wnętrze',
           kind: 'shelf_pin',
           label: `System 32 podpórka P #${idx}`,
@@ -672,7 +853,7 @@ export function extractBoardDrillingMap(
             xMm: Math.round(colRearX * 10) / 10,
             yMm: y,
             diameterMm: 5,
-            depthMm: 12,
+            depthMm: Math.min(12, Math.round(thickness - 4)),
             face: 'Tył/Wnętrze',
             kind: 'shelf_pin',
             label: `System 32 podpórka T #${idx}`,
@@ -681,15 +862,15 @@ export function extractBoardDrillingMap(
       }
     }
 
-    // 4. Flap Lift / Gas-Strut (Aventos) Side Wall Mounting Bracket Holes (for top-hinged flap doors)
+    // 4. Flap Lift / Gas-Strut (Aventos) Side Wall Mounting Bracket Holes (rotation-invariant!)
     for (const other of allParts) {
       if (other.id === part.id || other.kind !== 'door' || other.hingeSide !== 'top') continue;
-      const ob = getPartWorldBox(other);
-      if (Math.abs(ob.minZ - sideBox.maxZ) > 35 && Math.abs(ob.maxZ - sideBox.maxZ) > 35) continue;
-      const flanksLeft = Math.abs(ob.minX - sideBox.minX) <= 32 || Math.abs(ob.minX - sideBox.maxX) <= 32;
-      const flanksRight = Math.abs(ob.maxX - sideBox.maxX) <= 32 || Math.abs(ob.maxX - sideBox.minX) <= 32;
-      if (!flanksLeft && !flanksRight) continue;
-      const bracketY = Math.round((ob.maxY - 85 - sideBox.minY) * 10) / 10;
+      if (part.groupId && other.groupId && part.groupId !== other.groupId) continue;
+      const leftInPart = otherLocalToPartLocal(other, [-other.width / 2, other.height / 2, -other.depth / 2]);
+      const rightInPart = otherLocalToPartLocal(other, [other.width / 2, other.height / 2, -other.depth / 2]);
+      if (Math.abs(leftInPart.z - halfD) > 38 && Math.abs(rightInPart.z - halfD) > 38) continue;
+      if (Math.abs(leftInPart.x) > 38 && Math.abs(rightInPart.x) > 38) continue;
+      const bracketY = Math.round((leftInPart.y - 85 + halfH) * 10) / 10;
       if (bracketY < 28 || bracketY > faceH - 28) continue;
       const bx1 = Math.max(20, Math.round((frontEdgeX - 37) * 10) / 10);
       const bx2 = Math.max(20, Math.round((frontEdgeX - 101) * 10) / 10);
@@ -699,7 +880,7 @@ export function extractBoardDrillingMap(
           xMm: bx1,
           yMm: bracketY,
           diameterMm: 5,
-          depthMm: 12,
+          depthMm: Math.min(12, Math.round(thickness - 4)),
           face: 'Tył/Wnętrze',
           kind: 'hinge_plate',
           label: 'Mocowanie siłownika / Aventos #1',
@@ -709,7 +890,7 @@ export function extractBoardDrillingMap(
           xMm: bx2,
           yMm: bracketY,
           diameterMm: 5,
-          depthMm: 12,
+          depthMm: Math.min(12, Math.round(thickness - 4)),
           face: 'Tył/Wnętrze',
           kind: 'hinge_plate',
           label: 'Mocowanie siłownika / Aventos #2',
@@ -718,24 +899,29 @@ export function extractBoardDrillingMap(
     }
   }
 
-  // Top-mounted hinge mounting plates on horizontal top decks (`thinAxis === 'y'`) for upward-opening flap doors
+  // Top-mounted hinge mounting plates on horizontal top decks (`thinAxis === 'y'`) — rotation-invariant!
   if (thinAxis === 'y' && part.kind === 'panel' && faceW >= 200 && faceH >= 180) {
-    const deckBox = getPartWorldBox(part);
     const frontEdgeY = faceH; // local +Z maps to Y = faceH on horizontal boards
+    const halfD = part.depth / 2;
+    const halfW = part.width / 2;
     for (const other of allParts) {
       if (other.id === part.id || other.kind !== 'door' || other.hingeSide !== 'top') continue;
-      const ob = getPartWorldBox(other);
-      if (Math.abs(ob.minZ - deckBox.maxZ) > 35 && Math.abs(ob.maxZ - deckBox.maxZ) > 35) continue;
-      if (Math.abs(ob.maxY - deckBox.maxY) > 35 && Math.abs(ob.maxY - deckBox.minY) > 35) continue;
+      if (part.groupId && other.groupId && part.groupId !== other.groupId) continue;
+      const topCenterBack = otherLocalToPartLocal(other, [0, other.height / 2, -other.depth / 2]);
+      const topCenterFront = otherLocalToPartLocal(other, [0, other.height / 2, other.depth / 2]);
+      if (Math.abs(topCenterBack.z - halfD) > 38 && Math.abs(topCenterFront.z - halfD) > 38) continue;
+      if (Math.abs(topCenterBack.y) > 38) continue;
+
       const count = Math.max(2, Math.min(4, other.hingeCount ?? (other.width >= 800 ? 3 : 2)));
       const margin = Math.min(100, other.width * 0.2);
-      const isInsetFlap = other.hardwareTag === 'door_inset' || ob.maxZ <= deckBox.maxZ + 1.5;
+      const isInsetFlap = other.hardwareTag === 'door_inset' || topCenterFront.z <= halfD + 1.5;
       const flapSetbackMm = isInsetFlap ? 37 + Math.round(other.depth) + 2 : 37;
       const py = Math.max(15, Math.round((frontEdgeY - flapSetbackMm) * 10) / 10);
       for (let i = 0; i < count; i++) {
         const frac = count === 1 ? 0.5 : i / (count - 1);
-        const hingeWorldX = ob.minX + margin + frac * Math.max(40, other.width - margin * 2);
-        const localX = hingeWorldX - deckBox.minX;
+        const hingeOnOtherX = -other.width / 2 + margin + frac * Math.max(40, other.width - margin * 2);
+        const hingeInPart = otherLocalToPartLocal(other, [hingeOnOtherX, other.height / 2, -other.depth / 2]);
+        const localX = hingeInPart.x + halfW;
         if (localX < 24 || localX > faceW - 24) continue;
         holes.push(
           {
@@ -743,7 +929,7 @@ export function extractBoardDrillingMap(
             xMm: Math.round((localX - 16) * 10) / 10,
             yMm: py,
             diameterMm: 5,
-            depthMm: 12,
+            depthMm: Math.min(12, Math.round(thickness - 4)),
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
             label: `Prowadnik klapy S32 (${flapSetbackMm}mm) #${i + 1}A`,
@@ -753,13 +939,60 @@ export function extractBoardDrillingMap(
             xMm: Math.round((localX + 16) * 10) / 10,
             yMm: py,
             diameterMm: 5,
-            depthMm: 12,
+            depthMm: Math.min(12, Math.round(thickness - 4)),
             face: 'Tył/Wnętrze',
             kind: 'hinge_plate',
             label: `Prowadnik klapy S32 (${flapSetbackMm}mm) #${i + 1}B`,
           }
         );
       }
+    }
+  }
+
+  // Optional Pre-Edge-Banding CNC Nesting Coordinate Offset:
+  // When drilling/routing raw saw-cut panels BEFORE applying 2 mm (or 0.8 mm) ABS edge banding,
+  // shift faceW/faceH and every hole's X/Y by the exact ABS deduction on each banded edge!
+  const preEdgeBandingMode = Boolean(options?.preEdgeBandingMode);
+  let outFaceW = faceW;
+  let outFaceH = faceH;
+  if (preEdgeBandingMode && part.edgeBanding && part.edgeBanding.thicknessMm > 0) {
+    const eb = part.edgeBanding;
+    const ebT = eb.thicknessMm;
+    // Map edgeBanding flags to board primary face axes:
+    // thinAxis === 'z' (front/back): left/right along X (faceW), bottom/top along Y (faceH)
+    // thinAxis === 'x' (side wall): front edge (eb.top) is at X = faceW, rear (eb.bottom) at X = 0, bottom/top at Y
+    // thinAxis === 'y' (horizontal deck): front edge (eb.top) at Y = faceH, rear (eb.bottom) at Y = 0, left/right at X
+    let deductLeft = 0;
+    let deductRight = 0;
+    let deductBottom = 0;
+    let deductTop = 0;
+    if (thinAxis === 'z') {
+      deductLeft = eb.left ? ebT : 0;
+      deductRight = eb.right ? ebT : 0;
+      deductBottom = eb.bottom ? ebT : 0;
+      deductTop = eb.top ? ebT : 0;
+    } else if (thinAxis === 'x') {
+      deductRight = eb.top ? ebT : 0; // front edge is at X = faceW
+      deductLeft = eb.bottom ? ebT : 0;
+      deductBottom = eb.left ? ebT : 0;
+      deductTop = eb.right ? ebT : 0;
+    } else {
+      deductTop = eb.top ? ebT : 0; // front edge is at Y = faceH
+      deductBottom = eb.bottom ? ebT : 0;
+      deductLeft = eb.left ? ebT : 0;
+      deductRight = eb.right ? ebT : 0;
+    }
+
+    if (deductLeft + deductRight + deductBottom + deductTop > 0) {
+      outFaceW = Math.max(20, Math.round((faceW - deductLeft - deductRight) * 10) / 10);
+      outFaceH = Math.max(20, Math.round((faceH - deductBottom - deductTop) * 10) / 10);
+      for (const h of holes) {
+        h.xMm = Math.max(0, Math.min(outFaceW, Math.round((h.xMm - deductLeft) * 10) / 10));
+        h.yMm = Math.max(0, Math.min(outFaceH, Math.round((h.yMm - deductBottom) * 10) / 10));
+      }
+      warnings.push(
+        `Tryb CNC PRZED okleiną (nesting): wymiar roboczy ${outFaceW}×${outFaceH} mm, współrzędne X/Y skorygowane o ABS ${ebT} mm.`
+      );
     }
   }
 
@@ -771,14 +1004,91 @@ export function extractBoardDrillingMap(
 
   return {
     part,
-    faceWidthMm: Math.round(faceW),
-    faceHeightMm: Math.round(faceH),
+    faceWidthMm: Math.round(outFaceW * 10) / 10,
+    faceHeightMm: Math.round(outFaceH * 10) / 10,
     thicknessMm: Math.round(thickness),
     thinAxis,
     holes,
     cutouts: part.cutouts ?? [],
+    preEdgeBandingMode,
     warnings: warnings.length > 0 ? warnings : undefined,
   };
+}
+
+/**
+ * Extracts a workshop Carpentry Joinery & Rafter Cut-Sheet (Karta trasowania ciesielskiego)
+ * listing every timber beam, rafter, collar tie, post, and purlin with saw miter angles,
+ * bird's-mouth seat cuts, and half-lap/mortise/tenon operations.
+ */
+export function extractCarpentryJoinerySchedule(
+  parts: FurniturePart[]
+): CarpentryJoineryScheduleRow[] {
+  const rows: CarpentryJoineryScheduleRow[] = [];
+  let idx = 0;
+
+  for (const p of parts) {
+    if (isCatalogHardwarePart(p) || p.hidden) continue;
+    const isTimberOrBeam =
+      isLinearStockPart(p) ||
+      Boolean(p.joinery && p.joinery.length > 0) ||
+      Boolean(p.beamCutStartDeg || p.beamCutEndDeg) ||
+      /krokiew|murłat|kalenic|jętka|legar|słup|oczep|miecz|zastrzał|płatew|belka/i.test(p.name);
+    if (!isTimberOrBeam) continue;
+
+    idx += 1;
+    const dims = [Math.round(p.width), Math.round(p.height), Math.round(p.depth)].sort((a, b) => a - b);
+    const secW = dims[0];
+    const secH = dims[1];
+    const lenMm = dims[2];
+
+    const startDeg = Math.round((p.beamCutStartDeg ?? 0) * 10) / 10;
+    const endDeg = Math.round((p.beamCutEndDeg ?? 0) * 10) / 10;
+
+    // Detect bird's-mouth seat cuts on custom rafter polygons
+    let birdsmouthSummary = '—';
+    if (/krokiew/i.test(p.name) && p.customPolygon && p.customPolygon.length >= 6) {
+      const seatDepthApprox = Math.round(secH * 0.25);
+      birdsmouthSummary =
+        p.customPolygon.length >= 8
+          ? `2× zacios (murłata niska + wysoka, gł. ~${seatDepthApprox} mm ≤ 1/3 h)`
+          : `1× zacios na murłacie (gł. ~${seatDepthApprox} mm ≤ 1/3 h)`;
+    } else if (startDeg !== 0 || endDeg !== 0) {
+      birdsmouthSummary = `Cięcia skośne ${startDeg}° / ${endDeg}°`;
+    }
+
+    const joineryOps = (p.joinery ?? []).map((j) => {
+      const kindLabel =
+        j.kind === 'half_lap'
+          ? 'Nakładka'
+          : j.kind === 'mortise'
+            ? 'Gniazdo'
+            : j.kind === 'tenon'
+              ? 'Czop'
+              : 'Zacios';
+      const posLabel =
+        j.end === 'start'
+          ? 'początek'
+          : j.end === 'end'
+            ? 'koniec'
+            : `środek (${j.offsetMm ?? 0} mm)`;
+      return `${kindLabel} [${j.face}, ${posLabel}]: ${j.lengthMm}×${j.depthMm} mm`;
+    });
+
+    rows.push({
+      index: idx,
+      partId: p.id,
+      partName: p.name,
+      materialLabel: getMaterialMeta(p.materialId).shortName,
+      sectionLabel: `${secW}×${secH} mm`,
+      lengthMm: lenMm,
+      startAngleDeg: startDeg,
+      endAngleDeg: endDeg,
+      birdsmouthSummary,
+      joinerySummary: joineryOps.length > 0 ? joineryOps.join('; ') : '—',
+    });
+  }
+
+  return rows;
 }
 
 /**
@@ -817,6 +1127,10 @@ export function computeCommercialQuote(
   let wallHangerSingleCount = 0;
   let mountingRailMm = 0;
   let timberConnectorsCount = 0;
+  let postAnchorsCount = 0;
+  let ventGrillesCount = 0;
+  let plinthSealMm = 0;
+  let explicitCountertopBolts = 0;
   let appliancesCount = 0;
   let appliancesCostPln = 0;
 
@@ -838,15 +1152,41 @@ export function computeCommercialQuote(
       timberConnectorsCount += 1;
       continue;
     }
+    if (p.hardwareTag === 'post_anchor') {
+      postAnchorsCount += 1;
+      continue;
+    }
+    if (p.hardwareTag === 'vent_grille') {
+      ventGrillesCount += 1;
+      continue;
+    }
+    if (p.hardwareTag === 'countertop_bolt') {
+      explicitCountertopBolts += 1;
+      continue;
+    }
     if (p.hardwareTag === 'wall_hanger') {
       wallHangerSingleCount += 1;
       if (p.groupId && !wallRailGroups.has(p.groupId)) {
         wallRailGroups.add(p.groupId);
-        // Add cabinet width for galvanized wall hanging rail
-        const grpParts = project.parts.filter((gp) => gp.groupId === p.groupId);
-        const minX = Math.min(...grpParts.map((gp) => gp.position[0] - gp.width / 2));
-        const maxX = Math.max(...grpParts.map((gp) => gp.position[0] + gp.width / 2));
-        mountingRailMm += Math.max(300, Math.round(maxX - minX));
+        // Rotation-invariant cabinet width for galvanized wall hanging rail!
+        const cfgWidth = project.cabinetConfigs?.[p.groupId]?.widthMm;
+        if (cfgWidth && cfgWidth >= 200) {
+          mountingRailMm += Math.round(cfgWidth);
+        } else {
+          const grpParts = project.parts.filter((gp) => gp.groupId === p.groupId);
+          const refQuat = getPartQuaternion(p).invert();
+          const refPos = new THREE.Vector3(...p.position);
+          let minLocalX = Infinity;
+          let maxLocalX = -Infinity;
+          for (const gp of grpParts) {
+            const rel = new THREE.Vector3(...gp.position).sub(refPos).applyQuaternion(refQuat);
+            const halfSpan = gp.width / 2;
+            minLocalX = Math.min(minLocalX, rel.x - halfSpan);
+            maxLocalX = Math.max(maxLocalX, rel.x + halfSpan);
+          }
+          const span = Number.isFinite(maxLocalX - minLocalX) ? maxLocalX - minLocalX : 600;
+          mountingRailMm += Math.max(300, Math.round(span));
+        }
       }
       continue;
     }
@@ -864,6 +1204,14 @@ export function computeCommercialQuote(
       edgeBandingLinearM += spec.edgeBandingLinearM;
     }
 
+    // Track silicone floor plinth seal along front floor-resting plinth strips
+    if (
+      p.hardwareTag === 'plinth_clip' ||
+      /cokół przedni|cokół wentylowany|cokół podcięty/i.test(p.name)
+    ) {
+      plinthSealMm += Math.max(p.width, p.depth);
+    }
+
     // CNC machining meters & operations
     if (p.cutouts && p.cutouts.length > 0) {
       cutoutsCount += p.cutouts.length;
@@ -877,8 +1225,12 @@ export function computeCommercialQuote(
     if (p.system32ShelfHoles || (p.kind === 'door' && p.hingeSide && p.hingeSide !== 'none')) {
       cncDrilledBoardsCount += 1;
     }
-    if (p.kind === 'countertop' && p.width > 3050) {
-      miterJointsCount += Math.floor(p.width / 3050);
+    if (p.kind === 'countertop') {
+      if (p.width > 3050) {
+        miterJointsCount += Math.floor((p.width - 1) / 3050);
+      }
+      if (p.miter45?.left) miterJointsCount += 1;
+      if (p.miter45?.right) miterJointsCount += 1;
     }
 
     if (p.kind === 'door') {
@@ -922,6 +1274,8 @@ export function computeCommercialQuote(
   const drawerSlidePairs = ballSlidePairs + undermountSlidePairs + tandemboxSetsCount;
   const wallHangerPairs = Math.ceil(wallHangerSingleCount / 2);
   const mountingRailLinearM = Math.round((mountingRailMm / 1000) * 100) / 100;
+  const plinthSealLinearM = Math.round((plinthSealMm / 1000) * 100) / 100;
+  const countertopBoltsCount = explicitCountertopBolts + miterJointsCount * 3;
   const fastenersTotal = project.fasteners.length;
   const golaLinearM = Math.round((golaLinearMm / 1000) * 100) / 100;
 
@@ -931,6 +1285,10 @@ export function computeCommercialQuote(
 
   const flapLiftPrice = settings.flapLiftPricePln ?? 145;
   const connectorPrice = settings.connectorPricePln ?? 9.5;
+  const postAnchorPrice = settings.postAnchorPricePln ?? 38;
+  const ventGrillePrice = settings.ventGrillePricePln ?? 29;
+  const plinthSealPrice = settings.plinthSealPerMPln ?? 12;
+  const countertopBoltPrice = settings.countertopBoltPricePln ?? 8.5;
   const slideBallPrice = settings.slideBallPricePln ?? 28;
   const slideUndermountPrice = settings.slideUndermountPricePln ?? 160;
   const slideTandemboxPrice = settings.slideTandemboxPricePln ?? 240;
@@ -965,6 +1323,10 @@ export function computeCommercialQuote(
       wallHangerPairs * wallHangerPairPrice +
       mountingRailLinearM * mountingRailPerMPrice +
       timberConnectorsCount * connectorPrice +
+      postAnchorsCount * postAnchorPrice +
+      ventGrillesCount * ventGrillePrice +
+      plinthSealLinearM * plinthSealPrice +
+      countertopBoltsCount * countertopBoltPrice +
       fastenersTotal * settings.fastenerPricePln +
       appliancesCostPln
   );
@@ -999,6 +1361,10 @@ export function computeCommercialQuote(
       wallHangerPairs,
       mountingRailLinearM,
       timberConnectorsCount,
+      postAnchorsCount,
+      ventGrillesCount,
+      plinthSealLinearM,
+      countertopBoltsCount,
       fastenersTotal,
       appliancesCount,
       appliancesCostPln,
@@ -1780,6 +2146,22 @@ export function printTechnicalDocumentation(params: {
     })
     .join('');
 
+  const carpentrySchedule = extractCarpentryJoinerySchedule(project.parts);
+  const carpentryScheduleRowsHtml = carpentrySchedule
+    .map(
+      (r) => `<tr>
+        <td class="num">${r.index}</td>
+        <td><strong>${escapeHtml(r.partName)}</strong></td>
+        <td>${escapeHtml(r.materialLabel)}</td>
+        <td class="num">${escapeHtml(r.sectionLabel)}</td>
+        <td class="num">${r.lengthMm} mm</td>
+        <td class="num">${r.startAngleDeg}° / ${r.endAngleDeg}°</td>
+        <td>${escapeHtml(r.birdsmouthSummary)}</td>
+        <td>${escapeHtml(r.joinerySummary)}</td>
+      </tr>`
+    )
+    .join('');
+
   const assemblyPlan = buildAssemblyPlan(project.parts, project.fasteners, 'grouped');
   const assemblyRowsHtml = assemblyPlan.steps
     .map((s) => {
@@ -1889,6 +2271,19 @@ export function printTechnicalDocumentation(params: {
       ? `<div class="page-break"></div>
   <h2>5. Karty wierceń 2D i wycięć (współrzędne X/Y od lewego dolnego narożnika)</h2>
   ${drillCardsHtml}`
+      : ''
+  }
+
+  ${
+    carpentrySchedule.length > 0
+      ? `<div class="page-break"></div>
+  <h2>5B. Karta trasowania ciesielskiego (kąty cięcia, zaciosy, czopy i nakładki)</h2>
+  <table>
+    <thead>
+      <tr><th class="num">#</th><th>Belka / Krokiew</th><th>Materiał</th><th class="num">Przekrój</th><th class="num">Długość</th><th class="num">Kąty piły</th><th>Zacios / Siodełko</th><th>Połączenia ciesielskie</th></tr>
+    </thead>
+    <tbody>${carpentryScheduleRowsHtml}</tbody>
+  </table>`
       : ''
   }
 

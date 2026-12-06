@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import polygonClipping from 'polygon-clipping';
 import {
   SCREW_MAP,
+  SNOW_ZONE_LOAD_KN_M2,
   type ArchCutoutStyle,
   type CutoutOpenEdge,
   type Fastener,
@@ -14,6 +15,9 @@ import {
   type Region3DPlacement,
   type Region3DSelection,
   type RoomConfig,
+  type SnowLoadZone,
+  type StandaloneRoofConfig,
+  type TimberStructureConfig,
 } from '../types/furniture';
 import {
   computeWallSegments,
@@ -2760,7 +2764,7 @@ function getMaterialElasticModulusMpa(materialId: string): number {
 export interface TimberDeflectionAudit {
   partId: string;
   partName: string;
-  memberKind: 'rafter' | 'joist' | 'beam';
+  memberKind: 'rafter' | 'joist' | 'beam' | 'post';
   spanMm: number;
   sectionWidthMm: number;
   sectionHeightMm: number;
@@ -2769,6 +2773,14 @@ export interface TimberDeflectionAudit {
   deflectionMm: number;
   limitWarnMm: number;
   limitCritMm: number;
+  roofPitchDeg?: number;
+  snowZone?: SnowLoadZone;
+  bendingUtilizationPct?: number;
+  shearUtilizationPct?: number;
+  bucklingUtilizationPct?: number;
+  slendernessRatio?: number;
+  thrustForceKn?: number;
+  thrustWarning?: string;
   status: ShelfLoadStatus;
   recommendation: string;
 }
@@ -2783,20 +2795,46 @@ const TIMBER_MEMBER_MATERIALS = new Set<string>([
 ]);
 
 /**
- * Eurocode 5 (PN-EN 1995-1-1) timber structural beam / rafter / floor joist deflection analyzer.
- * Evaluates sloped rafters, horizontal purlins/headers, and floor joists under roof snow + dead load
- * (default 1.2 kN/m² snow + 0.35 kN/m² deck self-weight) against L/250 (warning) and L/200 (critical).
+ * PN-EN 1991-1-3 snow shape coefficient μ₁(α) for pitched roofs.
+ */
+function getRoofSnowShapeFactor(pitchDeg: number): number {
+  const a = Math.max(0, Math.min(85, Math.abs(pitchDeg)));
+  if (a <= 30) return 0.8;
+  if (a >= 60) return 0.0;
+  return 0.8 * ((60 - a) / 30);
+}
+
+/**
+ * Eurocode 5 (PN-EN 1995-1-1) & PN-EN 1991-1-3 timber structural analyzer:
+ * - SGU deflection (L/250 warning, L/200 critical) with true bearing span (deducting overhangs),
+ *   exact perpendicular sibling spacing (even on rotated roofs), and roof pitch load projection.
+ * - SGN (ULS) bending utilization σ_m,d / f_m,d and shear utilization τ_d / f_v,d (with bird's-mouth notch h_ef = 0.72 h).
+ * - Vertical post Euler buckling check (λ, λ_rel, k_c, N_Ed / N_c,Rd).
+ * - Gable roof horizontal thrust check H = q·L²/(8·f) when gable roofs ≥ 1800 mm lack collar ties.
  */
 export function analyzeTimberMemberDeflection(
   parts: FurniturePart[],
-  snowLoadKnM2 = 1.2
+  defaultSnowLoadKnM2 = 1.2,
+  timberConfigs?: Record<string, TimberStructureConfig>,
+  roofConfigs?: Record<string, StandaloneRoofConfig>
 ): Map<string, TimberDeflectionAudit> {
   const result = new Map<string, TimberDeflectionAudit>();
   const timberMembers = parts.filter((p) => {
-    if (p.hidden || p.kind === 'appliance' || p.hardwareTag === 'timber_connector') return false;
+    if (
+      p.hidden ||
+      p.kind === 'appliance' ||
+      p.hardwareTag === 'timber_connector' ||
+      p.hardwareTag === 'post_anchor'
+    ) {
+      return false;
+    }
     const isTimber = TIMBER_MEMBER_MATERIALS.has(p.materialId);
     if (!isTimber) return false;
-    return p.kind === 'profile' || p.stockMode === 'linear' || /krokiew|legar|kalenic|belka|oczep|jętka/i.test(p.name);
+    return (
+      p.kind === 'profile' ||
+      p.stockMode === 'linear' ||
+      /krokiew|legar|kalenic|belka|oczep|jętka|słup/i.test(p.name)
+    );
   });
 
   if (timberMembers.length === 0) return result;
@@ -2806,26 +2844,131 @@ export function analyzeTimberMemberDeflection(
     boxes.set(p.id, getPartWorldBox(p));
   }
 
+  // Group counts for posts & collar-tie presence
+  const postsPerGroup = new Map<string, number>();
+  const hasCollarTieInGroup = new Set<string>();
   for (const p of timberMembers) {
+    if (!p.groupId) continue;
+    if (/jętka|kleszcz/i.test(p.name)) {
+      hasCollarTieInGroup.add(p.groupId);
+    }
+    if (/słup/i.test(p.name) && !/słupek/i.test(p.name)) {
+      postsPerGroup.set(p.groupId, (postsPerGroup.get(p.groupId) ?? 0) + 1);
+    }
+  }
+
+  // C24 softwood design values (PN-EN 338 + PN-EN 1995-1-1, service class 2, medium-term k_mod = 0.8, γ_M = 1.3)
+  const kMod = 0.8;
+  const gammaM = 1.3;
+  const fmD = (kMod * 24.0) / gammaM; // 14.77 MPa
+  const fvD = (kMod * 4.0) / gammaM; // 2.46 MPa
+  const fc0K = 21.0; // MPa
+  const fc0D = (kMod * fc0K) / gammaM; // 12.92 MPa
+  const E005 = 7400; // MPa (5th percentile modulus for buckling)
+
+  for (const p of timberMembers) {
+    // Skip roof battens/counter-battens, knee braces, sills, and small blocking
+    if (/łata|kontrłata|miecz|zastrzał|podwalina|przewiązka|deskowanie|poszycie|słupek/i.test(p.name)) {
+      continue;
+    }
+
     const b = boxes.get(p.id)!;
     const dx = b.maxX - b.minX;
     const dy = b.maxY - b.minY;
     const dz = b.maxZ - b.minZ;
     const horizSpan = Math.hypot(dx, dz);
 
-    // Skip vertical posts, knee braces, and short blocking pieces
-    if (/słupek|miecz|zastrzał|podwalina|przewiązka/i.test(p.name)) continue;
+    const tCfg = p.groupId ? timberConfigs?.[p.groupId] : undefined;
+    const rCfg = p.groupId ? roofConfigs?.[p.groupId] : undefined;
+    const snowZone: SnowLoadZone = tCfg?.snowZone ?? rCfg?.snowZone ?? 3;
+    const snowSkKnM2 =
+      tCfg?.snowZone || rCfg?.snowZone
+        ? SNOW_ZONE_LOAD_KN_M2[snowZone]
+        : Math.max(0.7, defaultSnowLoadKnM2);
+
+    // ─── A. VERTICAL POST EULER BUCKLING CHECK (PN-EN 1995-1-1 §6.3.2) ───
+    const isVerticalPost =
+      dy >= 1000 &&
+      dy > horizSpan * 1.4 &&
+      (/słup/i.test(p.name) || Math.min(p.width, p.depth) >= 60);
+
+    if (isVerticalPost) {
+      const postHeightMm = Math.round(dy);
+      const secA = Math.round(Math.min(p.width, p.depth));
+      const secB = Math.round(Math.max(p.width, p.depth));
+      if (secA < 45) continue;
+
+      const areaMm2 = secA * secB;
+      const iMinMm = secA / Math.sqrt(12); // radius of gyration around weak axis
+      const lEffMm = postHeightMm; // hinged-hinged conservative K=1.0
+      const lambda = lEffMm / iMinMm;
+      const lambdaRel = (lambda / Math.PI) * Math.sqrt(fc0K / E005);
+      let kc = 1.0;
+      if (lambdaRel > 0.3) {
+        const betaC = 0.2; // solid structural timber
+        const k = 0.5 * (1 + betaC * (lambdaRel - 0.3) + lambdaRel * lambdaRel);
+        kc = Math.min(1.0, 1 / (k + Math.sqrt(Math.max(0.0001, k * k - lambdaRel * lambdaRel))));
+      }
+
+      // Estimate tributary roof area carried by this post
+      const roofAreaM2 = tCfg
+        ? ((tCfg.widthMm + (tCfg.overhangMm ?? 0) * 2) / 1000) *
+          ((tCfg.depthMm + (tCfg.overhangMm ?? 0) * 2) / 1000)
+        : 12.0;
+      const groupPostCount = Math.max(4, p.groupId ? (postsPerGroup.get(p.groupId) ?? 4) : 4);
+      const tribAreaM2 = roofAreaM2 / groupPostCount;
+      const roofPitch = tCfg?.roofPitchDeg ?? 15;
+      const mu1 = getRoofSnowShapeFactor(roofPitch);
+      // ULS axial load N_Ed [N]: (1.35 * g + 1.5 * mu1 * s_k) kN/m² * area [m²] * 1000
+      const qDesignKnM2 = 1.35 * 0.55 + 1.5 * mu1 * snowSkKnM2;
+      const nEdN = qDesignKnM2 * tribAreaM2 * 1000;
+      const nCRdN = kc * areaMm2 * fc0D;
+      const bucklingUtilizationPct = Math.round((nEdN / Math.max(1, nCRdN)) * 100);
+      const slendernessRatio = Math.round(lambda);
+
+      let status: ShelfLoadStatus = 'ok';
+      let recommendation = `Eurokod 5 (słup) OK — wyboczenie ${bucklingUtilizationPct}% (smukłość λ=${slendernessRatio}, k_c=${kc.toFixed(2)}, przekrój ${secA}×${secB} mm, strefa śniegowa ${snowZone}).`;
+      if (bucklingUtilizationPct >= 100 || slendernessRatio > 150) {
+        status = 'critical';
+        recommendation = `Ryzyko wyboczenia słupa! Wytężenie ${bucklingUtilizationPct}% (smukłość λ=${slendernessRatio} > 150 lub N_Ed > N_c,Rd). Zwiększ przekrój słupa (obecnie ${secA}×${secB} mm) lub dodaj zastrzały.`;
+      } else if (bucklingUtilizationPct >= 80 || slendernessRatio > 120) {
+        status = 'warning';
+        recommendation = `Podwyższona smukłość słupa (λ=${slendernessRatio}, wytężenie ${bucklingUtilizationPct}%). Rozważ przekrój min. ${Math.max(120, secA + 20)}×${Math.max(120, secB + 20)} mm lub miecze stężające.`;
+      }
+
+      result.set(p.id, {
+        partId: p.id,
+        partName: p.name,
+        memberKind: 'post',
+        spanMm: postHeightMm,
+        sectionWidthMm: secA,
+        sectionHeightMm: secB,
+        tributarySpacingMm: Math.round(Math.sqrt(tribAreaM2) * 1000),
+        designLoadKnM2: Math.round((0.55 + mu1 * snowSkKnM2) * 100) / 100,
+        deflectionMm: 0,
+        limitWarnMm: 0,
+        limitCritMm: 0,
+        snowZone,
+        bucklingUtilizationPct,
+        slendernessRatio,
+        status,
+        recommendation,
+      });
+      continue;
+    }
+
+    // Skip other predominantly vertical pieces
     if (dy > horizSpan * 1.15) continue;
 
-    // Identify clear span L and bending cross-section (b × h)
+    // ─── B. RAFTERS, FLOOR JOISTS & HORIZONTAL BEAMS (SGU + SGN) ───
     const dims = [
-      { axis: 'x', val: p.width },
-      { axis: 'y', val: p.height },
-      { axis: 'z', val: p.depth },
+      { axis: 'x' as const, val: p.width },
+      { axis: 'y' as const, val: p.height },
+      { axis: 'z' as const, val: p.depth },
     ];
     const longest = dims.reduce((a, c) => (c.val > a.val ? c : a), dims[0]);
-    const L = Math.round(longest.val);
-    if (L < 600) continue;
+    const fullLengthMm = Math.round(longest.val);
+    if (fullLengthMm < 600) continue;
 
     // Section height h resists vertical bending (typically local Y for rafters/beams/joists)
     const sectionHeightMm = Math.round(
@@ -2843,50 +2986,180 @@ export function analyzeTimberMemberDeflection(
         ? 'joist'
         : 'beam';
 
-    // Estimate tributary spacing from nearest parallel sibling member
-    let nearestSpacing = 600;
+    // Determine true roof pitch angle from part quaternion or config
+    const quat = getPartQuaternion(p);
+    const localLongVec =
+      longest.axis === 'x'
+        ? new THREE.Vector3(1, 0, 0)
+        : longest.axis === 'y'
+          ? new THREE.Vector3(0, 1, 0)
+          : new THREE.Vector3(0, 0, 1);
+    const worldLongVec = localLongVec.clone().applyQuaternion(quat).normalize();
+    const measuredPitchDeg = THREE.MathUtils.radToDeg(
+      Math.asin(Math.min(0.99, Math.abs(worldLongVec.y)))
+    );
+    const roofPitchDeg =
+      memberKind === 'rafter'
+        ? Math.round(
+            Math.max(
+              measuredPitchDeg,
+              tCfg?.roofPitchDeg ?? rCfg?.pitchDeg ?? measuredPitchDeg
+            ) * 10
+          ) / 10
+        : 0;
+    const pitchRad = THREE.MathUtils.degToRad(roofPitchDeg);
+    const cosAlpha = Math.max(0.25, Math.cos(pitchRad));
+
+    // True bearing span L_eff: for rafters deduct eaves overhang(s) instead of inflating L^4 with cantilevers!
+    let effectiveSpanMm = fullLengthMm;
+    if (memberKind === 'rafter') {
+      const cfgOverhang = tCfg?.overhangMm ?? rCfg?.overhangEaveMm ?? 0;
+      const roofType = tCfg?.roofType ?? rCfg?.roofType;
+      if (cfgOverhang > 0) {
+        const slopeOverhang = cfgOverhang / cosAlpha;
+        // Shed rafters overhang on both low and high walls (2x); gable rafters overhang only at eaves (1x)
+        const overhangCount = roofType === 'shed' ? 2 : 1;
+        effectiveSpanMm = Math.max(600, Math.round(fullLengthMm - overhangCount * slopeOverhang));
+      } else if (tCfg && tCfg.roofType === 'gable') {
+        effectiveSpanMm = Math.max(600, Math.round((tCfg.widthMm / 2) / cosAlpha));
+      } else if (rCfg && rCfg.roofType === 'gable') {
+        effectiveSpanMm = Math.max(600, Math.round((rCfg.widthMm / 2) / cosAlpha));
+      }
+      // Collar ties reduce effective rafter bending span by ~22%
+      if (
+        (tCfg?.addCollarTies || rCfg?.includeCollarTies || (p.groupId && hasCollarTieInGroup.has(p.groupId))) &&
+        (tCfg?.roofType === 'gable' || rCfg?.roofType === 'gable')
+      ) {
+        effectiveSpanMm = Math.max(600, Math.round(effectiveSpanMm * 0.78));
+      }
+    }
+    const L = effectiveSpanMm;
+
+    // Estimate tributary spacing perpendicular to the beam's true world-space horizontal run axis!
+    // BUG FIX: Initialize to Infinity (not 600!) so 800-1000 mm rafter spacings are never clamped to 600 mm.
+    const horizRunDir = new THREE.Vector3(worldLongVec.x, 0, worldLongVec.z);
+    if (horizRunDir.lengthSq() < 1e-4) {
+      horizRunDir.set(1, 0, 0);
+    } else {
+      horizRunDir.normalize();
+    }
+    const perpDir = new THREE.Vector3(-horizRunDir.z, 0, horizRunDir.x);
+
+    let nearestSpacing = Infinity;
     for (const other of timberMembers) {
       if (other.id === p.id) continue;
+      if (p.groupId && other.groupId && other.groupId !== p.groupId) continue;
       const sameFamily =
         (memberKind === 'rafter' && /krokiew/i.test(other.name)) ||
         (memberKind === 'joist' && /legar/i.test(other.name)) ||
-        (memberKind === 'beam' && other.groupId === p.groupId);
+        (memberKind === 'beam' && other.groupId === p.groupId && !/krokiew|legar|słup/i.test(other.name));
       if (!sameFamily) continue;
       if (Math.abs(other.position[1] - p.position[1]) > 180) continue;
-      const dist =
-        longest.axis === 'x'
-          ? Math.abs(other.position[2] - p.position[2])
-          : Math.abs(other.position[0] - p.position[0]);
-      if (dist >= 160 && dist < nearestSpacing) {
-        nearestSpacing = dist;
+
+      const deltaXZ = new THREE.Vector3(
+        other.position[0] - p.position[0],
+        0,
+        other.position[2] - p.position[2]
+      );
+      const perpDist = Math.abs(deltaXZ.dot(perpDir));
+      const parallelDist = Math.abs(deltaXZ.dot(horizRunDir));
+      // Ignore opposing gable rafters facing across the ridge (large parallel offset, small perp offset)
+      if (perpDist >= 160 && parallelDist < L * 0.65 && perpDist < nearestSpacing) {
+        nearestSpacing = perpDist;
       }
     }
-    const tributarySpacingMm = Math.round(Math.max(250, Math.min(1200, nearestSpacing)));
+    const resolvedSpacing = Number.isFinite(nearestSpacing)
+      ? nearestSpacing
+      : memberKind === 'rafter'
+        ? (tCfg?.rafterSpacingMm ?? rCfg?.rafterSpacingMm ?? 600)
+        : 600;
+    const tributarySpacingMm = Math.round(Math.max(250, Math.min(1400, resolvedSpacing)));
 
-    // Characteristic load: roof snow + deck self-weight OR residential floor live load (1.5 kN/m²)
-    const designLoadKnM2 =
-      memberKind === 'joist'
-        ? Math.max(1.5, snowLoadKnM2) + 0.3
-        : Math.max(0.7, snowLoadKnM2) + 0.35;
-    // Uniformly distributed line load w [N/mm] = q [kN/m²] * spacing [m] (1 kN/m = 1 N/mm)
-    const wNPerMm = designLoadKnM2 * (tributarySpacingMm / 1000);
+    // Characteristic loads (PN-EN 1991-1-1 & PN-EN 1991-1-3)
+    const mu1 = memberKind === 'rafter' ? getRoofSnowShapeFactor(roofPitchDeg) : 0.8;
+    const gkKnM2 = memberKind === 'joist' ? 0.35 : 0.45;
+    const qkKnM2 = memberKind === 'joist' ? Math.max(1.5, snowSkKnM2) : mu1 * snowSkKnM2;
+
+    // Normal load perpendicular to member axis:
+    // For pitched rafters: snow acts on horizontal plan -> s * cos²(α); dead load acts on slope -> g * cos(α)
+    const qPerpCharKnM2 =
+      memberKind === 'rafter'
+        ? qkKnM2 * cosAlpha * cosAlpha + gkKnM2 * cosAlpha
+        : qkKnM2 + gkKnM2;
+    const qPerpUlsKnM2 =
+      memberKind === 'rafter'
+        ? 1.5 * qkKnM2 * cosAlpha * cosAlpha + 1.35 * gkKnM2 * cosAlpha
+        : 1.5 * qkKnM2 + 1.35 * gkKnM2;
+
+    // 1. SGU (Serviceability) Deflection: δ = 5 w L⁴ / (384 E I) * k_def_factor
+    const wCharNPerMm = qPerpCharKnM2 * (tributarySpacingMm / 1000);
     const E = getMaterialElasticModulusMpa(p.materialId);
     const I = (sectionWidthMm * Math.pow(sectionHeightMm, 3)) / 12; // mm⁴
-    const creepFactor = 1.25; // Eurocode 5 serviceability instantaneous + moderate creep
-    const rawDefl = ((5 * wNPerMm * Math.pow(L, 4)) / (384 * E * I)) * creepFactor;
+    const creepFactor = 1.25; // Eurocode 5 w_fin = w_inst * (1 + ψ2 * k_def) for medium-term snow
+    const rawDefl = ((5 * wCharNPerMm * Math.pow(L, 4)) / (384 * E * I)) * creepFactor;
     const deflectionMm = Math.round(rawDefl * 100) / 100;
 
     const limitWarnMm = Math.round((L / 250) * 10) / 10;
     const limitCritMm = Math.round((L / 200) * 10) / 10;
 
+    // 2. SGN (ULS) Bending & Shear utilization
+    const wUlsNPerMm = qPerpUlsKnM2 * (tributarySpacingMm / 1000);
+    const mDesignNmm = (wUlsNPerMm * L * L) / 8;
+    const sectionModulusMm3 = (sectionWidthMm * sectionHeightMm * sectionHeightMm) / 6;
+    const sigmaM = mDesignNmm / Math.max(1, sectionModulusMm3);
+    const bendingUtilizationPct = Math.round((sigmaM / fmD) * 100);
+
+    const vDesignN = (wUlsNPerMm * L) / 2;
+    // Bird's-mouth seat cut on rafters reduces shear height at wall plate to h_ef ≈ 0.72 * h
+    const hasBirdsmouth =
+      memberKind === 'rafter' &&
+      (Boolean(p.customPolygon && p.customPolygon.length > 4) || roofPitchDeg >= 5);
+    const hEffShear = hasBirdsmouth ? sectionHeightMm * 0.72 : sectionHeightMm;
+    const tauD = (1.5 * vDesignN) / Math.max(1, sectionWidthMm * hEffShear);
+    const shearUtilizationPct = Math.round((tauD / fvD) * 100);
+
+    // 3. Gable roof horizontal thrust warning (rozkład siły rozporowej bez jętek)
+    let thrustForceKn: number | undefined;
+    let thrustWarning: string | undefined;
+    const isGableRafter =
+      memberKind === 'rafter' &&
+      (tCfg?.roofType === 'gable' || rCfg?.roofType === 'gable') &&
+      roofPitchDeg >= 8;
+    const hasCollarTies = Boolean(
+      tCfg?.addCollarTies ||
+        rCfg?.includeCollarTies ||
+        (p.groupId && hasCollarTieInGroup.has(p.groupId))
+    );
+    if (isGableRafter && !hasCollarTies) {
+      const fullHorizSpanMm = tCfg?.widthMm ?? rCfg?.widthMm ?? Math.round(L * cosAlpha * 2);
+      if (fullHorizSpanMm >= 1800) {
+        const riseMm = Math.max(200, (fullHorizSpanMm / 2) * Math.tan(pitchRad));
+        const qPlanUlsKnPerM = (1.5 * qkKnM2 + 1.35 * gkKnM2) * (tributarySpacingMm / 1000);
+        const spanM = fullHorizSpanMm / 1000;
+        const riseM = riseMm / 1000;
+        // H = q * L² / (8 * f) [kN] per rafter pair
+        const thrustKn = Math.round(((qPlanUlsKnPerM * spanM * spanM) / (8 * riseM)) * 10) / 10;
+        thrustForceKn = thrustKn;
+        thrustWarning = `Dach dwuspadowy (${fullHorizSpanMm} mm) bez jętek generuje rozpór poziomy H ≈ ${thrustKn.toFixed(1)} kN/parę krokwi na murłaty! Włącz jętki lub podeprzyj kalenicę słupami.`;
+      }
+    }
+
+    // Combined status (SGU deflection + SGN bending/shear + thrust)
+    const maxUlsPct = Math.max(bendingUtilizationPct, shearUtilizationPct);
     let status: ShelfLoadStatus = 'ok';
-    let recommendation = `Eurokod 5 OK — ugięcie ${deflectionMm.toFixed(1)} mm ≤ L/250 (${limitWarnMm.toFixed(1)} mm) dla rozpiętości ${L} mm (przekrój ${sectionWidthMm}×${sectionHeightMm} mm, rozstaw ${tributarySpacingMm} mm).`;
-    if (deflectionMm >= limitCritMm) {
+    let recommendation = `Eurokod 5 OK — SGU ${deflectionMm.toFixed(1)}/${limitWarnMm.toFixed(1)} mm, SGN zginanie ${bendingUtilizationPct}%, ścinanie ${shearUtilizationPct}% (L_ef=${L} mm, ${sectionWidthMm}×${sectionHeightMm} mm, rozstaw ${tributarySpacingMm} mm, strefa ${snowZone}).`;
+
+    if (deflectionMm >= limitCritMm || maxUlsPct >= 100) {
       status = 'critical';
-      recommendation = `Przekroczony limit Eurokod 5 L/200 (${deflectionMm.toFixed(1)} mm > ${limitCritMm.toFixed(1)} mm na rozpiętości ${L} mm)! Zwiększ wysokość przekroju (obecnie ${sectionWidthMm}×${sectionHeightMm} mm) lub zagęść rozstaw.`;
-    } else if (deflectionMm >= limitWarnMm) {
+      recommendation =
+        maxUlsPct >= 100
+          ? `PRZEKROCZONA NOŚNOŚĆ SGN (Eurokod 5)! Zginanie ${bendingUtilizationPct}%, ścinanie na zaciosie ${shearUtilizationPct}% (L_ef=${L} mm, strefa śniegowa ${snowZone}). Zwiększ przekrój (obecnie ${sectionWidthMm}×${sectionHeightMm} mm) lub zagęść rozstaw!`
+          : `Przekroczony limit ugięcia L/200 (${deflectionMm.toFixed(1)} > ${limitCritMm.toFixed(1)} mm na L_ef=${L} mm; SGN ${bendingUtilizationPct}%). Zwiększ wysokość przekroju lub zagęść rozstaw.`;
+    } else if (deflectionMm >= limitWarnMm || maxUlsPct >= 85 || Boolean(thrustWarning)) {
       status = 'warning';
-      recommendation = `Ugięcie bliskie granicy L/250 (${deflectionMm.toFixed(1)} mm przy rozpiętości ${L} mm). Rozważ większy przekrój lub dodanie jętki / podparcia pośredniego.`;
+      recommendation = thrustWarning
+        ? thrustWarning
+        : `Blisko granicy Eurokod 5 — SGU ${deflectionMm.toFixed(1)} mm (L/250=${limitWarnMm.toFixed(1)} mm), SGN zginanie ${bendingUtilizationPct}% / ścinanie ${shearUtilizationPct}%. Rozważ większy przekrój lub jętki.`;
     }
 
     result.set(p.id, {
@@ -2897,10 +3170,16 @@ export function analyzeTimberMemberDeflection(
       sectionWidthMm,
       sectionHeightMm,
       tributarySpacingMm,
-      designLoadKnM2: Math.round(designLoadKnM2 * 100) / 100,
+      designLoadKnM2: Math.round(qPerpCharKnM2 * 100) / 100,
       deflectionMm,
       limitWarnMm,
       limitCritMm,
+      roofPitchDeg: memberKind === 'rafter' ? roofPitchDeg : undefined,
+      snowZone,
+      bendingUtilizationPct,
+      shearUtilizationPct,
+      thrustForceKn,
+      thrustWarning,
       status,
       recommendation,
     });
@@ -3589,6 +3868,182 @@ export function analyzeDoorSwingCollisions(
   return results;
 }
 
+export interface DrawerPulloutCollision {
+  drawerId: string;
+  drawerName: string;
+  hitDistanceMm: number;
+  pulloutMm: number;
+  hitKind: 'wall' | 'obstacle' | 'cabinet';
+  hitLabel: string;
+  recommendation: string;
+}
+
+/**
+ * Sweeps every drawer front linearly along its local +Z pull-out normal by full slide extension
+ * (plus bar handle protrusion) and detects collisions against room walls, radiators/pipes,
+ * and perpendicular neighboring cabinets/handles (classic L-corner kitchen collision).
+ */
+export function analyzeDrawerPulloutCollisions(
+  parts: FurniturePart[],
+  room?: import('../types/furniture').RoomConfig
+): DrawerPulloutCollision[] {
+  const results: DrawerPulloutCollision[] = [];
+  const boxMap = new Map<string, WorldBox>();
+  for (const p of parts) {
+    boxMap.set(p.id, getPartWorldBox(p));
+  }
+
+  const hasCustomPolygon = Boolean(room?.enabled && room.floorPoints && room.floorPoints.length >= 3);
+  const polyPts = room && room.enabled ? getRoomPolygonPoints(room) : [];
+  const wallSegments = room && room.enabled ? computeWallSegments(polyPts) : [];
+
+  const obstacleBoxes: Array<{ label: string; box: WorldBox }> =
+    room && room.enabled
+      ? [
+          ...room.obstacles.map((obs) => ({
+            label: obs.label,
+            box: getRoomObstacleWorldBox(obs, room),
+          })),
+          ...(room.wallObstacles ?? [])
+            .map((wobs) => ({
+              label: wobs.label,
+              box: getWallObstacleWorldBox(wobs, wallSegments),
+            }))
+            .filter((x): x is { label: string; box: WorldBox } => x.box !== null),
+        ]
+      : [];
+
+  for (const drawer of parts) {
+    if (drawer.hidden || drawer.hardwareTag !== 'drawer_front') continue;
+
+    const pulloutMm = Math.min(drawer.drawerNominalLengthMm ?? 400, 450);
+    const handleProtrusionMm =
+      drawer.handleStyle === 'bar' || !drawer.handleStyle ? 28 : 4;
+    const baseQuat = getPartQuaternion(drawer);
+    const basePos = new THREE.Vector3(...drawer.position);
+    const halfW = Math.max(20, drawer.width / 2 - 6);
+    const halfH = Math.max(15, drawer.height / 2 - 6);
+    const halfD = drawer.depth / 2;
+
+    // Sample points across the leading face of the drawer front + bar handle tip
+    const localSamples: THREE.Vector3[] = [
+      new THREE.Vector3(-halfW, -halfH, halfD + handleProtrusionMm),
+      new THREE.Vector3(0, 0, halfD + handleProtrusionMm),
+      new THREE.Vector3(halfW, -halfH, halfD + handleProtrusionMm),
+      new THREE.Vector3(-halfW, halfH, halfD + handleProtrusionMm),
+      new THREE.Vector3(halfW, halfH, halfD + handleProtrusionMm),
+    ];
+
+    let foundHit: DrawerPulloutCollision | null = null;
+
+    for (let dist = 40; dist <= pulloutMm && !foundHit; dist += 40) {
+      for (const ls of localSamples) {
+        const sweptLocal = new THREE.Vector3(ls.x, ls.y, ls.z + dist);
+        const worldPt = sweptLocal.applyQuaternion(baseQuat).add(basePos);
+
+        // 1. Check room walls
+        if (room && room.enabled) {
+          if (hasCustomPolygon) {
+            if (!pointInPolygonXZ(worldPt.x, worldPt.z, polyPts)) {
+              foundHit = {
+                drawerId: drawer.id,
+                drawerName: drawer.name,
+                hitDistanceMm: dist,
+                pulloutMm,
+                hitKind: 'wall',
+                hitLabel: 'ściana pomieszczenia',
+                recommendation: `Szuflada uderza w ścianę po wysunięciu na ${dist} mm (pełny wysuw ${pulloutMm} mm) — zastosuj blendę dystansową lub krótsze prowadnice.`,
+              };
+              break;
+            }
+          } else {
+            const halfRoomW = room.widthMm / 2;
+            const halfRoomD = room.depthMm / 2;
+            if (
+              worldPt.x < -halfRoomW + 4 ||
+              worldPt.x > halfRoomW - 4 ||
+              worldPt.z < -halfRoomD + 4 ||
+              worldPt.z > halfRoomD - 4
+            ) {
+              foundHit = {
+                drawerId: drawer.id,
+                drawerName: drawer.name,
+                hitDistanceMm: dist,
+                pulloutMm,
+                hitKind: 'wall',
+                hitLabel: 'ściana pomieszczenia',
+                recommendation: `Szuflada uderza w ścianę po wysunięciu na ${dist} mm (pełny wysuw ${pulloutMm} mm) — zastosuj blendę dystansową lub zmień ustawienie szafki.`,
+              };
+              break;
+            }
+          }
+
+          // 2. Check room obstacles (radiators, window sills, pipes)
+          for (const { label, box: ob } of obstacleBoxes) {
+            if (
+              worldPt.x >= ob.minX - 2 &&
+              worldPt.x <= ob.maxX + 2 &&
+              worldPt.y >= ob.minY - 2 &&
+              worldPt.y <= ob.maxY + 2 &&
+              worldPt.z >= ob.minZ - 2 &&
+              worldPt.z <= ob.maxZ + 2
+            ) {
+              foundHit = {
+                drawerId: drawer.id,
+                drawerName: drawer.name,
+                hitDistanceMm: dist,
+                pulloutMm,
+                hitKind: 'obstacle',
+                hitLabel: label,
+                recommendation: `Szuflada zahacza o „${label}” po wysunięciu na ${dist} mm — odsuń szafkę blendą lub zmień układ.`,
+              };
+              break;
+            }
+          }
+          if (foundHit) break;
+        }
+
+        // 3. Check neighboring cabinets / handles from OTHER groups (e.g. L-corner perpendicular cabinet handle)
+        for (const other of parts) {
+          if (other.id === drawer.id || other.hidden) continue;
+          if (drawer.groupId && other.groupId === drawer.groupId) continue;
+          if (other.hardwareTag === 'leg' || other.hardwareTag === 'plinth_clip') continue;
+          const ob = boxMap.get(other.id)!;
+          // Account for protruding bar handle (+28 mm) on perpendicular doors/drawers
+          const otherHandlePad =
+            other.kind === 'door' && (other.handleStyle === 'bar' || !other.handleStyle) ? 24 : 0;
+          if (
+            worldPt.x >= ob.minX - otherHandlePad + 3 &&
+            worldPt.x <= ob.maxX + otherHandlePad - 3 &&
+            worldPt.y >= ob.minY + 3 &&
+            worldPt.y <= ob.maxY - 3 &&
+            worldPt.z >= ob.minZ - otherHandlePad + 3 &&
+            worldPt.z <= ob.maxZ + otherHandlePad - 3
+          ) {
+            foundHit = {
+              drawerId: drawer.id,
+              drawerName: drawer.name,
+              hitDistanceMm: dist,
+              pulloutMm,
+              hitKind: 'cabinet',
+              hitLabel: other.name,
+              recommendation: `Szuflada koliduje przy wysuwie ${dist} mm z „${other.name}” (możliwe uderzenie o uchwyt prostopadłego frontu) — dodaj blendę narożną min. 45 mm!`,
+            };
+            break;
+          }
+        }
+        if (foundHit) break;
+      }
+    }
+
+    if (foundHit) {
+      results.push(foundHit);
+    }
+  }
+
+  return results;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 2. SHARED COUNTERTOP MERGER & AUTO APPLIANCE CUTOUTS (+ 50 mm BRIDGE AUDIT)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3614,6 +4069,7 @@ export function mergeCountertopsForRow(parts: FurniturePart[]): {
   parts: FurniturePart[];
   mergedCount: number;
   needsMiterJoint: boolean;
+  euroJointCount: number;
 } {
   const normMod180 = (deg: number) => {
     const m = ((deg % 180) + 180) % 180;
@@ -3631,14 +4087,15 @@ export function mergeCountertopsForRow(parts: FurniturePart[]): {
     return Math.abs(m - 90) < 2;
   });
 
-  if (xCountertops.length < 2 && zCountertops.length < 2) {
-    return { parts, mergedCount: 0, needsMiterJoint: false };
+  if (xCountertops.length + zCountertops.length < 2) {
+    return { parts, mergedCount: 0, needsMiterJoint: false, euroJointCount: 0 };
   }
 
   const removeIds = new Set<string>();
   const mergedParts: FurniturePart[] = [];
   let mergedCount = 0;
   let needsMiterJoint = false;
+  let euroJointCount = 0;
 
   const mergeAxisGroup = (items: FurniturePart[], runAxis: 'x' | 'z') => {
     if (items.length < 2) return;
@@ -3704,7 +4161,10 @@ export function mergeCountertopsForRow(parts: FurniturePart[]): {
       const targetRotY = runAxis === 'x' ? 0 : base.rotation[1] >= 0 ? 90 : -90;
       const targetRot: [number, number, number] = [0, targetRotY, 0];
 
-      if (totalRun > 3050) needsMiterJoint = true;
+      if (totalRun > 3050) {
+        needsMiterJoint = true;
+        euroJointCount += Math.floor((totalRun - 1) / 3050);
+      }
 
       // Re-project existing cutouts accurately through world space into the merged countertop's local XZ frame
       const targetInvQuat = new THREE.Quaternion()
@@ -3750,37 +4210,80 @@ export function mergeCountertopsForRow(parts: FurniturePart[]): {
   mergeAxisGroup(xCountertops, 'x');
   mergeAxisGroup(zCountertops, 'z');
 
-  if (mergedCount === 0) {
-    return { parts, mergedCount: 0, needsMiterJoint: false };
-  }
+  let nextParts =
+    mergedCount > 0
+      ? [...parts.filter((p) => !removeIds.has(p.id)), ...mergedParts]
+      : parts.map((p) => (p.kind === 'countertop' ? { ...p } : p));
 
-  const nextParts = [
-    ...parts.filter((p) => !removeIds.has(p.id)),
-    ...mergedParts,
-  ];
+  // Snap perpendicular L/U corner countertops cleanly into a flush 90° mason's miter / euro-joint
+  const ctIndices: number[] = [];
+  nextParts.forEach((p, idx) => {
+    if (p.kind === 'countertop') ctIndices.push(idx);
+  });
 
-  // Detect L/U corner miter joints where an X-run countertop meets a Z-run countertop
-  if (!needsMiterJoint) {
-    const finalCts = nextParts.filter((p) => p.kind === 'countertop');
-    for (let i = 0; i < finalCts.length; i++) {
-      for (let j = i + 1; j < finalCts.length; j++) {
-        const a = finalCts[i];
-        const b = finalCts[j];
-        const dRot = Math.abs(normMod180(a.rotation[1]) - normMod180(b.rotation[1]));
-        if (Math.abs(dRot - 90) < 5 && Math.abs(a.position[1] - b.position[1]) <= 15) {
-          const ba = getPartWorldBox(a);
-          const bb = getPartWorldBox(b);
-          const gapX = Math.max(0, Math.max(ba.minX - bb.maxX, bb.minX - ba.maxX));
-          const gapZ = Math.max(0, Math.max(ba.minZ - bb.maxZ, bb.minZ - ba.maxZ));
-          if (gapX <= 60 && gapZ <= 60) {
-            needsMiterJoint = true;
-          }
-        }
+  for (let i = 0; i < ctIndices.length; i++) {
+    for (let j = i + 1; j < ctIndices.length; j++) {
+      const idxA = ctIndices[i];
+      const idxB = ctIndices[j];
+      const a = nextParts[idxA];
+      const b = nextParts[idxB];
+      const rotA = normMod180(a.rotation[1]);
+      const rotB = normMod180(b.rotation[1]);
+      const dRot = Math.abs(rotA - rotB);
+      if (Math.abs(dRot - 90) >= 5 || Math.abs(a.position[1] - b.position[1]) > 15) continue;
+
+      const ba = getPartWorldBox(a);
+      const bb = getPartWorldBox(b);
+      const gapX = Math.max(0, Math.max(ba.minX - bb.maxX, bb.minX - ba.maxX));
+      const gapZ = Math.max(0, Math.max(ba.minZ - bb.maxZ, bb.minZ - ba.maxZ));
+      if (gapX > 65 || gapZ > 65) continue;
+
+      // Determine which is X-run and which is Z-run; butt the Z-run flush against the X-run face
+      const aIsX = rotA < 5 || rotA > 175;
+      const xIdx = aIsX ? idxA : idxB;
+      const zIdx = aIsX ? idxB : idxA;
+      const xCt = nextParts[xIdx];
+      const zCt = nextParts[zIdx];
+      const bx = getPartWorldBox(xCt);
+      const bz = getPartWorldBox(zCt);
+
+      // Snap Z-run countertop cleanly to touch X-run's front (+Z) or back (-Z) edge
+      const meetsFrontOfX = zCt.position[2] >= xCt.position[2];
+      const targetJointZ = meetsFrontOfX ? bx.maxZ : bx.minZ;
+      const newMinZ = meetsFrontOfX ? targetJointZ : bz.minZ;
+      const newMaxZ = meetsFrontOfX ? bz.maxZ : targetJointZ;
+      const newZLen = Math.round(newMaxZ - newMinZ);
+
+      if (newZLen >= 200) {
+        const rotYNorm = ((zCt.rotation[1] % 360) + 360) % 360;
+        // For rotY = 90°, local +X points toward -Z; for rotY = 270° (-90°), local +X points toward +Z
+        const localLeftAtMaxZ = Math.abs(rotYNorm - 90) < 10;
+        const jointEdge: 'left' | 'right' = meetsFrontOfX
+          ? localLeftAtMaxZ
+            ? 'right'
+            : 'left'
+          : localLeftAtMaxZ
+            ? 'left'
+            : 'right';
+
+        nextParts[zIdx] = {
+          ...zCt,
+          width: newZLen,
+          position: [zCt.position[0], xCt.position[1], Math.round((newMinZ + newMaxZ) / 2)],
+          miter45: { ...(zCt.miter45 ?? {}), [jointEdge]: true },
+          name: zCt.name.includes('eurozłącze') ? zCt.name : `${zCt.name} (eurozłącze 90°)`,
+        };
+        needsMiterJoint = true;
+        euroJointCount += 1;
       }
     }
   }
 
-  return { parts: nextParts, mergedCount, needsMiterJoint };
+  if (mergedCount === 0 && euroJointCount === 0) {
+    return { parts, mergedCount: 0, needsMiterJoint: false, euroJointCount: 0 };
+  }
+
+  return { parts: nextParts, mergedCount, needsMiterJoint, euroJointCount };
 }
 
 /**
@@ -7335,28 +7838,59 @@ export function applyCarpentryJoinery(
   const jointY = iyMin <= iyMax ? (iyMin + iyMax) / 2 : (boxA.minY + boxA.maxY + boxB.minY + boxB.maxY) / 4;
   const jointZ = izMin <= izMax ? (izMin + izMax) / 2 : (boxA.minZ + boxA.maxZ + boxB.minZ + boxB.maxZ) / 4;
 
-  // Determine long axis of a beam and where the joint sits along it ('start' | 'end' | 'middle')
-  const classifyJointOnBeam = (p: FurniturePart, box: WorldBox) => {
-    const sx = box.maxX - box.minX;
-    const sy = box.maxY - box.minY;
-    const sz = box.maxZ - box.minZ;
-    const longAxis: AxisKey = sx >= sy && sx >= sz ? 'x' : sy >= sx && sy >= sz ? 'y' : 'z';
-    const minVal = longAxis === 'x' ? box.minX : longAxis === 'y' ? box.minY : box.minZ;
-    const maxVal = longAxis === 'x' ? box.maxX : longAxis === 'y' ? box.maxY : box.maxZ;
-    const jointVal = longAxis === 'x' ? jointX : longAxis === 'y' ? jointY : jointZ;
-    const span = Math.max(10, maxVal - minVal);
-    const rel = (jointVal - minVal) / span;
+  // Determine local long axis, true contact face ('front'|'back'|'top'|'bottom'),
+  // local offset along beam, and actual cross-section thickness along the mating axis!
+  const classifyJointOnBeam = (p: FurniturePart, other: FurniturePart) => {
+    const invQuat = getPartQuaternion(p).invert();
+    const pCenter = new THREE.Vector3(...p.position);
+    const jointLocal = new THREE.Vector3(jointX, jointY, jointZ)
+      .sub(pCenter)
+      .applyQuaternion(invQuat);
+    const otherLocal = new THREE.Vector3(...other.position)
+      .sub(pCenter)
+      .applyQuaternion(invQuat);
+
+    const dims: Array<{ axis: AxisKey; len: number; val: number; otherVal: number }> = [
+      { axis: 'x', len: p.width, val: jointLocal.x, otherVal: otherLocal.x },
+      { axis: 'y', len: p.height, val: jointLocal.y, otherVal: otherLocal.y },
+      { axis: 'z', len: p.depth, val: jointLocal.z, otherVal: otherLocal.z },
+    ];
+    dims.sort((u, v) => v.len - u.len);
+    const longInfo = dims[0];
+    const span = Math.max(10, longInfo.len);
+    const rel = (longInfo.val + span / 2) / span;
     const end: 'start' | 'end' | 'middle' = rel < 0.22 ? 'start' : rel > 0.78 ? 'end' : 'middle';
-    const offsetMm = Math.round(jointVal - (minVal + maxVal) / 2);
-    const thickness = Math.round(Math.min(p.width, p.height, p.depth));
-    return { longAxis, end, offsetMm, thickness };
+    const offsetMm = Math.round(longInfo.val);
+
+    // Choose mating contact face from the two transverse local axes
+    // normalized by half-dimension so we pick the actual touching surface
+    const t1 = dims[1];
+    const t2 = dims[2];
+    const score1 = Math.abs(t1.val) / Math.max(1, t1.len / 2);
+    const score2 = Math.abs(t2.val) / Math.max(1, t2.len / 2);
+    const chosen = score1 >= score2 ? t1 : t2;
+    const sign = Math.abs(chosen.val) > 1 ? Math.sign(chosen.val) : Math.sign(chosen.otherVal) || 1;
+
+    let face: 'front' | 'back' | 'top' | 'bottom' = 'front';
+    if (chosen.axis === 'y') {
+      face = sign >= 0 ? 'top' : 'bottom';
+    } else if (chosen.axis === 'z') {
+      face = sign >= 0 ? 'front' : 'back';
+    } else {
+      // X-axis transverse (on a vertical Y-post or Z-beam): map +X -> 'front', -X -> 'back'
+      face = sign >= 0 ? 'front' : 'back';
+    }
+
+    const thickness = Math.round(chosen.len);
+    const crossWidth = Math.round((chosen === t1 ? t2 : t1).len);
+    return { longAxis: longInfo.axis, end, offsetMm, face, thickness, crossWidth };
   };
 
   if (mode === 'half_lap') {
-    const infoA = classifyJointOnBeam(a, boxA);
-    const infoB = classifyJointOnBeam(b, boxB);
-    const lapLenA = Math.max(25, Math.min(200, Math.round(Math.min(b.width, b.height, b.depth) + 4)));
-    const lapLenB = Math.max(25, Math.min(200, Math.round(Math.min(a.width, a.height, a.depth) + 4)));
+    const infoA = classifyJointOnBeam(a, b);
+    const infoB = classifyJointOnBeam(b, a);
+    const lapLenA = Math.max(25, Math.min(220, Math.round(infoB.crossWidth + 4)));
+    const lapLenB = Math.max(25, Math.min(220, Math.round(infoA.crossWidth + 4)));
     const depthA = Math.max(8, Math.round(infoA.thickness / 2));
     const depthB = Math.max(8, Math.round(infoB.thickness / 2));
 
@@ -7367,7 +7901,7 @@ export function applyCarpentryJoinery(
           id: `hl_${Date.now().toString(36)}_a`,
           kind: 'half_lap',
           end: infoA.end,
-          face: 'front',
+          face: infoA.face,
           lengthMm: lapLenA,
           depthMm: depthA,
           offsetMm: infoA.end === 'middle' ? infoA.offsetMm : undefined,
@@ -7382,7 +7916,7 @@ export function applyCarpentryJoinery(
           id: `hl_${Date.now().toString(36)}_b`,
           kind: 'half_lap',
           end: infoB.end,
-          face: 'back',
+          face: infoB.face,
           lengthMm: lapLenB,
           depthMm: depthB,
           offsetMm: infoB.end === 'middle' ? infoB.offsetMm : undefined,
@@ -7393,13 +7927,13 @@ export function applyCarpentryJoinery(
     return {
       patches,
       addedParts,
-      message: `Wykonano złącze na nakładkę (half-lap ${depthA}/${depthB} mm) między „${a.name}” i „${b.name}”.`,
+      message: `Wykonano złącze na nakładkę (half-lap ${depthA}/${depthB} mm, strony ${infoA.face}/${infoB.face}) między „${a.name}” i „${b.name}”.`,
     };
   }
 
   if (mode === 'mortise_tenon') {
-    const infoA = classifyJointOnBeam(a, boxA);
-    const infoB = classifyJointOnBeam(b, boxB);
+    const infoA = classifyJointOnBeam(a, b);
+    const infoB = classifyJointOnBeam(b, a);
     // Whichever beam meets at its end gets the tenon; the other receives the mortise
     const tenonPart = infoA.end !== 'middle' ? a : b;
     const mortisePart = tenonPart.id === a.id ? b : a;
@@ -7417,7 +7951,7 @@ export function applyCarpentryJoinery(
           id: `tn_${Date.now().toString(36)}`,
           kind: 'tenon',
           end: tInfo.end === 'middle' ? 'start' : tInfo.end,
-          face: 'front',
+          face: tInfo.face,
           lengthMm: tenonLen,
           depthMm: shoulderDepth,
           widthMm: tenonWidth,
@@ -7432,8 +7966,8 @@ export function applyCarpentryJoinery(
           id: `mt_${Date.now().toString(36)}`,
           kind: 'mortise',
           end: mInfo.end,
-          face: 'front',
-          lengthMm: Math.max(24, Math.round(tInfo.thickness * 0.8)),
+          face: mInfo.face,
+          lengthMm: Math.max(24, Math.round(tInfo.crossWidth * 0.85)),
           depthMm: tenonLen,
           widthMm: tenonWidth + 1,
           offsetMm: mInfo.end === 'middle' ? mInfo.offsetMm : undefined,
@@ -7444,7 +7978,7 @@ export function applyCarpentryJoinery(
     return {
       patches,
       addedParts,
-      message: `Wykonano połączenie czop + gniazdo (${tenonLen} mm) między „${tenonPart.name}” a „${mortisePart.name}”.`,
+      message: `Wykonano połączenie czop + gniazdo (${tenonLen} mm, strona ${mInfo.face}) między „${tenonPart.name}” a „${mortisePart.name}”.`,
     };
   }
 

@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import {
   DrawerSlideType,
+  DrawerStackPattern,
+  HandlePitchMm,
   HandleStyle,
   MATERIAL_CATALOG,
   MaterialId,
@@ -36,6 +38,7 @@ export type GlobalCabinetParamsPatch = Partial<
     | 'plinthHeightMm'
     | 'frontGapMm'
     | 'handleStyle'
+    | 'handlePitchMm'
     | 'corpusMaterialId'
     | 'frontMaterialId'
     | 'frontFinish'
@@ -88,6 +91,15 @@ const HANDLE_OPTIONS: Array<{ id: HandleStyle; label: string }> = [
   { id: 'bar', label: 'Reling klasyczny' },
   { id: 'chamfer_45', label: 'Frez 45° (bezuchwytowy)' },
   { id: 'tip_on', label: 'Tip-On (klik)' },
+];
+
+const HANDLE_PITCH_OPTIONS: HandlePitchMm[] = [96, 128, 160, 192, 320];
+
+const DRAWER_STACK_OPTIONS: Array<{ id: DrawerStackPattern; label: string; desc: string }> = [
+  { id: 'equal', label: 'Równe fronty', desc: 'Identyczna wysokość wszystkich szuflad' },
+  { id: 'kitchen_1_2_2', label: 'Kuchenny 1 + 2 + 2', desc: 'Góra sztućce, niżej 2 głębokie na garnki' },
+  { id: 'kitchen_1_1_2', label: 'Układ 1 + 1 + 2', desc: '2 płytsze górne + 1 głęboka dolna' },
+  { id: 'top_cutlery', label: 'Górna sztućce 140 mm', desc: 'Płytka górna 140 mm, reszta równo' },
 ];
 
 const BACK_OPTIONS: Array<{ id: ParametricCabinetConfig['backType']; label: string }> = [
@@ -418,6 +430,33 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                     </div>
                   )}
                 </div>
+                {caps.supportsDrawers && config.drawerCount >= 2 && (
+                  <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                    <span className="text-[10px] font-medium text-zinc-400">
+                      Podział wysokości frontów szuflad
+                    </span>
+                    <div className="grid grid-cols-2 gap-1">
+                      {DRAWER_STACK_OPTIONS.map((opt) => {
+                        const active = (config.drawerStackPattern ?? 'equal') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.desc}
+                            onClick={() => patch({ drawerStackPattern: opt.id })}
+                            className={`min-h-[30px] rounded-lg border px-2 py-1 text-left text-[10px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -702,6 +741,32 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                     </button>
                   ))}
                 </div>
+                {(config.handleStyle ?? 'bar') === 'bar' && (
+                  <div className="space-y-1 pt-1.5">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Rozstaw śrub uchwytu (CNC Ø5 mm)</span>
+                      <span className="font-mono-num text-amber-300">
+                        {config.handlePitchMm ?? 128} mm
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {HANDLE_PITCH_OPTIONS.map((pitch) => (
+                        <button
+                          key={pitch}
+                          type="button"
+                          onClick={() => patch({ handlePitchMm: pitch })}
+                          className={`min-h-[28px] rounded-lg border text-[10px] font-mono-num transition-colors cursor-pointer ${
+                            (config.handlePitchMm ?? 128) === pitch
+                              ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          {pitch}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -938,7 +1003,12 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                   </button>
                   <button
                     type="button"
-                    onClick={() => onApplyGlobalParams({ handleStyle: config.handleStyle })}
+                    onClick={() =>
+                      onApplyGlobalParams({
+                        handleStyle: config.handleStyle,
+                        handlePitchMm: config.handlePitchMm,
+                      })
+                    }
                     className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
                   >
                     Uchwyty

@@ -47,7 +47,9 @@ import {
   type DoorSwingCollision,
   type FastenerAudit,
   type RoomClearanceIssue,
+  type DrawerPulloutCollision,
   type ShelfDeflectionAudit,
+  type TimberDeflectionAudit,
 } from '../engine/carpentry';
 import {
   getCarpentryCutSpec,
@@ -61,6 +63,7 @@ import {
   buildOrthographicSvg,
   computeCommercialQuote,
   extractBoardDrillingMap,
+  extractCarpentryJoinerySchedule,
   generateProjectDxf,
   getBoardOutline2D,
   getDadoGrooveLine2D,
@@ -91,8 +94,10 @@ interface CutListModalProps {
   materialsVersion: number;
   fastenerAuditMap: Map<string, FastenerAudit>;
   shelfDeflectionMap: Map<string, ShelfDeflectionAudit>;
+  timberDeflectionMap?: Map<string, TimberDeflectionAudit>;
   roomIssues: RoomClearanceIssue[];
   doorSwingCollisions?: DoorSwingCollision[];
+  drawerPulloutCollisions?: DrawerPulloutCollision[];
   countertopBridgeIssues?: CountertopBridgeIssue[];
   collisionCount: number;
   quoteSettings: QuoteSettings;
@@ -161,8 +166,10 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   materialsVersion,
   fastenerAuditMap,
   shelfDeflectionMap,
+  timberDeflectionMap,
   roomIssues,
   doorSwingCollisions = [],
+  drawerPulloutCollisions = [],
   countertopBridgeIssues = [],
   collisionCount,
   quoteSettings,
@@ -178,6 +185,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   const [activeTab, setActiveTab] = useState<ModalTab>('list');
   const [kerfMm, setKerfMm] = useState<number>(4);
   const [preMilling08mm, setPreMilling08mm] = useState<boolean>(true);
+  const [preEdgeBandingMode, setPreEdgeBandingMode] = useState<boolean>(false);
   const [linearStockOverrideMm, setLinearStockOverrideMm] = useState<number | undefined>(undefined);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [selectedNestKey, setSelectedNestKey] = useState<string | null>(null);
@@ -275,9 +283,16 @@ export const CutListModal: React.FC<CutListModalProps> = ({
       .filter((p) => !isCatalogHardwarePart(p))
       .map((part, idx) => ({
         index: idx + 1,
-        map: extractBoardDrillingMap(part, project.parts, project.fasteners),
+        map: extractBoardDrillingMap(part, project.parts, project.fasteners, {
+          preEdgeBandingMode,
+        }),
       }));
-  }, [open, activeTab, project.parts, project.fasteners]);
+  }, [open, activeTab, project.parts, project.fasteners, preEdgeBandingMode]);
+
+  const joinerySchedule = useMemo(() => {
+    if (!open || activeTab !== 'drilling') return [];
+    return extractCarpentryJoinerySchedule(project.parts);
+  }, [open, activeTab, project.parts]);
 
   const summary = useMemo(() => {
     let totalAreaM2 = 0;
@@ -472,6 +487,18 @@ export const CutListModal: React.FC<CutListModalProps> = ({
       ...(quote.hardware.timberConnectorsCount > 0
         ? [`"Złącza ciesielskie ocynkowane (kątowniki / wieszaki / płytki)";"szt.";${quote.hardware.timberConnectorsCount}`]
         : []),
+      ...(quote.hardware.postAnchorsCount > 0
+        ? [`"Kotwy słupów H ocynkowane";"szt.";${quote.hardware.postAnchorsCount}`]
+        : []),
+      ...(quote.hardware.ventGrillesCount > 0
+        ? [`"Kratki wentylacyjne cokołu AGD";"szt.";${quote.hardware.ventGrillesCount}`]
+        : []),
+      ...(quote.hardware.plinthSealLinearM > 0
+        ? [`"Uszczelka silikonowa cokołu";"mb";${quote.hardware.plinthSealLinearM.toFixed(2)}`]
+        : []),
+      ...(quote.hardware.countertopBoltsCount > 0
+        ? [`"Śruby rzymskie łączenia blatów";"szt.";${quote.hardware.countertopBoltsCount}`]
+        : []),
       ...(quote.hardware.appliancesCount > 0
         ? [`"Wnętrze / AGD 3D";"szt.";${quote.hardware.appliancesCount}`]
         : []),
@@ -618,6 +645,9 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   const sagWarnings = Array.from(shelfDeflectionMap.values()).filter(
     (a) => a.status === 'critical' || a.status === 'warning'
   );
+  const timberWarnings = Array.from(timberDeflectionMap?.values() ?? []).filter(
+    (a) => a.status === 'critical' || a.status === 'warning' || Boolean(a.thrustWarning)
+  );
   const hw = quote.hardware;
   const hasHardware =
     hw.hingeCupsCount > 0 ||
@@ -631,6 +661,10 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     hw.legsCount > 0 ||
     hw.adjustableLegsCount > 0 ||
     hw.timberConnectorsCount > 0 ||
+    hw.postAnchorsCount > 0 ||
+    hw.ventGrillesCount > 0 ||
+    hw.plinthSealLinearM > 0 ||
+    hw.countertopBoltsCount > 0 ||
     hw.appliancesCount > 0;
 
   return (
@@ -755,6 +789,38 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     </span>
                   </div>
                 )
+              )}
+
+              {timberWarnings.length > 0 && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-100 space-y-1">
+                  <div className="font-semibold text-amber-300">
+                    Eurokod 5 — ostrzeżenia konstrukcji drewnianej ({timberWarnings.length} elem.)
+                  </div>
+                  <div className="space-y-0.5 text-[11px] text-amber-100/90">
+                    {timberWarnings.slice(0, 4).map((tw) => (
+                      <div key={tw.partId}>
+                        • <strong>{tw.partName}</strong> ({tw.sectionWidthMm}×{tw.sectionHeightMm} mm):{' '}
+                        {tw.thrustWarning ?? tw.recommendation}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {drawerPulloutCollisions.length > 0 && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-100 space-y-1">
+                  <div className="font-semibold text-amber-300">
+                    Kolizje wysuwu szuflad ({drawerPulloutCollisions.length})
+                  </div>
+                  <div className="space-y-0.5 text-[11px] text-amber-100/90">
+                    {drawerPulloutCollisions.slice(0, 4).map((dc) => (
+                      <div key={dc.drawerId}>
+                        • <strong>{dc.drawerName}</strong> — blokuje {dc.hitLabel} (wolne{' '}
+                        {dc.hitDistanceMm}/{dc.pulloutMm} mm)
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
 
               {/* Clean Unboxed KPI Row */}
@@ -1084,6 +1150,38 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         <div className="text-[11px] text-amber-300">Złącza ciesielskie ocynk</div>
                         <div className="mt-0.5 text-sm font-semibold text-amber-200 font-mono-num">
                           {hw.timberConnectorsCount} szt.
+                        </div>
+                      </div>
+                    )}
+                    {hw.postAnchorsCount > 0 && (
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5">
+                        <div className="text-[11px] text-amber-300">Kotwy słupów H ocynk</div>
+                        <div className="mt-0.5 text-sm font-semibold text-amber-200 font-mono-num">
+                          {hw.postAnchorsCount} szt.
+                        </div>
+                      </div>
+                    )}
+                    {hw.ventGrillesCount > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Kratki went. cokołu AGD</div>
+                        <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
+                          {hw.ventGrillesCount} szt.
+                        </div>
+                      </div>
+                    )}
+                    {hw.plinthSealLinearM > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Uszczelka cokołowa</div>
+                        <div className="mt-0.5 text-sm font-semibold text-emerald-300 font-mono-num">
+                          {hw.plinthSealLinearM} mb
+                        </div>
+                      </div>
+                    )}
+                    {hw.countertopBoltsCount > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Śruby rzymskie blatów</div>
+                        <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
+                          {hw.countertopBoltsCount} szt.
                         </div>
                       </div>
                     )}
@@ -1591,6 +1689,13 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                               <span>Sztanga #{bar.barIndex} ({bar.stockLengthMm} mm)</span>
                               <span>
                                 Wykorzystano: {bar.usedMm} mm · Odpad: {bar.wasteMm} mm ({bar.wastePercent}%)
+                                {(() => {
+                                  const saved = bar.cuts.reduce(
+                                    (sum, c) => sum + (c.bevelSavedMm ?? 0),
+                                    0
+                                  );
+                                  return saved > 0 ? ` · Oszczędność skosów: −${saved} mm` : '';
+                                })()}
                               </span>
                             </div>
                             <svg
@@ -1636,6 +1741,17 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                                 );
                               })}
                             </svg>
+                            {bar.cuts.some((c) => c.spliceNote) && (
+                              <div className="rounded-lg border border-red-500/40 bg-red-950/35 px-2.5 py-1 text-[10px] text-red-200">
+                                {bar.cuts
+                                  .filter((c) => c.spliceNote)
+                                  .map((c) => (
+                                    <div key={`sp_${c.partId}`}>
+                                      ⚠ #{c.labelIndex} {c.partName}: {c.spliceNote}
+                                    </div>
+                                  ))}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -1696,6 +1812,32 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center rounded-lg border border-zinc-700 bg-zinc-900 p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setPreEdgeBandingMode(false)}
+                        className={`rounded-md px-2 py-1 font-medium cursor-pointer transition-colors ${
+                          !preEdgeBandingMode
+                            ? 'bg-sky-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                        title="Współrzędne od gotowej formatki (po okleinowaniu ABS)"
+                      >
+                        Po okleinie (gotowy)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreEdgeBandingMode(true)}
+                        className={`rounded-md px-2 py-1 font-medium cursor-pointer transition-colors ${
+                          preEdgeBandingMode
+                            ? 'bg-amber-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                        title="Przelicza gabaryt i współrzędne X/Y dla nestingu CNC przed okleinowaniem ABS"
+                      >
+                        Przed okleiną (nesting)
+                      </button>
+                    </div>
                     {(
                       [
                         { id: 'mpr', label: 'WoodWOP (.mpr)', desc: 'HOMAG / Weeke' },
@@ -1706,7 +1848,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                       <button
                         key={fmt.id}
                         type="button"
-                        onClick={() => exportProjectCncZip(project, fmt.id)}
+                        onClick={() => exportProjectCncZip(project, fmt.id, preEdgeBandingMode)}
                         title={`Pobierz archiwum ZIP ze wszystkimi formatkami w formacie ${fmt.desc}`}
                         className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 transition-colors cursor-pointer"
                       >
@@ -1912,9 +2054,11 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                                     ? '#A78BFA'
                                     : h.kind === 'slide_rail'
                                       ? '#10B981'
-                                      : h.kind === 'shelf_pin'
-                                        ? '#94A3B8'
-                                        : '#F59E0B';
+                                      : h.kind === 'handle'
+                                        ? '#EC4899'
+                                        : h.kind === 'shelf_pin'
+                                          ? '#94A3B8'
+                                          : '#F59E0B';
                               return (
                                 <g key={h.id}>
                                   <circle
@@ -1985,6 +2129,9 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                           <span className="h-2.5 w-2.5 rounded-full bg-slate-400 inline-block" /> Podpórka Ø5 (S32)
                         </span>
                         <span className="flex items-center gap-1">
+                          <span className="h-2.5 w-2.5 rounded-full bg-pink-500 inline-block" /> Uchwyt Ø5
+                        </span>
+                        <span className="flex items-center gap-1">
                           <span className="h-2.5 w-2.5 rounded-full bg-red-400 inline-block" /> Wycięcie
                         </span>
                         <span className="flex items-center gap-1">
@@ -2040,6 +2187,52 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                   <p className="text-xs text-zinc-500">Brak formatek w projekcie.</p>
                 )}
               </div>
+
+              {/* Carpentry Timber Joinery & Rafter Layout Schedule */}
+              {joinerySchedule.length > 0 && (
+                <div className="space-y-2.5 border-t border-zinc-800 pt-4">
+                  <div>
+                    <h3 className="text-xs font-semibold text-amber-300">
+                      Karta trasowania ciesielskiego (kąty piły, zaciosy bird&apos;s-mouth, złącza)
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      Zestawienie obróbek dla krokwi, płatwi, słupów i zastrzałów (do warsztatu / piły ukośnej)
+                    </p>
+                  </div>
+                  <div className="overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-950/70">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead>
+                        <tr className="border-b border-zinc-800 text-zinc-400">
+                          <th className="py-2 px-3">Element</th>
+                          <th className="py-2 px-2">Przekrój</th>
+                          <th className="py-2 px-2 text-right">Dł. [mm]</th>
+                          <th className="py-2 px-2">Cięcia ukośne</th>
+                          <th className="py-2 px-2">Zaciosy (bird&apos;s-mouth)</th>
+                          <th className="py-2 px-3">Złącza ciesielskie</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-800/60">
+                        {joinerySchedule.map((row) => (
+                          <tr key={row.partId} className="text-zinc-200">
+                            <td className="py-1.5 px-3 font-medium text-white">{row.partName}</td>
+                            <td className="py-1.5 px-2 font-mono-num text-sky-300 whitespace-nowrap">
+                              {row.sectionLabel}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono-num">
+                              {row.lengthMm}
+                            </td>
+                            <td className="py-1.5 px-2 font-mono-num text-amber-200 whitespace-nowrap">
+                              {row.startAngleDeg}° / {row.endAngleDeg}°
+                            </td>
+                            <td className="py-1.5 px-2 text-zinc-300">{row.birdsmouthSummary}</td>
+                            <td className="py-1.5 px-3 text-zinc-300">{row.joinerySummary}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -2197,6 +2390,10 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         { key: 'cutoutPricePln', label: 'Wycięcie CNC [zł/szt]', def: 45 },
                         { key: 'cncDrillingPerBoardPln', label: 'Wiercenie CNC [zł/form.]', def: 12 },
                         { key: 'connectorPricePln', label: 'Złącze cieśl. [zł/szt]', def: 8.5 },
+                        { key: 'postAnchorPricePln', label: 'Kotwa słupa H [zł/szt]', def: 38 },
+                        { key: 'ventGrillePricePln', label: 'Kratka AGD [zł/szt]', def: 28 },
+                        { key: 'plinthSealPerMPln', label: 'Uszczelka cok. [zł/mb]', def: 9 },
+                        { key: 'countertopBoltPricePln', label: 'Śruba blatu [zł/szt]', def: 12 },
                         { key: 'fastenerPricePln', label: 'Łącznik [zł/szt]', def: 0.45 },
                         { key: 'laborHours', label: 'Robocizna [godz.]', def: 8 },
                         { key: 'laborRatePln', label: 'Stawka [zł/godz.]', def: 120 },
