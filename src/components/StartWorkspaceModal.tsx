@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Box,
   ChevronRight,
   Cloud,
   FolderOpen,
+  Hammer,
   Home,
   Layers,
   LayoutPanelTop,
@@ -30,6 +31,7 @@ interface StartWorkspaceModalProps {
   onOpenCloud: () => void;
   onStartRoom: () => void;
   onStartCabinet: () => void;
+  onStartTimber?: () => void;
   onStartSketch: () => void;
   onStartAddPart: () => void;
   onStartBlank: () => void;
@@ -51,6 +53,7 @@ export const StartWorkspaceModal: React.FC<StartWorkspaceModalProps> = ({
   onOpenCloud,
   onStartRoom,
   onStartCabinet,
+  onStartTimber,
   onStartSketch,
   onStartAddPart,
   onStartBlank,
@@ -58,6 +61,18 @@ export const StartWorkspaceModal: React.FC<StartWorkspaceModalProps> = ({
   onResumeProject,
 }) => {
   const [showTemplates, setShowTemplates] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   const nonEmptyProjects = useMemo(() => {
     return projects
@@ -163,8 +178,29 @@ export const StartWorkspaceModal: React.FC<StartWorkspaceModalProps> = ({
                     Kreator szafek kuchennych, szaf przesuwnych, komód, regałów i słupków z szufladami.
                   </p>
                 </div>
-                <ChevronRight className="h-4 w-4 text-zinc-500 group-hover:text-zinc-200 group-hover:translate-x-0.5 transition-all shrink-0" />
+                <ChevronRight className="h-4 w-4 text-zinc-400 group-hover:text-zinc-100 group-hover:translate-x-0.5 transition-all shrink-0" />
               </button>
+
+              {onStartTimber && (
+                <button
+                  type="button"
+                  onClick={onStartTimber}
+                  className="group flex items-center gap-3.5 px-4 py-3.5 text-left hover:bg-white/[0.05] transition-colors cursor-pointer"
+                >
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/[0.07] text-amber-400 shrink-0 group-hover:bg-amber-500/15 transition-colors">
+                    <Hammer className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-white">
+                      Konstrukcja drewniana, buda lub dach
+                    </div>
+                    <p className="mt-0.5 text-xs text-zinc-400 leading-snug">
+                      Szkielet C24, ocieplana buda, wiata, pergola i dach z krokwiami oraz Eurokodem 5.
+                    </p>
+                  </div>
+                  <ChevronRight className="h-4 w-4 text-zinc-400 group-hover:text-zinc-100 group-hover:translate-x-0.5 transition-all shrink-0" />
+                </button>
+              )}
 
               <button
                 type="button"
@@ -313,7 +349,7 @@ export const StartWorkspaceModal: React.FC<StartWorkspaceModalProps> = ({
                 <h2 className="text-xs font-semibold text-zinc-300">
                   Kontynuuj zapisany projekt
                 </h2>
-                <span className="text-[11px] text-zinc-500 font-mono-num">
+                <span className="text-[11px] text-zinc-400 font-mono-num">
                   {nonEmptyProjects.length}{' '}
                   {nonEmptyProjects.length === 1 ? 'projekt' : 'projektów'}
                 </span>
@@ -326,7 +362,7 @@ export const StartWorkspaceModal: React.FC<StartWorkspaceModalProps> = ({
                       key={proj.id}
                       type="button"
                       onClick={() => onResumeProject(proj.id)}
-                      className="group flex w-full items-center justify-between gap-3 py-2.5 px-2 -mx-2 rounded-xl text-left hover:bg-white/[0.05] transition-colors cursor-pointer"
+                      className="group flex w-full min-h-[44px] items-center justify-between gap-3 py-2.5 px-2 -mx-2 rounded-xl text-left hover:bg-white/[0.05] transition-colors cursor-pointer"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <FolderOpen className="h-4 w-4 text-zinc-400 group-hover:text-amber-400 transition-colors shrink-0" />
@@ -334,7 +370,7 @@ export const StartWorkspaceModal: React.FC<StartWorkspaceModalProps> = ({
                           <div className="text-xs font-medium text-zinc-100 truncate">
                             {proj.name}
                           </div>
-                          <div className="text-[11px] text-zinc-500 font-mono-num">
+                          <div className="text-[11px] text-zinc-400 font-mono-num">
                             {proj.parts.length} elem.
                             {proj.room?.enabled
                               ? ` · pomieszczenie ${proj.room.widthMm}×${proj.room.depthMm} mm`

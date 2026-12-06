@@ -5,6 +5,7 @@ import {
   Box,
   Camera,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cloud,
@@ -12,8 +13,10 @@ import {
   Crosshair,
   FlipHorizontal2,
   Focus,
+  Hammer,
   Home,
   LayoutPanelTop,
+  PenTool,
   Plus,
   RefreshCw,
   RotateCw,
@@ -205,6 +208,7 @@ import {
 } from './components/CloudAccountModal';
 import { Plan2DOverlay } from './components/Plan2DOverlay';
 import { TimberStructureModal } from './components/TimberStructureModal';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { ClientShareViewer } from './components/ClientShareViewer';
 import {
   Region3DActionPanel,
@@ -213,6 +217,79 @@ import {
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 
 const SNAP_STEPS = [10, 5, 25, 0];
+
+function describeHistoryDiff(
+  before: FurnitureProject,
+  after: FurnitureProject
+): string {
+  const partDelta = after.parts.length - before.parts.length;
+  if (partDelta > 0) {
+    const beforeIds = new Set(before.parts.map((p) => p.id));
+    const added = after.parts.filter((p) => !beforeIds.has(p.id));
+    if (added.length === 1) return `Dodanie: ${added[0].name}`;
+    return `Dodanie ${added.length} elem.`;
+  }
+  if (partDelta < 0) {
+    const afterIds = new Set(after.parts.map((p) => p.id));
+    const removed = before.parts.filter((p) => !afterIds.has(p.id));
+    if (removed.length === 1) return `Usunięcie: ${removed[0].name}`;
+    return `Usunięcie ${removed.length} elem.`;
+  }
+  const fastenerDelta = after.fasteners.length - before.fasteners.length;
+  if (fastenerDelta > 0) {
+    return fastenerDelta === 1 ? 'Dodanie wkrętu' : `Dodanie ${fastenerDelta} wkrętów`;
+  }
+  if (fastenerDelta < 0) {
+    return fastenerDelta === -1
+      ? 'Usunięcie wkrętu'
+      : `Usunięcie ${Math.abs(fastenerDelta)} wkrętów`;
+  }
+  if (before.name !== after.name) {
+    return `Nazwa: ${after.name}`;
+  }
+  if (before.room !== after.room) {
+    return 'Zmiana pomieszczenia';
+  }
+  const beforeMap = new Map(before.parts.map((p) => [p.id, p]));
+  const changedParts: FurniturePart[] = [];
+  for (const p of after.parts) {
+    const prev = beforeMap.get(p.id);
+    if (!prev || prev !== p) changedParts.push(p);
+  }
+  if (changedParts.length === 1) {
+    const prev = beforeMap.get(changedParts[0].id);
+    const curr = changedParts[0];
+    if (prev) {
+      if (prev.materialId !== curr.materialId) return `Materiał: ${curr.name}`;
+      if (
+        prev.width !== curr.width ||
+        prev.height !== curr.height ||
+        prev.depth !== curr.depth
+      ) {
+        return `Wymiary: ${curr.name}`;
+      }
+      if (
+        prev.rotation[0] !== curr.rotation[0] ||
+        prev.rotation[1] !== curr.rotation[1] ||
+        prev.rotation[2] !== curr.rotation[2]
+      ) {
+        return `Obrót: ${curr.name}`;
+      }
+      if (
+        prev.position[0] !== curr.position[0] ||
+        prev.position[1] !== curr.position[1] ||
+        prev.position[2] !== curr.position[2]
+      ) {
+        return `Przesunięcie: ${curr.name}`;
+      }
+    }
+    return `Edycja: ${curr.name}`;
+  }
+  if (changedParts.length > 1) {
+    return `Edycja ${changedParts.length} elem.`;
+  }
+  return 'Zmiana projektu';
+}
 
 function pruneOrphanedParametricConfigs(
   parts: FurniturePart[],
@@ -358,6 +435,9 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean>(false);
+  const [createMenuOpen, setCreateMenuOpen] = useState<boolean>(false);
+  const createMenuRef = useRef<HTMLDivElement | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState<boolean>(false);
   const [uiMode, setUiMode] = useState<UiMode>(() => {
     try {
@@ -4310,12 +4390,36 @@ export default function App() {
     addPartOpen ||
     cabinetBuilderOpen ||
     timberModalOpen ||
+    diagnosticsOpen ||
     materialsModalOpen ||
     roomModalOpen ||
     shortcutsOpen ||
     commandPaletteOpen ||
     cloudModalOpen ||
     Boolean(clientSharePayload);
+
+  // Dismiss top-right creation split menu on outside click or Escape
+  useEffect(() => {
+    if (!createMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        createMenuRef.current &&
+        e.target instanceof Node &&
+        !createMenuRef.current.contains(e.target)
+      ) {
+        setCreateMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCreateMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [createMenuOpen]);
 
   // Isolated Keyboard shortcuts for fast desktop CAD workflow
   useEffect(() => {
@@ -4364,6 +4468,10 @@ export default function App() {
         if (clientSharePayload && isClientPreviewFromEditor) {
           setClientSharePayload(null);
           setIsClientPreviewFromEditor(false);
+          return;
+        }
+        if (diagnosticsOpen) {
+          setDiagnosticsOpen(false);
           return;
         }
         if (timberModalOpen) {
@@ -4594,6 +4702,7 @@ export default function App() {
     presentationMode,
     viewMode,
     commandPaletteOpen,
+    diagnosticsOpen,
     cloudModalOpen,
     shortcutsOpen,
     roomModalOpen,
@@ -4888,6 +4997,38 @@ export default function App() {
     [project.parts]
   );
 
+  const totalDiagnosticsCount = useMemo(
+    () =>
+      collisionReport.pairs.length +
+      faultyFastenerCount +
+      criticalSagCount +
+      criticalTimberCount +
+      roomIssues.length +
+      doorSwingCollisions.length +
+      drawerPulloutCollisions.length +
+      countertopBridgeIssues.length,
+    [
+      collisionReport.pairs.length,
+      faultyFastenerCount,
+      criticalSagCount,
+      criticalTimberCount,
+      roomIssues.length,
+      doorSwingCollisions.length,
+      drawerPulloutCollisions.length,
+      countertopBridgeIssues.length,
+    ]
+  );
+
+  const undoActionLabel = useMemo(() => {
+    if (historyPast.length === 0) return null;
+    return describeHistoryDiff(historyPast[historyPast.length - 1], project);
+  }, [historyPast, project]);
+
+  const redoActionLabel = useMemo(() => {
+    if (historyFuture.length === 0) return null;
+    return describeHistoryDiff(project, historyFuture[0]);
+  }, [historyFuture, project]);
+
   const countertopCount = useMemo(
     () => project.parts.filter((p) => p.kind === 'countertop').length,
     [project.parts]
@@ -5044,7 +5185,7 @@ export default function App() {
     >
       {/* Atelier Studio 3-Zone Top Bar (hidden cleanly in Presentation Mode) */}
       {!presentationMode && (
-      <header className="fixed top-0 inset-x-0 z-30 flex h-12 md:h-[52px] max-w-full items-center justify-between gap-2 lg:gap-4 border-b border-white/[0.08] bg-[#101216]/94 backdrop-blur-xl px-2.5 sm:px-4 text-zinc-100 overflow-hidden">
+      <header className="fixed top-0 inset-x-0 z-30 flex h-12 md:h-[52px] max-w-full items-center justify-between gap-2 lg:gap-4 border-b border-white/[0.08] bg-[#101216]/94 backdrop-blur-xl px-2.5 sm:px-4 text-zinc-100">
         {/* Zone 1: Clean Geometric Brand Wordmark (opens Start Launcher) */}
         <button
           type="button"
@@ -5128,7 +5269,7 @@ export default function App() {
             >
               <span>{navItem.label}</span>
               {typeof navItem.count === 'number' && (
-                <span className="text-[11px] font-mono-num text-zinc-500">
+                <span className="text-[11px] font-mono-num text-zinc-400">
                   {navItem.count}
                 </span>
               )}
@@ -5142,19 +5283,19 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: Quiet Neutral Utilities + Single Primary Brass CTA */}
+        {/* Zone 3: Quiet Neutral Utilities + Single Primary Brass Split CTA */}
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           {/* Quick Command Palette Trigger (Ctrl+K) */}
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="hidden sm:flex min-h-[34px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden sm:flex min-h-[34px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs text-zinc-300 hover:bg-white/[0.08] hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="Szybkie polecenia i wyszukiwarka (Ctrl+K)"
             aria-label="Otwórz szybkie polecenia (Ctrl+K)"
           >
-            <Search className="h-3.5 w-3.5 shrink-0" />
+            <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
             <span className="hidden xl:inline">Szukaj...</span>
-            <kbd className="hidden lg:inline rounded bg-white/[0.07] px-1 py-0.5 text-[10px] font-mono-num text-zinc-500">
+            <kbd className="hidden lg:inline rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-400">
               ⌘K
             </kbd>
           </button>
@@ -5244,59 +5385,182 @@ export default function App() {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setEditingCabinetGroupId(null);
-              setCabinetBuilderOpen(true);
-            }}
-            className="hidden sm:flex min-h-[34px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.09] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Kreator parametrycznej szafki, szuflad i frontów"
-          >
-            <LayoutPanelTop className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-            <span>Szafka</span>
-          </button>
+          {/* Unified Primary Brass Split CTA (+ Dodaj & Quick Creators Menu) */}
+          <div ref={createMenuRef} className="relative flex items-center shrink-0">
+            <div className="flex items-center rounded-xl bg-amber-500 shadow-[0_2px_12px_rgba(245,158,11,0.28)] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateMenuOpen(false);
+                  setAddPartOpen(true);
+                }}
+                className="flex min-h-[34px] items-center gap-1 pl-2.5 pr-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap cursor-pointer"
+                title="Dodaj płytę, blat, kantówkę lub sprzęt AGD"
+              >
+                <Plus className="h-4 w-4 shrink-0" />
+                <span>Dodaj</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreateMenuOpen((o) => !o)}
+                aria-expanded={createMenuOpen}
+                aria-label="Więcej kreatorów tworzenia"
+                title="Więcej kreatorów: szafka, konstrukcja drewniana, szkic 2D"
+                className={`flex min-h-[34px] items-center justify-center border-l border-zinc-950/15 px-2 text-zinc-950 transition-colors cursor-pointer ${
+                  createMenuOpen ? 'bg-amber-400' : 'hover:bg-amber-400'
+                }`}
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    createMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => setAddPartOpen(true)}
-            className="flex min-h-[34px] items-center gap-1 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-amber-400 shadow-[0_2px_12px_rgba(245,158,11,0.28)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="h-4 w-4 shrink-0" />
-            <span>Dodaj</span>
-          </button>
+            {createMenuOpen && (
+              <div className="studio-sheet animate-studio-pop fixed top-[54px] right-2.5 sm:right-4 z-50 w-[268px] rounded-2xl p-1.5 text-zinc-100">
+                <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">
+                  Dodaj do sceny 3D
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      setAddPartOpen(true);
+                    }}
+                    className="flex min-h-[40px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-4 w-4 text-amber-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium leading-tight">Element, płyta lub AGD</div>
+                      <div className="text-[11px] text-zinc-400 leading-tight mt-0.5">
+                        Formatki, kantówki, blaty, piekarniki
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      setEditingCabinetGroupId(null);
+                      setCabinetBuilderOpen(true);
+                    }}
+                    className="flex min-h-[40px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <LayoutPanelTop className="h-4 w-4 text-amber-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium leading-tight">Kreator szafki i szuflad</div>
+                      <div className="text-[11px] text-zinc-400 leading-tight mt-0.5">
+                        Parametryczne szafki kuchenne, szafy, komody
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      setTimberModalOpen(true);
+                    }}
+                    className="flex min-h-[40px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <Hammer className="h-4 w-4 text-amber-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium leading-tight">Konstrukcja drewniana / Dach</div>
+                      <div className="text-[11px] text-zinc-400 leading-tight mt-0.5">
+                        Wiata, altana, buda, więźba, łaty i pokrycie
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      setSketchEditingPart(null);
+                      setSketchOpen(true);
+                    }}
+                    className="flex min-h-[40px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <PenTool className="h-4 w-4 text-zinc-300 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium leading-tight">Własny kształt / szkic 2D</div>
+                      <div className="text-[11px] text-zinc-400 leading-tight mt-0.5">
+                        Łuki, skosy i niestandardowe formatki CNC
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="my-1 border-t border-white/[0.08]" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      setRoomModalOpen(true);
+                    }}
+                    className="flex min-h-[38px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-xs text-zinc-200 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <Home className="h-4 w-4 text-sky-400 shrink-0" />
+                    <span className="font-medium">Pomieszczenie i ściany 2D</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </header>
       )}
 
-      {/* Architectural Frosted Light Project HUD + Actionable Carpentry Warnings */}
+      {/* Adaptive Architectural Project HUD (light glass on light themes, dark frosted on Workshop Dark) + Unified Diagnostics Trigger */}
       {!presentationMode && viewMode === '3d' && (
-      <div className="pointer-events-none fixed top-[58px] md:top-[62px] left-3 md:left-[70px] z-20 flex flex-col gap-1.5">
+      <div className="pointer-events-none fixed top-[58px] md:top-[62px] left-2.5 sm:left-3 md:left-[70px] z-20 flex flex-col gap-1.5">
         <button
           type="button"
           onClick={() => setLeftDrawerMode((m) => (m === 'projects' ? null : 'projects'))}
-          className="studio-hud-light pointer-events-auto group flex flex-col items-start rounded-2xl px-3 py-1.5 text-left hover:bg-white/95 transition-colors cursor-pointer max-w-[235px] sm:max-w-md"
+          className={`pointer-events-auto group flex flex-col items-start rounded-2xl px-2.5 sm:px-3 py-1.5 text-left transition-colors cursor-pointer max-w-[190px] sm:max-w-md ${
+            sceneTheme === 'workshop_dark'
+              ? 'studio-glass hover:bg-[#1a1e26]/95'
+              : 'studio-hud-light hover:bg-white/95'
+          }`}
           title="Kliknij, aby zarządzać projektami lub zmienić nazwę"
         >
-          <span className="text-xs font-semibold text-zinc-900 group-hover:text-amber-700 truncate w-full transition-colors">
+          <span
+            className={`text-xs font-semibold truncate w-full transition-colors ${
+              sceneTheme === 'workshop_dark'
+                ? 'text-zinc-100 group-hover:text-amber-300'
+                : 'text-zinc-900 group-hover:text-amber-700'
+            }`}
+          >
             {project.name}
           </span>
           {project.parts.length === 0 ? (
-            <div className="flex items-center gap-1.5 text-[11px] text-zinc-600 font-mono-num">
+            <div
+              className={`flex items-center gap-1.5 text-[11px] font-mono-num ${
+                sceneTheme === 'workshop_dark' ? 'text-zinc-300' : 'text-zinc-600'
+              }`}
+            >
               {project.room?.enabled ? (
                 <>
-                  <span>
+                  <span className="truncate">
                     Pokój {project.room.widthMm} × {project.room.depthMm} × {project.room.heightMm} mm
                   </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-sans">pusto</span>
+                  <span className="hidden sm:inline" aria-hidden="true">·</span>
+                  <span className="hidden sm:inline font-sans">pusto</span>
                 </>
               ) : (
-                <span className="font-sans">Pusta scena · dodaj pokój lub mebel</span>
+                <span className="font-sans truncate">Pusta scena</span>
               )}
             </div>
           ) : (
-            <div className="flex items-center gap-1.5 text-[11px] text-zinc-600 font-mono-num">
+            <div
+              className={`flex items-center gap-1.5 text-[11px] font-mono-num ${
+                sceneTheme === 'workshop_dark' ? 'text-zinc-300' : 'text-zinc-600'
+              }`}
+            >
               <span>
                 {overallDims.width} × {overallDims.height} × {overallDims.depth} mm
               </span>
@@ -5304,50 +5568,37 @@ export default function App() {
               <span className="font-sans">{project.parts.length} elem.</span>
               {project.fasteners.length > 0 && (
                 <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-sans">{project.fasteners.length} wkręt.</span>
+                  <span className="hidden sm:inline" aria-hidden="true">·</span>
+                  <span className="hidden sm:inline font-sans">{project.fasteners.length} wkręt.</span>
                 </>
               )}
             </div>
           )}
         </button>
 
-        {(collisionReport.pairs.length > 0 ||
-          faultyFastenerCount > 0 ||
-          criticalSagCount > 0 ||
-          criticalTimberCount > 0 ||
-          roomIssues.length > 0 ||
-          doorSwingCollisions.length > 0 ||
-          drawerPulloutCollisions.length > 0 ||
-          countertopBridgeIssues.length > 0) && (
+        {totalDiagnosticsCount > 0 && (
           <button
             type="button"
-            onClick={() =>
-              roomIssues.length > 0 ||
-              doorSwingCollisions.length > 0 ||
-              drawerPulloutCollisions.length > 0
-                ? setRoomModalOpen(true)
-                : collisionReport.pairs.length > 0
-                  ? setLeftDrawerMode('parts')
-                  : setCutListOpen(true)
-            }
-            className="pointer-events-auto inline-flex w-fit items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-950/92 backdrop-blur-md px-3 py-1.5 text-[11px] font-medium text-red-100 shadow-lg hover:bg-red-900 transition-colors cursor-pointer"
+            onClick={() => setDiagnosticsOpen(true)}
+            title="Otwórz Centrum Diagnostyki Projektu (kolizje, statyka Eurokod 5, wkręty i pokój)"
+            className="pointer-events-auto inline-flex w-fit items-center gap-1.5 rounded-xl border border-red-500/45 bg-red-950/92 backdrop-blur-md px-2.5 sm:px-3 py-1.5 text-[11px] font-medium text-red-100 shadow-lg hover:bg-red-900 transition-colors cursor-pointer max-w-[260px] sm:max-w-lg"
           >
             <AlertTriangle className="h-3.5 w-3.5 text-red-400 shrink-0" />
-            <span>
+            <span className="truncate">
               {[
                 collisionReport.pairs.length > 0 ? `${collisionReport.pairs.length} kolizji` : null,
                 faultyFastenerCount > 0 ? `${faultyFastenerCount} wkręt.` : null,
                 criticalSagCount > 0 ? `${criticalSagCount} ugięcie półki` : null,
                 criticalTimberCount > 0 ? `${criticalTimberCount} Eurokod 5` : null,
                 roomIssues.length > 0 ? `${roomIssues.length} wnęka/skos` : null,
-                doorSwingCollisions.length > 0 ? `${doorSwingCollisions.length} otwieranie frontu` : null,
-                drawerPulloutCollisions.length > 0 ? `${drawerPulloutCollisions.length} wysuw szuflady` : null,
+                doorSwingCollisions.length > 0 ? `${doorSwingCollisions.length} front` : null,
+                drawerPulloutCollisions.length > 0 ? `${drawerPulloutCollisions.length} szuflada` : null,
                 countertopBridgeIssues.length > 0 ? `${countertopBridgeIssues.length} mostek blatu` : null,
               ]
                 .filter(Boolean)
                 .join(' · ')}
             </span>
+            <ChevronRight className="h-3.5 w-3.5 text-red-300/80 shrink-0" />
           </button>
         )}
       </div>
@@ -5531,7 +5782,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle Frosted Toast Notification */}
+      {/* Subtle Frosted Toast Notification — anchored above bottom dock so it never collides with top-center mode banners */}
       {toastMsg &&
         !fitPickState &&
         !p2pMoveState &&
@@ -5540,7 +5791,11 @@ export default function App() {
         regionState.phase !== 'pick_b' &&
         regionState.phase !== 'pick_poly' &&
         regionState.phase !== 'pick_part' && (
-        <div className="studio-glass animate-studio-pop pointer-events-none fixed top-[62px] left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-zinc-100 whitespace-nowrap max-w-[calc(100vw-24px)] truncate">
+        <div
+          role="status"
+          aria-live="polite"
+          className="studio-sheet animate-studio-pop pointer-events-none fixed bottom-[82px] md:bottom-[76px] left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-zinc-100 whitespace-nowrap max-w-[calc(100vw-24px)] truncate"
+        >
           {toastMsg}
         </div>
       )}
@@ -6032,7 +6287,7 @@ export default function App() {
         !leftDrawerMode &&
         tool === 'select' &&
         !selectedFastenerId && (
-        <div className="studio-glass animate-studio-pop fixed bottom-[76px] md:bottom-[104px] left-1/2 z-20 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1.5 rounded-2xl p-1.5 max-w-[calc(100vw-20px)]">
+        <div className="studio-sheet animate-studio-pop fixed bottom-[84px] md:bottom-[96px] left-1/2 z-20 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1.5 rounded-2xl p-1.5 max-w-[calc(100vw-20px)]">
           <button
             type="button"
             onClick={() => {
@@ -6040,27 +6295,35 @@ export default function App() {
               setEditingTemplate(null);
               setCabinetBuilderOpen(true);
             }}
-            className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap cursor-pointer"
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap cursor-pointer"
           >
-            <LayoutPanelTop className="h-3.5 w-3.5" />
+            <LayoutPanelTop className="h-3.5 w-3.5 shrink-0" />
             <span>Kreator szafki</span>
           </button>
           <button
             type="button"
-            onClick={() => setAddPartOpen(true)}
-            className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.05] px-3 text-xs font-medium text-zinc-100 hover:bg-white/[0.1] transition-colors whitespace-nowrap cursor-pointer"
+            onClick={() => setTimberModalOpen(true)}
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.05] px-3 text-xs font-medium text-zinc-100 hover:bg-white/[0.1] transition-colors whitespace-nowrap cursor-pointer"
           >
-            <Plus className="h-3.5 w-3.5 text-amber-400" />
-            <span>Płyty i urządzenia</span>
+            <Hammer className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+            <span>Konstrukcja / Dach</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAddPartOpen(true)}
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.05] px-3 text-xs font-medium text-zinc-100 hover:bg-white/[0.1] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+            <span>Płyty i AGD</span>
           </button>
           {!project.room?.enabled && (
             <button
               type="button"
               onClick={() => setRoomModalOpen(true)}
-              className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.05] px-3 text-xs font-medium text-zinc-100 hover:bg-white/[0.1] transition-colors whitespace-nowrap cursor-pointer"
+              className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.05] px-3 text-xs font-medium text-zinc-100 hover:bg-white/[0.1] transition-colors whitespace-nowrap cursor-pointer"
             >
-              <Home className="h-3.5 w-3.5 text-zinc-300" />
-              <span>Rysuj pokój 2D</span>
+              <Home className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+              <span>Pokój 2D</span>
             </button>
           )}
         </div>
@@ -6526,6 +6789,8 @@ export default function App() {
         onAutoFasteners={() => handleAutoFasteners()}
         canUndo={historyPast.length > 0}
         canRedo={historyFuture.length > 0}
+        undoLabel={undoActionLabel}
+        redoLabel={redoActionLabel}
         onUndo={handleUndo}
         onRedo={handleRedo}
         selectedPartName={selectedPart?.name ?? null}
@@ -6941,6 +7206,11 @@ export default function App() {
           setEditingCabinetGroupId(null);
           setCabinetBuilderOpen(true);
         }}
+        onStartTimber={() => {
+          ensureCleanProjectForStart('Konstrukcja drewniana');
+          setStartModalOpen(false);
+          setTimberModalOpen(true);
+        }}
         onStartSketch={() => {
           ensureCleanProjectForStart('Projekt ze szkicu');
           setStartModalOpen(false);
@@ -7029,6 +7299,10 @@ export default function App() {
           setEditingCabinetGroupId(null);
           setCabinetBuilderOpen(true);
         }}
+        onOpenTimberBuilder={() => setTimberModalOpen(true)}
+        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+        diagnosticsCount={totalDiagnosticsCount}
+        onEnableExpertMode={() => handleChangeUiMode('expert')}
         onOpenAddPart={() => setAddPartOpen(true)}
         onOpenSketch2D={() => {
           setSketchEditingPart(null);
@@ -7077,6 +7351,33 @@ export default function App() {
         selectedPartIds={selectedPartIds}
         onClose={() => setTimberModalOpen(false)}
         onInsertStructure={handleInsertTimberStructure}
+      />
+
+      <DiagnosticsModal
+        open={diagnosticsOpen}
+        onClose={() => setDiagnosticsOpen(false)}
+        parts={project.parts}
+        fasteners={project.fasteners}
+        collisionReport={collisionReport}
+        fastenerAuditMap={fastenerAuditMap}
+        shelfDeflectionMap={shelfDeflectionMap}
+        timberDeflectionMap={timberDeflectionMap}
+        roomIssues={roomIssues}
+        doorSwingCollisions={doorSwingCollisions}
+        drawerPulloutCollisions={drawerPulloutCollisions}
+        countertopBridgeIssues={countertopBridgeIssues}
+        onFocusPart={(partId, secondaryPartId) => {
+          const p = project.parts.find((x) => x.id === partId);
+          if (p?.groupId) setActiveGroupEditId(p.groupId);
+          setSelectedPartId(partId);
+          setSelectedPartIds(
+            secondaryPartId ? [partId, secondaryPartId] : [partId]
+          );
+          setSelectedFastenerId(null);
+          viewportRef.current?.focusPart(partId);
+        }}
+        onOpenRoom={() => setRoomModalOpen(true)}
+        onOpenCutList={() => setCutListOpen(true)}
       />
 
       {clientSharePayload && (

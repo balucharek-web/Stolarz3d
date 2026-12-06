@@ -1,0 +1,465 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Crosshair,
+  Home,
+  Layers,
+  Ruler,
+  Scissors,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type { Fastener, FurniturePart } from '../types/furniture';
+import type {
+  CollisionReport,
+  CountertopBridgeIssue,
+  DoorSwingCollision,
+  DrawerPulloutCollision,
+  FastenerAudit,
+  RoomClearanceIssue,
+  ShelfDeflectionAudit,
+  TimberDeflectionAudit,
+} from '../engine/carpentry';
+
+type DiagnosticCategory = 'all' | 'collision' | 'statics' | 'fastener' | 'room';
+
+interface UnifiedDiagnosticItem {
+  id: string;
+  category: Exclude<DiagnosticCategory, 'all'>;
+  severity: 'critical' | 'warning';
+  title: string;
+  detail: string;
+  partId?: string;
+  secondaryPartId?: string;
+  actionKind?: 'focus_part' | 'open_room' | 'open_cutlist';
+}
+
+interface DiagnosticsModalProps {
+  open: boolean;
+  onClose: () => void;
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  collisionReport: CollisionReport;
+  fastenerAuditMap: Map<string, FastenerAudit>;
+  shelfDeflectionMap: Map<string, ShelfDeflectionAudit>;
+  timberDeflectionMap: Map<string, TimberDeflectionAudit>;
+  roomIssues: RoomClearanceIssue[];
+  doorSwingCollisions: DoorSwingCollision[];
+  drawerPulloutCollisions: DrawerPulloutCollision[];
+  countertopBridgeIssues: CountertopBridgeIssue[];
+  onFocusPart: (partId: string, secondaryPartId?: string) => void;
+  onOpenRoom: () => void;
+  onOpenCutList: () => void;
+}
+
+const CATEGORY_TABS: Array<{ id: DiagnosticCategory; label: string }> = [
+  { id: 'all', label: 'Wszystkie' },
+  { id: 'collision', label: 'Kolizje' },
+  { id: 'statics', label: 'Statyka i blaty' },
+  { id: 'fastener', label: 'Wkręty' },
+  { id: 'room', label: 'Pokój i fronty' },
+];
+
+export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
+  open,
+  onClose,
+  parts,
+  fasteners,
+  collisionReport,
+  fastenerAuditMap,
+  shelfDeflectionMap,
+  timberDeflectionMap,
+  roomIssues,
+  doorSwingCollisions,
+  drawerPulloutCollisions,
+  countertopBridgeIssues,
+  onFocusPart,
+  onOpenRoom,
+  onOpenCutList,
+}) => {
+  const [filter, setFilter] = useState<DiagnosticCategory>('all');
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const items = useMemo<UnifiedDiagnosticItem[]>(() => {
+    const list: UnifiedDiagnosticItem[] = [];
+    const partById = new Map(parts.map((p) => [p.id, p]));
+    const fastenerById = new Map(fasteners.map((f) => [f.id, f]));
+
+    // 1. Part-to-part geometric collisions
+    for (const pair of collisionReport.pairs) {
+      list.push({
+        id: `col-${pair.aId}-${pair.bId}`,
+        category: 'collision',
+        severity: pair.overlapMm >= 5 ? 'critical' : 'warning',
+        title: `Kolizja: ${pair.aName} ↔ ${pair.bName}`,
+        detail: `Elementy przenikają się o ${Math.round(pair.overlapMm)} mm. Przesuń lub skróć jeden z nich (użyj Magnesu albo „Dopasuj do...”).`,
+        partId: pair.aId,
+        secondaryPartId: pair.bId,
+        actionKind: 'focus_part',
+      });
+    }
+
+    // 2. Eurocode 5 timber statics (deflection, ULS bending/shear, buckling, roof thrust)
+    timberDeflectionMap.forEach((audit) => {
+      if (audit.status === 'ok' && !audit.thrustWarning) return;
+      list.push({
+        id: `timber-${audit.partId}`,
+        category: 'statics',
+        severity: audit.status === 'critical' ? 'critical' : 'warning',
+        title: `Eurokod 5: ${audit.partName}`,
+        detail: audit.thrustWarning || audit.recommendation,
+        partId: audit.partId,
+        actionKind: 'focus_part',
+      });
+    });
+
+    // 3. Shelf sag / deflection
+    shelfDeflectionMap.forEach((audit) => {
+      if (audit.status === 'ok') return;
+      list.push({
+        id: `shelf-${audit.partId}`,
+        category: 'statics',
+        severity: audit.status === 'critical' ? 'critical' : 'warning',
+        title: `Ugięcie półki: ${audit.partName} (${audit.deflectionMm.toFixed(1)} mm)`,
+        detail: audit.recommendation,
+        partId: audit.partId,
+        actionKind: 'focus_part',
+      });
+    });
+
+    // 4. Countertop cutout narrow bridges
+    for (const issue of countertopBridgeIssues) {
+      if (issue.status === 'ok') continue;
+      list.push({
+        id: `bridge-${issue.partId}-${issue.cutoutId}`,
+        category: 'statics',
+        severity: issue.status === 'critical' ? 'critical' : 'warning',
+        title: `Mostek blatu: ${issue.partName} (${issue.cutoutLabel})`,
+        detail: issue.message,
+        partId: issue.partId,
+        actionKind: 'focus_part',
+      });
+    }
+
+    // 5. Fastener physics errors (through / air)
+    fastenerAuditMap.forEach((audit) => {
+      if (audit.status === 'ok') return;
+      const f = fastenerById.get(audit.fastenerId);
+      const host = f ? partById.get(f.partId) : undefined;
+      list.push({
+        id: `fast-${audit.fastenerId}`,
+        category: 'fastener',
+        severity: audit.status === 'through' ? 'critical' : 'warning',
+        title:
+          audit.status === 'through'
+            ? `Wkręt przebija na wylot${host ? `: ${host.name}` : ''}`
+            : `Wkręt trafia w powietrze${host ? `: ${host.name}` : ''}`,
+        detail: audit.reason,
+        partId: host?.id,
+        actionKind: host ? 'focus_part' : 'open_cutlist',
+      });
+    });
+
+    // 6. Room walls / ceiling / attic slope / obstacle clearance issues
+    for (const issue of roomIssues) {
+      list.push({
+        id: `room-${issue.partId}-${issue.kind}`,
+        category: 'room',
+        severity: 'critical',
+        title: `Kolizja z pomieszczeniem: ${issue.partName}`,
+        detail: issue.message,
+        partId: issue.partId,
+        actionKind: 'focus_part',
+      });
+    }
+
+    // 7. Dynamic door swing collisions
+    for (const col of doorSwingCollisions) {
+      list.push({
+        id: `door-${col.doorId}-${col.hitLabel}`,
+        category: 'room',
+        severity: col.hitAngleDeg < 75 ? 'critical' : 'warning',
+        title: `Otwieranie frontu (${col.hitAngleDeg}°): ${col.doorName}`,
+        detail: `${col.hitLabel} — ${col.recommendation}`,
+        partId: col.doorId,
+        actionKind: 'focus_part',
+      });
+    }
+
+    // 8. Drawer pullout collisions
+    for (const col of drawerPulloutCollisions) {
+      list.push({
+        id: `drawer-${col.drawerId}-${col.hitLabel}`,
+        category: 'room',
+        severity: 'critical',
+        title: `Wysuw szuflady (${Math.round(col.hitDistanceMm)}/${Math.round(col.pulloutMm)} mm): ${col.drawerName}`,
+        detail: `${col.hitLabel} — ${col.recommendation}`,
+        partId: col.drawerId,
+        actionKind: 'focus_part',
+      });
+    }
+
+    // Sort critical first
+    list.sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === 'critical' ? -1 : 1;
+      return 0;
+    });
+    return list;
+  }, [
+    parts,
+    fasteners,
+    collisionReport,
+    fastenerAuditMap,
+    shelfDeflectionMap,
+    timberDeflectionMap,
+    roomIssues,
+    doorSwingCollisions,
+    drawerPulloutCollisions,
+    countertopBridgeIssues,
+  ]);
+
+  const countsByCategory = useMemo(() => {
+    const counts: Record<DiagnosticCategory, number> = {
+      all: items.length,
+      collision: 0,
+      statics: 0,
+      fastener: 0,
+      room: 0,
+    };
+    for (const item of items) {
+      counts[item.category] += 1;
+    }
+    return counts;
+  }, [items]);
+
+  const visibleItems = useMemo(
+    () => (filter === 'all' ? items : items.filter((i) => i.category === filter)),
+    [items, filter]
+  );
+
+  const criticalCount = items.filter((i) => i.severity === 'critical').length;
+  const warningCount = items.length - criticalCount;
+
+  if (!open) return null;
+
+  const getCategoryIcon = (cat: UnifiedDiagnosticItem['category']) => {
+    switch (cat) {
+      case 'collision':
+        return Layers;
+      case 'statics':
+        return Ruler;
+      case 'fastener':
+        return Wrench;
+      case 'room':
+        return Home;
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[3px] p-3 sm:p-5"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Diagnostyka konstrukcyjna projektu"
+    >
+      <div className="studio-sheet animate-studio-pop flex w-full max-w-2xl max-h-[85dvh] flex-col overflow-hidden rounded-2xl text-zinc-100">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-white/[0.08] px-5 py-4 shrink-0">
+          <div className="min-w-0">
+            <h2 className="text-base font-semibold text-white tracking-tight">
+              Diagnostyka i problemy projektu
+            </h2>
+            <p className="mt-0.5 text-xs text-zinc-400 font-mono-num">
+              {items.length === 0 ? (
+                <span className="font-sans text-emerald-300">
+                  Brak wykrytych kolizji i błędów statyki
+                </span>
+              ) : (
+                <>
+                  {criticalCount > 0 && (
+                    <span className="text-red-300 font-sans font-medium">
+                      {criticalCount} krytycznych
+                    </span>
+                  )}
+                  {criticalCount > 0 && warningCount > 0 && (
+                    <span aria-hidden="true"> · </span>
+                  )}
+                  {warningCount > 0 && (
+                    <span className="text-amber-300 font-sans font-medium">
+                      {warningCount} ostrzeżeń
+                    </span>
+                  )}
+                  <span aria-hidden="true"> · </span>
+                  <span className="font-sans">kliknij pozycję, aby zbliżyć w 3D</span>
+                </>
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer shrink-0"
+            aria-label="Zamknij diagnostykę"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Category Filter Tabs */}
+        {items.length > 0 && (
+          <div className="flex items-center gap-1 overflow-x-auto cad-scroll border-b border-white/[0.08] bg-white/[0.02] px-4 py-2 shrink-0">
+            {CATEGORY_TABS.map((tab) => {
+              const count = countsByCategory[tab.id];
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilter(tab.id)}
+                  className={`flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-300 hover:bg-white/[0.07] hover:text-white'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={`font-mono-num text-[11px] ${
+                      active ? 'text-zinc-900' : 'text-zinc-400'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Diagnostic List */}
+        <div className="cad-scroll flex-1 overflow-y-auto divide-y divide-white/[0.07] px-5">
+          {visibleItems.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-12 text-center">
+              <CheckCircle2 className="h-10 w-10 text-emerald-400 mb-3" />
+              <div className="text-sm font-semibold text-white">
+                {items.length === 0
+                  ? 'Wszystkie kontrole zaliczone'
+                  : 'Brak problemów w tej kategorii'}
+              </div>
+              <p className="mt-1 max-w-md text-xs text-zinc-400 leading-relaxed">
+                {items.length === 0
+                  ? 'Nie wykryto przenikania płyt, błędnych wkrętów, przekroczeń Eurokod 5 ani kolizji z pomieszczeniem.'
+                  : 'Wybierz zakładkę „Wszystkie”, aby zobaczyć pozostałe uwagi projektu.'}
+              </p>
+            </div>
+          ) : (
+            visibleItems.map((item) => {
+              const Icon = getCategoryIcon(item.category);
+              const isCritical = item.severity === 'critical';
+              return (
+                <div
+                  key={item.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3.5"
+                >
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div
+                      className={`mt-0.5 flex h-8 w-8 items-center justify-center rounded-lg shrink-0 ${
+                        isCritical
+                          ? 'bg-red-500/15 text-red-400'
+                          : 'bg-amber-500/15 text-amber-300'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs sm:text-[13px] font-semibold text-white">
+                          {item.title}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                            isCritical ? 'text-red-300' : 'text-amber-300'
+                          }`}
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0" />
+                          <span>{isCritical ? 'Krytyczne' : 'Ostrzeżenie'}</span>
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-zinc-400 leading-relaxed">
+                        {item.detail}
+                      </p>
+                    </div>
+                  </div>
+
+                  {item.partId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onFocusPart(item.partId!, item.secondaryPartId);
+                        onClose();
+                      }}
+                      className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3.5 text-xs font-medium text-zinc-100 hover:border-amber-400/50 hover:bg-amber-500/15 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Crosshair className="h-3.5 w-3.5 text-amber-400" />
+                      <span>Pokaż w 3D</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Footer Quick Shortcuts */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-black/25 px-5 py-3 shrink-0">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenRoom();
+              }}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-medium text-zinc-200 hover:bg-white/[0.09] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Home className="h-3.5 w-3.5 text-sky-400" />
+              <span>Konfigurator pokoju</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenCutList();
+              }}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-medium text-zinc-200 hover:bg-white/[0.09] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Scissors className="h-3.5 w-3.5 text-amber-400" />
+              <span>Rozkrój i raporty</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[38px] rounded-xl bg-amber-500 px-4 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            Zamknij
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlignCenterHorizontal,
   AlignEndHorizontal,
@@ -118,6 +118,8 @@ interface BottomDockProps {
   onAutoFasteners: () => void;
   canUndo: boolean;
   canRedo: boolean;
+  undoLabel?: string | null;
+  redoLabel?: string | null;
   onUndo: () => void;
   onRedo: () => void;
   selectedPartName: string | null;
@@ -255,6 +257,8 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onAutoFasteners,
   canUndo,
   canRedo,
+  undoLabel = null,
+  redoLabel = null,
   onUndo,
   onRedo,
   selectedPartName,
@@ -323,7 +327,35 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
   const [fillPickerOpen, setFillPickerOpen] = useState(false);
   const [fitPickerOpen, setFitPickerOpen] = useState(false);
-  const [dockMenu, setDockMenu] = useState<'none' | 'view' | 'scene'>('none');
+  const [dockMenu, setDockMenu] = useState<'none' | 'view' | 'scene' | 'fit'>('none');
+  const desktopDockRef = useRef<HTMLDivElement | null>(null);
+
+  // Close floating popovers on Escape or clicking outside (without blocking 3D orbit drags!)
+  useEffect(() => {
+    if (dockMenu === 'none' && !fillPickerOpen && !fitPickerOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (desktopDockRef.current && target && desktopDockRef.current.contains(target)) {
+        return;
+      }
+      setDockMenu('none');
+      setFillPickerOpen(false);
+      setFitPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDockMenu('none');
+        setFillPickerOpen(false);
+        setFitPickerOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [dockMenu, fillPickerOpen, fitPickerOpen]);
 
   const isExpert = uiMode === 'expert';
   const hasActiveViewEffect =
@@ -410,16 +442,16 @@ export const BottomDock: React.FC<BottomDockProps> = ({
             type="button"
             onClick={onToggleMultiSelectMode}
             aria-label="Zaznacz wiele elementów (Shift + klik)"
-            className={`group relative flex h-10 w-10 flex-col items-center justify-center rounded-xl transition-all cursor-pointer ${
+            className={`group relative flex h-11 w-11 flex-col items-center justify-center rounded-xl transition-all cursor-pointer ${
               multiSelectMode
                 ? 'bg-sky-500 text-zinc-950 shadow-[0_2px_12px_rgba(14,165,233,0.4)]'
                 : 'text-zinc-300 hover:bg-white/[0.08] hover:text-white'
             }`}
           >
             <CheckSquare className="h-4 w-4" />
-            <span className="text-[8px] font-semibold leading-none mt-0.5">Wiele</span>
+            <span className="text-[10px] font-medium leading-none mt-0.5">Wiele</span>
             {selectedCount > 1 && (
-              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-zinc-950 font-mono-num shadow">
+              <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-zinc-950 font-mono-num shadow">
                 {selectedCount}
               </span>
             )}
@@ -428,7 +460,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               className="pointer-events-none absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 -translate-x-1 opacity-0 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-150 flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#101216]/95 px-2.5 py-1 text-[11px] font-medium text-zinc-100 shadow-xl whitespace-nowrap"
             >
               <span>Zaznacz wiele (łącz elementy)</span>
-              <kbd className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-400">
+              <kbd className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-300">
                 Shift+Klik
               </kbd>
             </span>
@@ -444,9 +476,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               type="button"
               onClick={onToggleSelectionScope}
               aria-label="Przełącz tryb zaznaczania szafka lub pojedyncza płyta"
-              className={`group relative flex h-10 w-10 flex-col items-center justify-center rounded-xl transition-all cursor-pointer ${
+              className={`group relative flex h-11 w-11 flex-col items-center justify-center rounded-xl transition-all cursor-pointer ${
                 selectionScope === 'group'
-                  ? 'bg-sky-500/15 text-sky-300 border border-sky-400/30'
+                  ? 'bg-sky-500/15 text-sky-200 border border-sky-400/30'
                   : 'text-zinc-300 hover:bg-white/[0.08] hover:text-white'
               }`}
             >
@@ -455,7 +487,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               ) : (
                 <Square className="h-4 w-4" />
               )}
-              <span className="text-[8px] font-semibold leading-none mt-0.5">
+              <span className="text-[10px] font-medium leading-none mt-0.5">
                 {selectionScope === 'group' ? 'Moduł' : 'Płyta'}
               </span>
               <span
@@ -472,21 +504,21 @@ export const BottomDock: React.FC<BottomDockProps> = ({
 
         <div className="my-1 h-px w-6 bg-white/[0.08]" />
 
-        {/* Undo / Redo */}
+        {/* Undo / Redo with descriptive history tooltips */}
         <button
           type="button"
           onClick={onUndo}
           disabled={!canUndo}
-          aria-label="Cofnij"
-          className="group relative flex h-9 w-10 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          aria-label={undoLabel ? `Cofnij: ${undoLabel}` : 'Cofnij'}
+          className="group relative flex h-10 w-10 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           <Undo2 className="h-4 w-4" />
           <span
             role="tooltip"
             className="pointer-events-none absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 -translate-x-1 opacity-0 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-150 flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#101216]/95 px-2.5 py-1 text-[11px] font-medium text-zinc-100 shadow-xl whitespace-nowrap"
           >
-            <span>Cofnij</span>
-            <kbd className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-400">
+            <span>{undoLabel ? `Cofnij: ${undoLabel}` : 'Cofnij'}</span>
+            <kbd className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-300">
               Ctrl+Z
             </kbd>
           </span>
@@ -495,16 +527,16 @@ export const BottomDock: React.FC<BottomDockProps> = ({
           type="button"
           onClick={onRedo}
           disabled={!canRedo}
-          aria-label="Ponów"
-          className="group relative flex h-9 w-10 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          aria-label={redoLabel ? `Ponów: ${redoLabel}` : 'Ponów'}
+          className="group relative flex h-10 w-10 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           <Redo2 className="h-4 w-4" />
           <span
             role="tooltip"
             className="pointer-events-none absolute left-[calc(100%+10px)] top-1/2 -translate-y-1/2 -translate-x-1 opacity-0 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-150 flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#101216]/95 px-2.5 py-1 text-[11px] font-medium text-zinc-100 shadow-xl whitespace-nowrap"
           >
-            <span>Ponów</span>
-            <kbd className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-400">
+            <span>{redoLabel ? `Ponów: ${redoLabel}` : 'Ponów'}</span>
+            <kbd className="rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-300">
               Ctrl+Y
             </kbd>
           </span>
@@ -889,10 +921,10 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           onClick={onCutWallArchOpening}
                           aria-label="Wytnij wejście łukowe w płycie"
                           title="Wytnij lub dopasuj wejście łukowe w tej płycie dokładnie do kantówek przy wejściu, łuku i podwaliny"
-                          className="flex h-9 items-center gap-1 rounded-xl bg-sky-400 px-2.5 text-[11px] font-semibold text-zinc-950 active:bg-sky-300 whitespace-nowrap"
+                          className="flex min-h-[42px] items-center gap-1 rounded-xl bg-sky-400 px-3 text-xs font-semibold text-zinc-950 active:bg-sky-300 whitespace-nowrap"
                         >
                           <Scissors className="h-3.5 w-3.5" />
-                          <span>Wytnij wejście</span>
+                          <span>Wytnij</span>
                         </button>
                       )}
                       {canFitToSpace && (onFitToSpace || onStartFitTargetPick) && (
@@ -901,13 +933,13 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           onClick={() => setFitPickerOpen((o) => !o)}
                           aria-label="Dopasuj do ściany lub luki"
                           title="Dopasuj element jako okładzinę, wypełnij lukę lub wskaż cel w 3D"
-                          className={`flex h-9 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold whitespace-nowrap ${
+                          className={`flex min-h-[42px] items-center gap-1 rounded-xl border px-3 text-xs font-semibold whitespace-nowrap ${
                             fitPickerOpen
-                              ? 'border-emerald-300 bg-emerald-500 text-zinc-950'
-                              : 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 active:bg-emerald-500 active:text-zinc-950'
+                              ? 'border-amber-400 bg-amber-500 text-zinc-950'
+                              : 'border-white/[0.12] bg-white/[0.06] text-zinc-100 active:bg-white/[0.14]'
                           }`}
                         >
-                          <Sparkles className="h-3.5 w-3.5" />
+                          <Sparkles className="h-3.5 w-3.5 text-amber-400" />
                           <span>Dopasuj</span>
                         </button>
                       )}
@@ -916,7 +948,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           type="button"
                           onClick={() => setFillPickerOpen((o) => !o)}
                           aria-label="Wypełnij środek ramy"
-                          className="flex h-9 items-center gap-1 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-2.5 text-[11px] font-semibold text-emerald-200 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap"
+                          className="flex min-h-[42px] items-center gap-1 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-3 text-xs font-semibold text-emerald-200 active:bg-emerald-500 active:text-zinc-950 whitespace-nowrap"
                         >
                           <Sparkles className="h-3.5 w-3.5" />
                           <span>Wypełnij</span>
@@ -928,9 +960,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           onClick={onUngroupSelected}
                           aria-label="Rozgrupuj"
                           title="Rozgrupuj"
-                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
+                          className="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
                         >
-                          <Ungroup className="h-3.5 w-3.5" />
+                          <Ungroup className="h-4 w-4" />
                         </button>
                       )}
                       <button
@@ -938,7 +970,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         onClick={onToggleNudgePad}
                         aria-label="Pad precyzyjnego przesuwania"
                         title="Pad precyzji ±mm"
-                        className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-colors ${
+                        className={`flex h-[42px] w-[42px] items-center justify-center rounded-xl border transition-colors ${
                           nudgePadOpen
                             ? 'border-amber-400/60 bg-amber-500/20 text-amber-300'
                             : 'border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]'
@@ -951,9 +983,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           type="button"
                           onClick={onRotateSelected90}
                           aria-label="Obróć o 90 stopni"
-                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
+                          className="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
                         >
-                          <RotateCw className="h-3.5 w-3.5" />
+                          <RotateCw className="h-4 w-4" />
                         </button>
                       )}
                       {onDeleteSelected && (
@@ -961,9 +993,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           type="button"
                           onClick={onDeleteSelected}
                           aria-label="Usuń zaznaczone"
-                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-red-500/25 bg-red-500/10 text-red-300 active:bg-red-500/25"
+                          className="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-red-500/25 bg-red-500/10 text-red-300 active:bg-red-500/25"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-4 w-4" />
                         </button>
                       )}
                       {canEditParametricCabinet && onEditParametricCabinet && (
@@ -971,7 +1003,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           type="button"
                           onClick={onEditParametricCabinet}
                           aria-label="Edytuj szafkę w kreatorze"
-                          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.12] bg-white/[0.08] text-zinc-100 active:bg-white/[0.16]"
+                          className="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-white/[0.12] bg-white/[0.08] text-zinc-100 active:bg-white/[0.16]"
                         >
                           <LayoutPanelTop className="h-4 w-4 text-amber-400" />
                         </button>
@@ -979,7 +1011,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       <button
                         type="button"
                         onClick={onOpenInspector}
-                        className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-500 px-3 text-xs font-semibold text-zinc-950 active:bg-amber-400 whitespace-nowrap"
+                        className="flex min-h-[42px] items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-zinc-950 active:bg-amber-400 whitespace-nowrap"
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5" />
                         <span>Edytuj</span>
@@ -1693,19 +1725,11 @@ export const BottomDock: React.FC<BottomDockProps> = ({
         </nav>
       </div>
 
-      {/* Click-away backdrop for desktop dock popovers */}
-      {dockMenu !== 'none' && (
-        <div
-          className="hidden md:block fixed inset-0 z-20"
-          onClick={() => setDockMenu('none')}
-          aria-hidden="true"
-        />
-      )}
-
       {/* =====================================================================
           DESKTOP SLIM FLOATING GLASS VIEW & CONTEXT DOCK (>= md)
       ===================================================================== */}
       <div
+        ref={desktopDockRef}
         className="hidden md:block fixed bottom-0 left-1/2 z-30 w-[min(1140px,calc(100vw-116px))] pb-3 pointer-events-none transition-transform duration-200 ease-out"
         style={{
           transform: collapsed
@@ -2185,51 +2209,179 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         type="button"
                         onClick={onCutWallArchOpening}
                         title="Wytnij lub dopasuj wejście łukowe w tej płycie dokładnie do kantówek przy wejściu, łuku i podwaliny"
-                        className="flex h-7 items-center gap-1 rounded-lg bg-sky-400 px-2.5 text-xs font-semibold text-zinc-950 hover:bg-sky-300 whitespace-nowrap cursor-pointer transition-colors"
+                        className="flex h-8 items-center gap-1.5 rounded-lg border border-sky-400/45 bg-sky-500/18 px-2.5 text-xs font-medium text-sky-100 hover:bg-sky-500/28 whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        <Scissors className="h-3.5 w-3.5" />
+                        <Scissors className="h-3.5 w-3.5 text-sky-300" />
                         <span>Wytnij wejście</span>
                       </button>
                     )}
-                    {canFitToSpace && onStartFitTargetPick && (
+
+                    {/* Unified Fit, Alignment & Precision Popover — replaces 9 scattered icons */}
+                    <div className="relative">
                       <button
                         type="button"
-                        onClick={() => onStartFitTargetPick('surface_cover')}
-                        title="Kliknij dowolną ścianę, ramę lub element w 3D, aby dopasować tam zaznaczony obiekt"
-                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
+                        onClick={() => setDockMenu((m) => (m === 'fit' ? 'none' : 'fit'))}
+                        className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          dockMenu === 'fit' || nudgePadOpen || p2pMoveActive
+                            ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                            : 'border-white/[0.09] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1] hover:text-white'
+                        }`}
+                        title="Dopasowanie, okładzina, punkt-do-punktu, precyzja, odbicie i cięcie do dachu"
                       >
-                        <Crosshair className="h-3.5 w-3.5" />
-                        <span>Dopasuj do...</span>
+                        <Crosshair className="h-3.5 w-3.5 text-amber-400" />
+                        <span>Dopasuj i złącza</span>
+                        <ChevronUp
+                          className={`h-3 w-3 text-zinc-400 transition-transform ${
+                            dockMenu === 'fit' ? 'rotate-180 text-amber-300' : ''
+                          }`}
+                        />
                       </button>
-                    )}
-                    {canFitToSpace && onFitToAdjacentSurface && (
-                      <button
-                        type="button"
-                        onClick={onFitToAdjacentSurface}
-                        title="Dopasuj płytę jako okładzinę na zewnątrz sąsiedniej ściany / ramy"
-                        className="flex h-7 items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap cursor-pointer transition-colors"
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>Okładzina (zewn.)</span>
-                      </button>
-                    )}
-                    {canFitToSpace && onFitToSpace && (
-                      <button
-                        type="button"
-                        onClick={onFitToSpace}
-                        title="Wpasuj element do wewnętrznej luki między kantówkami lub w ramie"
-                        className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap cursor-pointer transition-colors"
-                      >
-                        <span>Wypełnij lukę</span>
-                      </button>
-                    )}
+
+                      {dockMenu === 'fit' && (
+                        <div className="studio-sheet animate-studio-pop absolute bottom-full right-0 mb-2.5 w-[264px] rounded-2xl p-2 text-zinc-100 z-40">
+                          <div className="mb-1.5 flex items-center justify-between border-b border-white/[0.08] px-2 pb-1.5">
+                            <span className="text-[11px] font-medium text-zinc-400">
+                              Dopasowanie i precyzja
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setDockMenu('none')}
+                              className="rounded-md p-0.5 text-zinc-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                              aria-label="Zamknij menu Dopasuj"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div className="space-y-0.5">
+                            {canFitToSpace && onStartFitTargetPick && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onStartFitTargetPick('surface_cover');
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                              >
+                                <Crosshair className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                <span>Dopasuj do ściany / ramy...</span>
+                              </button>
+                            )}
+                            {canFitToSpace && onFitToAdjacentSurface && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onFitToAdjacentSurface();
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                              >
+                                <Sparkles className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                <span>Okładzina (na zewnątrz ściany)</span>
+                              </button>
+                            )}
+                            {canFitToSpace && onFitToSpace && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onFitToSpace();
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                              >
+                                <Square className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                                <span>Wypełnij lukę między kantówkami</span>
+                              </button>
+                            )}
+                            {onStartP2PMove && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onStartP2PMove();
+                                }}
+                                className="flex w-full min-h-[36px] items-center justify-between gap-2 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                              >
+                                <span className="flex items-center gap-2.5">
+                                  <Crosshair className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                                  <span>Przesuń Punkt → Punkt (OSNAP)</span>
+                                </span>
+                                {p2pMoveActive && (
+                                  <span className="text-[10px] font-semibold text-sky-300">
+                                    Aktywne
+                                  </span>
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDockMenu('none');
+                                onToggleNudgePad();
+                              }}
+                              className="flex w-full min-h-[36px] items-center justify-between gap-2 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                            >
+                              <span className="flex items-center gap-2.5">
+                                <Gamepad2 className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                                <span>Pad precyzji (±1 / 10 / 50 mm)</span>
+                              </span>
+                              {nudgePadOpen && (
+                                <span className="text-[10px] font-semibold text-amber-300">
+                                  Włączony
+                                </span>
+                              )}
+                            </button>
+                            <div className="my-1 h-px bg-white/[0.07]" />
+                            {onMirrorSelectedGroup && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onMirrorSelectedGroup('x', true);
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                              >
+                                <FlipHorizontal2 className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                                <span>Odbij lustrzanie (kopia X)</span>
+                              </button>
+                            )}
+                            {onStartRoofTrimPick && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onStartRoofTrimPick();
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                              >
+                                <Scissors className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                                <span>Przytnij do połaci dachu</span>
+                              </button>
+                            )}
+                            {onDropSelectedToFloor && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onDropSelectedToFloor();
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-zinc-200 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                              >
+                                <ArrowDownToLine className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                                <span>Postaw na podłodze (Y = 0)</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     {canGroupSelected && (
                       <button
                         type="button"
                         onClick={onGroupSelected}
-                        className="flex h-7 items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 whitespace-nowrap cursor-pointer transition-colors"
+                        className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.11] whitespace-nowrap cursor-pointer transition-colors"
                       >
-                        <Group className="h-3.5 w-3.5" />
+                        <Group className="h-3.5 w-3.5 text-sky-400" />
                         <span>{addingToExistingGroup ? 'Dodaj do grupy' : 'Grupuj'}</span>
                       </button>
                     )}
@@ -2237,69 +2389,21 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       <button
                         type="button"
                         onClick={onUngroupSelected}
-                        className={ctxBtn}
+                        className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <Ungroup className="h-3.5 w-3.5 text-zinc-400" />
                         <span>Rozgrupuj</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={onToggleNudgePad}
-                      title="Otwórz pad precyzyjnego przesuwania (±1 / 10 / 50 mm)"
-                      className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                        nudgePadOpen
-                          ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
-                          : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1]'
-                      }`}
-                    >
-                      <Gamepad2 className="h-3.5 w-3.5" />
-                      <span className="hidden lg:inline">Precyzja</span>
-                    </button>
                     {onRotateSelected90 && (
                       <button
                         type="button"
                         onClick={onRotateSelected90}
                         title="Obróć o 90°"
-                        className={ctxBtn}
+                        className="flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <RotateCw className="h-3.5 w-3.5 text-zinc-400" />
                         <span>90°</span>
-                      </button>
-                    )}
-                    {onStartP2PMove && (
-                      <button
-                        type="button"
-                        onClick={onStartP2PMove}
-                        title="Przesuń precyzyjnie punkt-do-punktu (kliknij narożnik A na elemencie → narożnik B docelowy)"
-                        className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                          p2pMoveActive
-                            ? 'border-sky-400 bg-sky-500 text-zinc-950 font-semibold'
-                            : 'border-sky-400/35 bg-sky-500/12 text-sky-200 hover:bg-sky-500/25'
-                        }`}
-                      >
-                        <Crosshair className="h-3.5 w-3.5" />
-                        <span className="hidden lg:inline">Pkt→Pkt</span>
-                      </button>
-                    )}
-                    {onMirrorSelectedGroup && (
-                      <button
-                        type="button"
-                        onClick={() => onMirrorSelectedGroup('x', true)}
-                        title="Odbij lustrzanie (kopia całej zaznaczonej grupy lub elementu w osi X)"
-                        className={alignBtn}
-                      >
-                        <FlipHorizontal2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    {onStartRoofTrimPick && (
-                      <button
-                        type="button"
-                        onClick={onStartRoofTrimPick}
-                        title="Przytnij zaznaczone słupki lub ściany idealnie do płaszczyzny dachu (kliknij dach)"
-                        className={alignBtn}
-                      >
-                        <Scissors className="h-3.5 w-3.5 text-amber-300" />
                       </button>
                     )}
                     {onDuplicateSelected && (
@@ -2307,19 +2411,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         type="button"
                         onClick={onDuplicateSelected}
                         title="Duplikuj (Ctrl+D)"
-                        className={alignBtn}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white transition-colors cursor-pointer"
                       >
                         <Copy className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    {onDropSelectedToFloor && (
-                      <button
-                        type="button"
-                        onClick={onDropSelectedToFloor}
-                        title="Postaw na podłodze (Y = 0)"
-                        className={alignBtn}
-                      >
-                        <ArrowDownToLine className="h-3.5 w-3.5" />
                       </button>
                     )}
                     {onDeleteSelected && (
@@ -2327,7 +2421,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         type="button"
                         onClick={onDeleteSelected}
                         title="Usuń (Delete)"
-                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/10 text-red-300 hover:bg-red-500/25 transition-colors cursor-pointer"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/10 text-red-300 hover:bg-red-500/25 transition-colors cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -2336,7 +2430,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                       <button
                         type="button"
                         onClick={onEditParametricCabinet}
-                        className={ctxBtn}
+                        className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.05] px-2.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.1] whitespace-nowrap cursor-pointer transition-colors"
                       >
                         <LayoutPanelTop className="h-3.5 w-3.5 text-amber-400" />
                         <span>Kreator</span>
@@ -2345,7 +2439,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                     <button
                       type="button"
                       onClick={onOpenInspector}
-                      className="flex h-7 items-center gap-1.5 rounded-lg bg-amber-500 px-2.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap cursor-pointer"
+                      className="flex h-8 items-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <SlidersHorizontal className="h-3.5 w-3.5" />
                       <span>Właściwości</span>
@@ -2508,9 +2602,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 </button>
 
                 {dockMenu === 'view' && (
-                  <div className="absolute bottom-full right-0 mb-2.5 w-[280px] rounded-xl border border-white/15 bg-zinc-950 p-3 text-zinc-100 shadow-2xl z-40">
+                  <div className="studio-sheet animate-studio-pop absolute bottom-full right-0 mb-2.5 w-[280px] rounded-2xl p-3 text-zinc-100 z-40">
                     <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.08] pb-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      <span className="text-[11px] font-medium text-zinc-400">
                         Widok i animacja
                       </span>
                       <button
@@ -2689,9 +2783,9 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 </button>
 
                 {dockMenu === 'scene' && (
-                  <div className="absolute bottom-full right-0 mb-2.5 w-[228px] rounded-xl border border-white/15 bg-zinc-950 p-2.5 text-zinc-100 shadow-2xl z-40">
+                  <div className="studio-sheet animate-studio-pop absolute bottom-full right-0 mb-2.5 w-[228px] rounded-2xl p-2.5 text-zinc-100 z-40">
                     <div className="mb-2 flex items-center justify-between border-b border-white/[0.08] pb-1.5">
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      <span className="text-[11px] font-medium text-zinc-400">
                         Scena i światło
                       </span>
                       <button

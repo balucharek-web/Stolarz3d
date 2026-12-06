@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Box,
   Camera,
   Cloud,
@@ -8,6 +9,7 @@ import {
   Focus,
   FolderOpen,
   FolderPlus,
+  Hammer,
   HelpCircle,
   Home,
   Layers,
@@ -52,6 +54,10 @@ export interface CommandPaletteModalProps {
   assemblyStep: number;
   onOpenRoom: () => void;
   onOpenCabinetBuilder: () => void;
+  onOpenTimberBuilder?: () => void;
+  onOpenDiagnostics?: () => void;
+  diagnosticsCount?: number;
+  onEnableExpertMode?: () => void;
   onOpenAddPart: () => void;
   onOpenSketch2D: () => void;
   onOpenCutList: () => void;
@@ -88,6 +94,7 @@ interface CommandItem {
   keywords: string;
   icon: React.ComponentType<{ className?: string }>;
   accent?: boolean;
+  requiresExpert?: boolean;
   run: () => void;
 }
 
@@ -106,6 +113,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   assemblyStep,
   onOpenRoom,
   onOpenCabinetBuilder,
+  onOpenTimberBuilder,
+  onOpenDiagnostics,
+  diagnosticsCount = 0,
+  onEnableExpertMode,
   onOpenAddPart,
   onOpenSketch2D,
   onOpenCutList,
@@ -158,6 +169,20 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         accent: true,
         run: onOpenCabinetBuilder,
       },
+      ...(onOpenTimberBuilder
+        ? [
+            {
+              id: 'create-timber',
+              group: 'Tworzenie' as const,
+              label: 'Kreator konstrukcji drewnianej i dachu',
+              subtitle: 'Szkielet C24, ocieplana buda, wiata, pergola, krokwie',
+              keywords: 'buda dach wiata pergola drewno szkielet kantówka krokwie cieśla',
+              icon: Hammer,
+              accent: true,
+              run: onOpenTimberBuilder,
+            },
+          ]
+        : []),
       {
         id: 'create-room',
         group: 'Tworzenie',
@@ -196,6 +221,23 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       },
 
       // Project & Production
+      ...(onOpenDiagnostics
+        ? [
+            {
+              id: 'open-diagnostics',
+              group: 'Projekt i wycena' as const,
+              label:
+                diagnosticsCount > 0
+                  ? `Diagnostyka projektu (${diagnosticsCount} uwag)`
+                  : 'Diagnostyka projektu (kolizje i statyka)',
+              subtitle: 'Lista kolizji, ugięć Eurokod 5, błędów wkrętów i pomieszczenia',
+              keywords: 'diagnostyka błędy kolizje statyka eurokod audyt sprawdź problemy',
+              icon: AlertTriangle,
+              accent: diagnosticsCount > 0,
+              run: onOpenDiagnostics,
+            },
+          ]
+        : []),
       {
         id: 'open-cutlist',
         group: 'Projekt i wycena',
@@ -313,6 +355,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         shortcut: 'W',
         keywords: 'wkręty konfirmaty kołki mimośrody łączniki',
         icon: Wrench,
+        requiresExpert: true,
         run: () => onChangeTool('screw'),
       },
       {
@@ -322,6 +365,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         shortcut: 'T',
         keywords: 'miarka pomiar dystans wymiar 3d',
         icon: Ruler,
+        requiresExpert: true,
         run: () => onChangeTool('measure'),
       },
       {
@@ -331,6 +375,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         subtitle: 'Wykrywa połączenia płyt i wstawia wkręty',
         keywords: 'auto wkręty łączniki konfirmaty styki',
         icon: Sparkles,
+        requiresExpert: true,
         run: onAutoFasteners,
       },
       {
@@ -399,6 +444,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         shortcut: 'X',
         keywords: 'rtg xray przeźroczystość podgląd wnętrza',
         icon: Layers,
+        requiresExpert: true,
         run: onToggleXray,
       },
       {
@@ -417,6 +463,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         shortcut: 'D',
         keywords: 'prześwity wymiary światło odległości',
         icon: Ruler,
+        requiresExpert: true,
         run: onToggleDimensions,
       },
       {
@@ -428,6 +475,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             : 'Uruchom instrukcję montażu krok po kroku',
         keywords: 'montaż instrukcja kroki skręcanie',
         icon: ListOrdered,
+        requiresExpert: true,
         run: onToggleAssembly,
       },
       {
@@ -493,6 +541,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     assemblyStep,
     onOpenRoom,
     onOpenCabinetBuilder,
+    onOpenTimberBuilder,
+    onOpenDiagnostics,
+    diagnosticsCount,
     onOpenAddPart,
     onOpenSketch2D,
     onOpenCutList,
@@ -564,13 +615,16 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         if (selected) {
           e.preventDefault();
           onClose();
+          if (selected.requiresExpert && uiMode !== 'expert') {
+            onEnableExpertMode?.();
+          }
           selected.run();
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, filteredItems, activeIndex, onClose]);
+  }, [open, filteredItems, activeIndex, onClose, uiMode, onEnableExpertMode]);
 
   useEffect(() => {
     const container = listRef.current;
@@ -644,13 +698,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         {/* Results */}
         <div ref={listRef} className="cad-scroll flex-1 overflow-y-auto px-2 py-2 space-y-3">
           {grouped.length === 0 ? (
-            <div className="py-10 text-center text-xs text-zinc-500">
+            <div className="py-10 text-center text-xs text-zinc-400">
               Brak pasujących poleceń dla „{query}”
             </div>
           ) : (
             grouped.map(({ groupName, entries }) => (
               <div key={groupName}>
-                <div className="px-2.5 pb-1 text-[11px] font-medium text-zinc-500">
+                <div className="px-2.5 pb-1 text-[11px] font-medium text-zinc-400">
                   {groupName}
                 </div>
                 <div className="space-y-0.5">
@@ -665,6 +719,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                         onMouseEnter={() => setActiveIndex(flatIndex)}
                         onClick={() => {
                           onClose();
+                          if (item.requiresExpert && uiMode !== 'expert') {
+                            onEnableExpertMode?.();
+                          }
                           item.run();
                         }}
                         className={`flex w-full min-h-[44px] items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer ${
@@ -690,16 +747,21 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                               {item.label}
                             </div>
                             {item.subtitle && (
-                              <div className="text-[11px] text-zinc-500 truncate">
+                              <div className="text-[11px] text-zinc-400 truncate">
                                 {item.subtitle}
                               </div>
                             )}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.requiresExpert && uiMode !== 'expert' && (
+                            <span className="text-[11px] font-medium text-amber-300/90 whitespace-nowrap">
+                              włączy Ekspert
+                            </span>
+                          )}
                           {item.shortcut && (
-                            <kbd className="rounded-md border border-white/[0.09] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-mono-num text-zinc-400">
+                            <kbd className="rounded-md border border-white/[0.09] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-mono-num text-zinc-300">
                               {item.shortcut}
                             </kbd>
                           )}
@@ -717,7 +779,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         </div>
 
         {/* Minimal Footer Hint */}
-        <div className="hidden sm:flex items-center justify-between border-t border-white/[0.08] px-4 py-2 text-[11px] text-zinc-500">
+        <div className="hidden sm:flex items-center justify-between border-t border-white/[0.08] px-4 py-2 text-[11px] text-zinc-400">
           <span>↑↓ Nawigacja · Enter Uruchom</span>
           <span className="font-mono-num">Ctrl+K</span>
         </div>
