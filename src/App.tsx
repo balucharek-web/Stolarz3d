@@ -30,20 +30,24 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { enableNetwork } from 'firebase/firestore';
-import { auth, db, googleProvider, isFirestoreOfflineError } from './firebase';
+import {
+  auth,
+  ensureFirestoreNetworkEnabled,
+  googleProvider,
+  isFirestoreOfflineError,
+} from './firebase';
 import {
   deleteCloudProject,
   deleteCloudTemplate,
   ensureWorkspaceProfile,
+  fetchCloudSettings,
+  fetchCloudTemplates,
   sanitizeFirestoreId,
   saveCloudProject,
   saveCloudTemplate,
   saveCloudWorkspaceSettings,
   seedStarterTemplatesToCloud,
   subscribeCloudProjects,
-  subscribeCloudSettings,
-  subscribeCloudTemplates,
 } from './engine/cloudSync';
 import {
   AlignMode,
@@ -612,8 +616,6 @@ export default function App() {
 
     let cancelled = false;
     let unsubProjects: (() => void) | null = null;
-    let unsubSettings: (() => void) | null = null;
-    let unsubTemplates: (() => void) | null = null;
 
     const uid = cloudUser.uid;
     setCloudSyncStatus('connecting');
@@ -754,9 +756,9 @@ export default function App() {
           }
         );
 
-        unsubSettings = subscribeCloudSettings(
-          uid,
-          (remote) => {
+        // Quota-efficient one-time load for workspace settings & templates (avoids 2 extra persistent watch streams)
+        void fetchCloudSettings(uid)
+          .then((remote) => {
             if (cancelled) return;
             if (!remote) {
               const localMat = materialsConfigRef.current;
@@ -786,45 +788,41 @@ export default function App() {
               setMaterialsVersion((v) => v + 1);
               setQuoteSettings(remote.quoteSettings);
             }
-          },
-          (err) => {
-            if (cancelled) return;
-            setCloudSyncStatus('error');
-            setCloudSyncError(formatCloudError(err));
-          }
-        );
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              setCloudSyncStatus('error');
+              setCloudSyncError(formatCloudError(err));
+            }
+          });
 
-        unsubTemplates = subscribeCloudTemplates(
-          uid,
-          (tpls) => {
+        void fetchCloudTemplates(uid)
+          .then(async (tpls) => {
             if (cancelled) return;
             setCloudTemplatesError(null);
             if (tpls.length === 0 && !cloudTemplatesSeededRef.current) {
               cloudTemplatesSeededRef.current = true;
               setCloudTemplatesLoading(true);
-              void seedStarterTemplatesToCloud(uid, FURNITURE_TEMPLATES).catch((err) => {
-                if (!cancelled) {
-                  const msg = formatCloudError(err);
-                  setCloudTemplatesLoading(false);
-                  setCloudTemplatesError(msg);
-                  setCloudSyncStatus('error');
-                  setCloudSyncError(msg);
-                }
-              });
+              await seedStarterTemplatesToCloud(uid, FURNITURE_TEMPLATES);
+              if (cancelled) return;
+              const seeded = await fetchCloudTemplates(uid);
+              if (cancelled) return;
+              setCloudTemplates(seeded);
+              setCloudTemplatesLoading(false);
               return;
             }
             setCloudTemplates(tpls);
             setCloudTemplatesLoading(false);
-          },
-          (err) => {
-            if (cancelled) return;
-            const msg = formatCloudError(err);
-            setCloudTemplatesLoading(false);
-            setCloudTemplatesError(msg);
-            setCloudSyncStatus('error');
-            setCloudSyncError(msg);
-          }
-        );
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              const msg = formatCloudError(err);
+              setCloudTemplatesLoading(false);
+              setCloudTemplatesError(msg);
+              setCloudSyncStatus('error');
+              setCloudSyncError(msg);
+            }
+          });
       } catch (err) {
         if (!cancelled) {
           const msg = formatCloudError(err);
@@ -839,8 +837,6 @@ export default function App() {
     return () => {
       cancelled = true;
       unsubProjects?.();
-      unsubSettings?.();
-      unsubTemplates?.();
     };
   }, [cloudAuthReady, cloudUser, cloudReconnectNonce, formatCloudError]);
 
@@ -855,7 +851,7 @@ export default function App() {
       if (document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (cloudSyncStatus === 'error') {
-        void enableNetwork(db).catch(() => {});
+        void ensureFirestoreNetworkEnabled();
         setCloudReconnectNonce((n) => n + 1);
       }
     };
@@ -871,7 +867,7 @@ export default function App() {
           document.visibilityState !== 'hidden' &&
           (typeof navigator === 'undefined' || navigator.onLine !== false)
         ) {
-          void enableNetwork(db).catch(() => {});
+          void ensureFirestoreNetworkEnabled();
           setCloudReconnectNonce((n) => n + 1);
         }
       }, delayMs);
@@ -1006,7 +1002,7 @@ export default function App() {
     if (!cloudUser) return;
     setCloudSyncError(null);
     setCloudTemplatesError(null);
-    void enableNetwork(db).catch(() => {});
+    void ensureFirestoreNetworkEnabled();
     setCloudReconnectNonce((n) => n + 1);
     showToast('Ponawianie połączenia z bazą Firestore...');
   }, [cloudUser, showToast]);
@@ -1029,7 +1025,13 @@ export default function App() {
     try {
       await ensureWorkspaceProfile(cloudUser);
       cloudProfileReadyRef.current = true;
-      await saveCloudTemplate(cloudUser.uid, tpl);
+      const savedId = await saveCloudTemplate(cloudUser.uid, tpl);
+      const savedTpl: FurnitureTemplateMeta = { ...tpl, id: savedId };
+      setCloudTemplates((prev) =>
+        [savedTpl, ...prev.filter((t) => t.id !== savedId)].sort((a, b) =>
+          a.name.localeCompare(b.name, 'pl')
+        )
+      );
       setLastCloudSyncedAt(Date.now());
       showToast(`Zapisano szablon „${tpl.name}” w Firestore`);
     } catch (err) {
@@ -1081,7 +1083,13 @@ export default function App() {
         try {
           await ensureWorkspaceProfile(cloudUser);
           cloudProfileReadyRef.current = true;
-          await saveCloudTemplate(cloudUser.uid, tpl);
+          const savedId = await saveCloudTemplate(cloudUser.uid, tpl);
+          const savedTpl: FurnitureTemplateMeta = { ...tpl, id: savedId };
+          setCloudTemplates((prev) =>
+            [savedTpl, ...prev.filter((t) => t.id !== savedId)].sort((a, b) =>
+              a.name.localeCompare(b.name, 'pl')
+            )
+          );
           setLastCloudSyncedAt(Date.now());
           showToast(
             existingTemplateId
@@ -1106,6 +1114,7 @@ export default function App() {
   const handleDeleteCloudTemplate = useCallback(
     async (templateId: string) => {
       setLocalCustomTemplates((prev) => prev.filter((t) => t.id !== templateId));
+      setCloudTemplates((prev) => prev.filter((t) => t.id !== templateId));
       if (!cloudUser) {
         showToast('Usunięto szablon');
         return;
@@ -1130,6 +1139,9 @@ export default function App() {
       await ensureWorkspaceProfile(cloudUser);
       cloudProfileReadyRef.current = true;
       await seedStarterTemplatesToCloud(cloudUser.uid, FURNITURE_TEMPLATES);
+      const refreshed = await fetchCloudTemplates(cloudUser.uid);
+      setCloudTemplates(refreshed);
+      setCloudTemplatesLoading(false);
       setLastCloudSyncedAt(Date.now());
       showToast('Załadowano szablony startowe do Firestore');
     } catch (err) {

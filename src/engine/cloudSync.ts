@@ -5,6 +5,7 @@ import {
   doc,
   enableNetwork,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -16,7 +17,10 @@ import {
 } from 'firebase/firestore';
 import {
   auth,
+  beginCloudOp,
   db,
+  endCloudOp,
+  ensureFirestoreNetworkEnabled,
   ensureFreshAuthToken,
   FirestoreOfflineError,
   handleFirestoreError,
@@ -227,35 +231,41 @@ async function withTransientRetry<T>(
 ): Promise<T> {
   const { maxAttempts = 3, user } = options;
   let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        throw new FirestoreOfflineError('Device is currently offline.');
-      }
-      const tokenReady = await ensureFreshAuthToken(user ?? auth.currentUser);
-      if (!tokenReady) {
-        throw new FirestoreOfflineError(
-          'Unable to refresh authentication token while offline.'
-        );
-      }
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      if (!isFirestoreOfflineError(error) || attempt >= maxAttempts) {
-        throw error;
-      }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        throw error;
-      }
+  beginCloudOp();
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        await enableNetwork(db);
-      } catch {
-        // ignore if already enabled
+        const netReady = await ensureFirestoreNetworkEnabled();
+        if (!netReady) {
+          throw new FirestoreOfflineError('Device is currently offline.');
+        }
+        const tokenReady = await ensureFreshAuthToken(user ?? auth.currentUser);
+        if (!tokenReady) {
+          throw new FirestoreOfflineError(
+            'Unable to refresh authentication token while offline.'
+          );
+        }
+        return await fn();
+      } catch (error) {
+        lastError = error;
+        if (!isFirestoreOfflineError(error) || attempt >= maxAttempts) {
+          throw error;
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw error;
+        }
+        try {
+          await enableNetwork(db);
+        } catch {
+          // ignore if already enabled
+        }
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
       }
-      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
     }
+    throw lastError;
+  } finally {
+    endCloudOp();
   }
-  throw lastError;
 }
 
 /** Ensures Master Gate parent profile /users/{uid} exists before writing subcollections */
@@ -347,6 +357,49 @@ export function subscribeCloudProjects(
       }
     }
   );
+}
+
+/** One-time read of user's custom materials, prices & quote settings (avoids redundant real-time stream) */
+export async function fetchCloudSettings(uid: string): Promise<{
+  materialsConfig: MaterialsCatalogConfig;
+  quoteSettings: QuoteSettings;
+  clientUpdatedAt: number;
+} | null> {
+  const path = `users/${uid}/settings/workspace`;
+  const ref = doc(db, 'users', uid, 'settings', 'workspace');
+
+  try {
+    return await withTransientRetry(async () => {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        return null;
+      }
+      const data = snap.data();
+      const rawMaterials = data.materialsConfig as Partial<MaterialsCatalogConfig> | undefined;
+      const materialsConfig: MaterialsCatalogConfig = {
+        customMaterials: Array.isArray(rawMaterials?.customMaterials)
+          ? rawMaterials.customMaterials
+          : [],
+        builtInOverrides:
+          rawMaterials?.builtInOverrides && typeof rawMaterials.builtInOverrides === 'object'
+            ? rawMaterials.builtInOverrides
+            : {},
+      };
+      const rawQuote = (data.quoteSettings || {}) as Partial<QuoteSettings>;
+      const quoteSettings: QuoteSettings = {
+        ...DEFAULT_QUOTE_SETTINGS,
+        ...rawQuote,
+        vatPercent: rawQuote.vatPercent === 8 ? 8 : 23,
+      };
+      const clientUpdatedAt =
+        typeof data.clientUpdatedAt === 'number' && Number.isFinite(data.clientUpdatedAt)
+          ? data.clientUpdatedAt
+          : 0;
+      return { materialsConfig, quoteSettings, clientUpdatedAt };
+    });
+  } catch (error) {
+    rethrowCloudError(error, OperationType.GET, path);
+  }
 }
 
 /** Real-time subscription to user's custom materials, prices & quote settings */
@@ -541,6 +594,61 @@ function buildSanitizedTemplateFields(
       roofConfigs: projFields.roofConfigs,
     },
   };
+}
+
+/** One-time fetch of starter & custom templates stored in Firestore (quota-efficient, avoids extra watch stream) */
+export async function fetchCloudTemplates(
+  uid: string
+): Promise<import('../data/templates').FurnitureTemplateMeta[]> {
+  const path = `users/${uid}/templates`;
+  const q = query(
+    collection(db, 'users', uid, 'templates'),
+    where('ownerId', '==', uid),
+    limit(100)
+  );
+
+  try {
+    return await withTransientRetry(async () => {
+      const snapshot = await getDocs(q);
+      const result: import('../data/templates').FurnitureTemplateMeta[] = [];
+      for (const docSnap of snapshot.docs) {
+        const raw = docSnap.data();
+        const rawProj = raw.project && typeof raw.project === 'object' ? raw.project : null;
+        if (!rawProj) continue;
+        const decodedParts = Array.isArray(rawProj.parts)
+          ? rawProj.parts.map(decodePartFromFirestore)
+          : [];
+        const { project } = sanitizeImportedProject({
+          id: typeof rawProj.id === 'string' ? rawProj.id : docSnap.id,
+          name: typeof rawProj.name === 'string' ? rawProj.name : raw.name,
+          parts: decodedParts,
+          fasteners: rawProj.fasteners,
+          room: rawProj.room ?? undefined,
+          cabinetConfigs: rawProj.cabinetConfigs ?? undefined,
+          timberConfigs: rawProj.timberConfigs ?? undefined,
+          roofConfigs: rawProj.roofConfigs ?? undefined,
+          updatedAt: Date.now(),
+        });
+        if (!project) continue;
+        const rawCat = raw.category as import('../data/templates').FurnitureTemplateMeta['category'];
+        const category = VALID_TEMPLATE_CATEGORIES.has(rawCat) ? rawCat : 'Domowe';
+        result.push({
+          id: docSnap.id,
+          name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : project.name,
+          subtitle:
+            typeof raw.subtitle === 'string' && raw.subtitle.trim()
+              ? raw.subtitle.trim()
+              : `${project.parts.length} elementów`,
+          category,
+          project,
+        });
+      }
+      result.sort((a, b) => a.name.localeCompare(b.name, 'pl'));
+      return result;
+    });
+  } catch (error) {
+    rethrowCloudError(error, OperationType.LIST, path);
+  }
 }
 
 /** Real-time subscription to starter & custom templates stored in Firestore */

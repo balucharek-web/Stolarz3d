@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, type User } from 'firebase/auth';
 import {
+  disableNetwork,
   doc,
   enableNetwork,
   getDocFromServer,
@@ -19,12 +20,15 @@ export const app = initializeApp(firebaseConfig);
 function createFirestoreInstance(): Firestore {
   const dbId = firebaseConfig.firestoreDatabaseId || undefined;
   try {
-    // Use native HTTP/2 WebChannel with automatic long-polling detection for proxies
-    // and memoryLocalCache so sandboxed preview iframes / multi-tab reloads never stall on IndexedDB locks.
+    // Force HTTP long-polling with a 20s timeout so proxies, corporate firewalls, antivirus
+    // buffers, and sandboxed preview iframes never silently stall WebChannel streaming sockets
+    // and trigger 10-second backend unreachable errors.
+    // memoryLocalCache avoids IndexedDB lock stalls across iframe reloads.
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 20 },
         localCache: memoryLocalCache(),
       },
       dbId
@@ -36,6 +40,91 @@ function createFirestoreInstance(): Firestore {
 
 export const db = createFirestoreInstance();
 export const auth = getAuth(app);
+
+let firestoreNetworkPaused = false;
+let backgroundPauseTimer: number | null = null;
+let inflightCloudOps = 0;
+
+/** Track active cloud reads/writes so background pause never interrupts an in-flight save. */
+export function beginCloudOp(): void {
+  inflightCloudOps += 1;
+}
+
+export function endCloudOp(): void {
+  inflightCloudOps = Math.max(0, inflightCloudOps - 1);
+}
+
+/** Ensures Firestore network transport is enabled when the browser is online. */
+export async function ensureFirestoreNetworkEnabled(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  if (backgroundPauseTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(backgroundPauseTimer);
+    backgroundPauseTimer = null;
+  }
+  if (firestoreNetworkPaused) {
+    firestoreNetworkPaused = false;
+    try {
+      await enableNetwork(db);
+    } catch {
+      // Ignore if already enabled
+    }
+  }
+  return true;
+}
+
+function pauseFirestoreNetwork(): void {
+  if (firestoreNetworkPaused || inflightCloudOps > 0) return;
+  firestoreNetworkPaused = true;
+  void disableNetwork(db).catch(() => {});
+}
+
+if (typeof window !== 'undefined') {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    pauseFirestoreNetwork();
+  }
+
+  window.addEventListener('offline', () => {
+    if (backgroundPauseTimer !== null) {
+      window.clearTimeout(backgroundPauseTimer);
+      backgroundPauseTimer = null;
+    }
+    pauseFirestoreNetwork();
+  });
+
+  window.addEventListener('online', () => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      void ensureFirestoreNetworkEnabled();
+    }
+  });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        // Gracefully pause Firestore long-polling after 25s in background so Chrome tab
+        // throttling/freezing never stalls active watch streams into 10s timeout errors.
+        if (backgroundPauseTimer !== null) {
+          window.clearTimeout(backgroundPauseTimer);
+        }
+        backgroundPauseTimer = window.setTimeout(() => {
+          backgroundPauseTimer = null;
+          if (document.visibilityState === 'hidden') {
+            pauseFirestoreNetwork();
+          }
+        }, 25_000);
+      } else {
+        if (backgroundPauseTimer !== null) {
+          window.clearTimeout(backgroundPauseTimer);
+          backgroundPauseTimer = null;
+        }
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void ensureFirestoreNetworkEnabled();
+        }
+      }
+    });
+  }
+}
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -165,26 +254,33 @@ async function testConnection() {
   } catch {
     return;
   }
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      await getDocFromServer(doc(db, 'test', 'connection'));
-      return;
-    } catch (error) {
-      if (isFirestoreOfflineError(error)) {
-        if (attempt === 1) {
-          await enableNetwork(db).catch(() => {});
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          const tokenStillReady = await ensureFreshAuthToken(auth.currentUser).catch(() => false);
-          if (!tokenStillReady) return;
-          continue;
+  const netReady = await ensureFirestoreNetworkEnabled();
+  if (!netReady) return;
+  beginCloudOp();
+  try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        return;
+      } catch (error) {
+        if (isFirestoreOfflineError(error)) {
+          if (attempt === 1) {
+            await ensureFirestoreNetworkEnabled();
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            const tokenStillReady = await ensureFreshAuthToken(auth.currentUser).catch(() => false);
+            if (!tokenStillReady) return;
+            continue;
+          }
+          // Only log config warning if browser still reports online after retry
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            console.error('Please check your Firebase configuration.');
+          }
         }
-        // Only log config warning if browser still reports online after retry
-        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-          console.error('Please check your Firebase configuration.');
-        }
+        return;
       }
-      return;
     }
+  } finally {
+    endCloudOp();
   }
 }
 
