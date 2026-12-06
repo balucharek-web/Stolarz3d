@@ -150,6 +150,14 @@ function buildSanitizedProjectFields(project: FurnitureProject, uid: string) {
     project.cabinetConfigs && Object.keys(project.cabinetConfigs).length > 0
       ? stripUndefined(project.cabinetConfigs)
       : null;
+  const safeTimberConfigs =
+    project.timberConfigs && Object.keys(project.timberConfigs).length > 0
+      ? stripUndefined(project.timberConfigs)
+      : null;
+  const safeRoofConfigs =
+    project.roofConfigs && Object.keys(project.roofConfigs).length > 0
+      ? stripUndefined(project.roofConfigs)
+      : null;
 
   return {
     id: safeId,
@@ -159,6 +167,8 @@ function buildSanitizedProjectFields(project: FurnitureProject, uid: string) {
     fasteners: safeFasteners,
     room: safeRoom,
     cabinetConfigs: safeCabinetConfigs,
+    timberConfigs: safeTimberConfigs,
+    roofConfigs: safeRoofConfigs,
     clientUpdatedAt:
       typeof project.updatedAt === 'number' && Number.isFinite(project.updatedAt) && project.updatedAt >= 0
         ? project.updatedAt
@@ -180,8 +190,20 @@ function sanitizeMaterialsForFirestore(config: MaterialsCatalogConfig): Material
   return { customMaterials, builtInOverrides };
 }
 
+const MAX_QUOTE_SETTINGS_KEYS = 60;
+const ALLOWED_QUOTE_KEYS = new Set<string>(Object.keys(DEFAULT_QUOTE_SETTINGS));
+
 function sanitizeQuoteForFirestore(quote: QuoteSettings): Record<string, unknown> {
-  return stripUndefined({ ...DEFAULT_QUOTE_SETTINGS, ...quote }) as Record<string, unknown>;
+  const merged = stripUndefined({ ...DEFAULT_QUOTE_SETTINGS, ...quote }) as Record<string, unknown>;
+  const safe: Record<string, unknown> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(merged)) {
+    if (!ALLOWED_QUOTE_KEYS.has(key)) continue;
+    if (count >= MAX_QUOTE_SETTINGS_KEYS) break;
+    safe[key] = val;
+    count += 1;
+  }
+  return safe;
 }
 
 function rethrowCloudError(
@@ -302,6 +324,8 @@ export function subscribeCloudProjects(
           fasteners: raw.fasteners,
           room: raw.room ?? undefined,
           cabinetConfigs: raw.cabinetConfigs ?? undefined,
+          timberConfigs: raw.timberConfigs ?? undefined,
+          roofConfigs: raw.roofConfigs ?? undefined,
           updatedAt:
             typeof raw.clientUpdatedAt === 'number' && Number.isFinite(raw.clientUpdatedAt)
               ? raw.clientUpdatedAt
@@ -411,6 +435,8 @@ export async function saveCloudProject(
           fasteners: fields.fasteners,
           room: fields.room,
           cabinetConfigs: fields.cabinetConfigs,
+          timberConfigs: fields.timberConfigs,
+          roofConfigs: fields.roofConfigs,
           clientUpdatedAt: fields.clientUpdatedAt,
           updatedAt: serverTimestamp(),
         });
@@ -511,6 +537,8 @@ function buildSanitizedTemplateFields(
       fasteners: projFields.fasteners,
       room: projFields.room,
       cabinetConfigs: projFields.cabinetConfigs,
+      timberConfigs: projFields.timberConfigs,
+      roofConfigs: projFields.roofConfigs,
     },
   };
 }
@@ -546,6 +574,8 @@ export function subscribeCloudTemplates(
           fasteners: rawProj.fasteners,
           room: rawProj.room ?? undefined,
           cabinetConfigs: rawProj.cabinetConfigs ?? undefined,
+          timberConfigs: rawProj.timberConfigs ?? undefined,
+          roofConfigs: rawProj.roofConfigs ?? undefined,
           updatedAt: Date.now(),
         });
         if (!project) continue;

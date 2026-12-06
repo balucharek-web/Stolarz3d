@@ -69,8 +69,10 @@ import {
   SCREW_MAP,
   ScrewType,
   SectionPlaneState,
+  StandaloneRoofConfig,
   StudioLighting,
   syncCatalogMaterials,
+  TimberStructureConfig,
 } from './types/furniture';
 import {
   buildAssemblyPlan,
@@ -131,13 +133,20 @@ import {
 import {
   createLinearArrayOfParts,
   generateWallCladding,
+  rebuildStandaloneRoofInPlace,
+  rebuildTimberStructureInPlace,
+  refitStandaloneRoofToWalls,
   trimPartsToRoofPlane,
 } from './engine/timber';
 import { exportProjectTo3D, type Export3DFormat } from './engine/export3D';
 import {
+  applyGlobalCabinetParams,
   buildParametricCabinet,
   computeSmartCabinetPlacement,
   getGroupBoundingSizeMm,
+  hashGroupId,
+  mirrorCabinetConfig,
+  normalizeYawDeg,
   rebuildParametricCabinetInPlace,
   smartResizeGroup,
 } from './engine/parametric';
@@ -167,6 +176,7 @@ import {
   type SnapNeighborDir,
 } from './components/PrecisionNudgePad';
 import { InspectorDrawer } from './components/InspectorDrawer';
+import type { GlobalCabinetParamsPatch } from './components/CabinetInspectorContent';
 import { AddPartDrawer } from './components/AddPartDrawer';
 import { CabinetBuilderModal } from './components/CabinetBuilderModal';
 import { MaterialsManagerModal } from './components/MaterialsManagerModal';
@@ -198,6 +208,39 @@ import {
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 
 const SNAP_STEPS = [10, 5, 25, 0];
+
+function pruneOrphanedParametricConfigs(
+  parts: FurniturePart[],
+  cabinetConfigs?: Record<string, ParametricCabinetConfig>,
+  timberConfigs?: Record<string, TimberStructureConfig>,
+  roofConfigs?: Record<string, StandaloneRoofConfig>
+): {
+  cabinetConfigs?: Record<string, ParametricCabinetConfig>;
+  timberConfigs?: Record<string, TimberStructureConfig>;
+  roofConfigs?: Record<string, StandaloneRoofConfig>;
+} {
+  const activeGroups = new Set<string>();
+  for (const p of parts) {
+    if (p.groupId) activeGroups.add(p.groupId);
+  }
+  const pruneMap = <T,>(map?: Record<string, T>): Record<string, T> | undefined => {
+    if (!map) return undefined;
+    const next: Record<string, T> = {};
+    let count = 0;
+    for (const [gid, cfg] of Object.entries(map)) {
+      if (activeGroups.has(gid)) {
+        next[gid] = cfg;
+        count++;
+      }
+    }
+    return count > 0 ? next : undefined;
+  };
+  return {
+    cabinetConfigs: pruneMap(cabinetConfigs),
+    timberConfigs: pruneMap(timberConfigs),
+    roofConfigs: pruneMap(roofConfigs),
+  };
+}
 const LIGHTING_ORDER: StudioLighting[] = ['daylight', 'studio', 'warm', 'photoreal'];
 const THEME_ORDER: SceneBackdropTheme[] = ['studio_light', 'workshop_dark', 'blueprint_sketch'];
 const SKIP_START_MODAL_KEY = 'stolarz3d_skip_start_modal';
@@ -1362,12 +1405,17 @@ export default function App() {
         return;
       }
 
-      // Commercial CAD selection: parametric cabinets are always 1 unified entity unless user enters Expert single-board mode
-      const isParametricCab = Boolean(clicked?.groupId && project.cabinetConfigs?.[clicked.groupId]);
+      // Commercial CAD selection: parametric entities (cabinets, timber structures, roofs) are 1 unified object unless in Expert single-board mode
+      const isParametricEntity = Boolean(
+        clicked?.groupId &&
+          (project.cabinetConfigs?.[clicked.groupId] ||
+            project.timberConfigs?.[clicked.groupId] ||
+            project.roofConfigs?.[clicked.groupId])
+      );
       const shouldSelectWholeGroup =
         Boolean(clicked?.groupId) &&
         clicked?.groupId !== activeGroupEditId &&
-        (selectionScope === 'group' || (isParametricCab && uiMode === 'simple'));
+        (selectionScope === 'group' || (isParametricEntity && uiMode === 'simple'));
 
       if (shouldSelectWholeGroup && clicked?.groupId) {
         const groupMembers = project.parts
@@ -1385,15 +1433,29 @@ export default function App() {
       setSelectedPartId(id);
       setSelectedPartIds([id]);
     },
-    [multiSelectMode, project.parts, project.cabinetConfigs, selectionScope, uiMode, activeGroupEditId]
+    [
+      multiSelectMode,
+      project.parts,
+      project.cabinetConfigs,
+      project.timberConfigs,
+      project.roofConfigs,
+      selectionScope,
+      uiMode,
+      activeGroupEditId,
+    ]
   );
 
   const handleDoubleClickPart = useCallback(
     (id: string) => {
       const clicked = project.parts.find((p) => p.id === id);
       if (!clicked) return;
-      // Double-clicking a parametric cabinet opens its properties directly (like commercial CAD)
-      if (clicked.groupId && project.cabinetConfigs?.[clicked.groupId]) {
+      // Double-clicking a parametric entity opens its dedicated parametric inspector directly
+      if (
+        clicked.groupId &&
+        (project.cabinetConfigs?.[clicked.groupId] ||
+          project.timberConfigs?.[clicked.groupId] ||
+          project.roofConfigs?.[clicked.groupId])
+      ) {
         const members = project.parts
           .filter((p) => p.groupId === clicked.groupId && !p.hidden)
           .map((p) => p.id);
@@ -1410,7 +1472,15 @@ export default function App() {
         showToast('Edycja pojedynczej płyty w grupie (kliknij tło, aby wyjść)');
       }
     },
-    [project.parts, project.cabinetConfigs, selectionScope, activeGroupEditId, showToast]
+    [
+      project.parts,
+      project.cabinetConfigs,
+      project.timberConfigs,
+      project.roofConfigs,
+      selectionScope,
+      activeGroupEditId,
+      showToast,
+    ]
   );
 
   const handleSelectGroup = useCallback(
@@ -1525,7 +1595,8 @@ export default function App() {
         id: string;
         position: [number, number, number];
         rotation: [number, number, number];
-      }>
+      }>,
+      parametricYawUpdate?: { groupId: string; deltaDeg: number }
     ) => {
       if (updates.length === 0) return;
       commitProject((prev) => {
@@ -1548,10 +1619,50 @@ export default function App() {
           prev.fasteners,
           changedIds
         );
+
+        let nextCabinetConfigs = prev.cabinetConfigs;
+        let nextTimberConfigs = prev.timberConfigs;
+        let nextRoofConfigs = prev.roofConfigs;
+
+        if (parametricYawUpdate) {
+          const { groupId, deltaDeg } = parametricYawUpdate;
+          if (prev.cabinetConfigs?.[groupId]) {
+            const cfg = prev.cabinetConfigs[groupId];
+            nextCabinetConfigs = {
+              ...prev.cabinetConfigs,
+              [groupId]: {
+                ...cfg,
+                rotationYDeg: normalizeYawDeg((cfg.rotationYDeg ?? 0) + deltaDeg),
+              },
+            };
+          } else if (prev.timberConfigs?.[groupId]) {
+            const cfg = prev.timberConfigs[groupId];
+            nextTimberConfigs = {
+              ...prev.timberConfigs,
+              [groupId]: {
+                ...cfg,
+                rotationYDeg: normalizeYawDeg((cfg.rotationYDeg ?? 0) + deltaDeg),
+              },
+            };
+          } else if (prev.roofConfigs?.[groupId]) {
+            const cfg = prev.roofConfigs[groupId];
+            nextRoofConfigs = {
+              ...prev.roofConfigs,
+              [groupId]: {
+                ...cfg,
+                rotationYDeg: normalizeYawDeg((cfg.rotationYDeg ?? 0) + deltaDeg),
+              },
+            };
+          }
+        }
+
         return {
           ...prev,
           parts: nextParts,
           fasteners: synced.fasteners,
+          cabinetConfigs: nextCabinetConfigs,
+          timberConfigs: nextTimberConfigs,
+          roofConfigs: nextRoofConfigs,
         };
       });
     },
@@ -1568,9 +1679,16 @@ export default function App() {
       const src = project.parts.find((p) => p.id === id);
       if (!src) return;
       const newId = `part_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const isFromParametric = Boolean(
+        src.groupId &&
+          (project.cabinetConfigs?.[src.groupId] ||
+            project.timberConfigs?.[src.groupId] ||
+            project.roofConfigs?.[src.groupId])
+      );
       const copy: FurniturePart = {
         ...structuredClone(src),
         id: newId,
+        groupId: isFromParametric ? undefined : src.groupId,
         name: `${src.name} (kopia)`,
         position,
         rotation,
@@ -1583,7 +1701,14 @@ export default function App() {
       setSelectedPartIds([newId]);
       showToast(`Sklonowano (Alt+przeciągnij): ${copy.name}`);
     },
-    [project.parts, commitProject, showToast]
+    [
+      project.parts,
+      project.cabinetConfigs,
+      project.timberConfigs,
+      project.roofConfigs,
+      commitProject,
+      showToast,
+    ]
   );
 
   const handleUpdatePart = useCallback(
@@ -1716,28 +1841,182 @@ export default function App() {
 
   const handleUpdateParametricCabinet = useCallback(
     (groupId: string, nextCfg: ParametricCabinetConfig) => {
-      const rebuilt = rebuildParametricCabinetInPlace(
-        project.parts,
-        project.fasteners,
-        groupId,
-        nextCfg
-      );
-      commitProject((prev) => ({
-        ...prev,
-        parts: rebuilt.parts,
-        fasteners: rebuilt.fasteners,
-        cabinetConfigs: {
-          ...(prev.cabinetConfigs ?? {}),
-          [groupId]: structuredClone(nextCfg),
-        },
-      }));
-      if (rebuilt.newPartIds.length > 0) {
-        setSelectedPartIds(rebuilt.newPartIds);
-        setSelectedPartId(rebuilt.newPartIds[0]);
-      }
+      commitProject((prev) => {
+        const prevCfg = prev.cabinetConfigs?.[groupId];
+        const rebuilt = rebuildParametricCabinetInPlace(
+          prev.parts,
+          prev.fasteners,
+          groupId,
+          nextCfg,
+          prevCfg
+        );
+        const newIds = rebuilt.newPartIds;
+        const shiftedCount = rebuilt.shiftedNeighborsCount;
+        queueMicrotask(() => {
+          if (newIds.length > 0) {
+            const survivedSet = new Set(newIds);
+            setSelectedPartIds((curr) => {
+              if (curr.length === 1 && survivedSet.has(curr[0])) return curr;
+              return newIds;
+            });
+            setSelectedPartId((curr) => (curr && survivedSet.has(curr) ? curr : newIds[0]));
+          }
+          if (shiftedCount > 0) {
+            showToast(
+              `Przesunięto ${shiftedCount} ${
+                shiftedCount === 1 ? 'sąsiednią szafkę' : 'sąsiednie szafki'
+              } w ciągu`
+            );
+          }
+        });
+        return {
+          ...prev,
+          parts: rebuilt.parts,
+          fasteners: rebuilt.fasteners,
+          cabinetConfigs: {
+            ...(prev.cabinetConfigs ?? {}),
+            [groupId]: structuredClone(rebuilt.syncedConfig),
+          },
+        };
+      });
       setEditingCabinetGroupId(null);
     },
-    [project.parts, project.fasteners, commitProject]
+    [commitProject, showToast]
+  );
+
+  const handleApplyGlobalCabinetParams = useCallback(
+    (patch: GlobalCabinetParamsPatch) => {
+      commitProject((prev) => {
+        if (!prev.cabinetConfigs || Object.keys(prev.cabinetConfigs).length === 0) {
+          return prev;
+        }
+        const res = applyGlobalCabinetParams(
+          prev.parts,
+          prev.fasteners,
+          prev.cabinetConfigs,
+          patch
+        );
+        if (res.updatedCount === 0) return prev;
+        queueMicrotask(() => {
+          showToast(
+            `Zsynchronizowano parametry w ${res.updatedCount} ${
+              res.updatedCount === 1 ? 'szafce' : 'szafkach'
+            }`
+          );
+        });
+        return {
+          ...prev,
+          parts: res.parts,
+          fasteners: res.fasteners,
+          cabinetConfigs: res.cabinetConfigs,
+        };
+      });
+    },
+    [commitProject, showToast]
+  );
+
+  const handleUpdateParametricTimber = useCallback(
+    (groupId: string, nextCfg: TimberStructureConfig) => {
+      commitProject((prev) => {
+        const prevCfg = prev.timberConfigs?.[groupId];
+        const rebuilt = rebuildTimberStructureInPlace(
+          prev.parts,
+          prev.fasteners,
+          groupId,
+          nextCfg,
+          prevCfg
+        );
+        const newIds = rebuilt.newPartIds;
+        queueMicrotask(() => {
+          if (newIds.length > 0) {
+            const survivedSet = new Set(newIds);
+            setSelectedPartIds((curr) =>
+              curr.length === 1 && survivedSet.has(curr[0]) ? curr : newIds
+            );
+            setSelectedPartId((curr) => (curr && survivedSet.has(curr) ? curr : newIds[0]));
+          }
+        });
+        return {
+          ...prev,
+          parts: rebuilt.parts,
+          fasteners: rebuilt.fasteners,
+          timberConfigs: {
+            ...(prev.timberConfigs ?? {}),
+            [groupId]: structuredClone(rebuilt.syncedConfig),
+          },
+        };
+      });
+    },
+    [commitProject]
+  );
+
+  const handleUpdateParametricRoof = useCallback(
+    (groupId: string, nextCfg: StandaloneRoofConfig) => {
+      commitProject((prev) => {
+        const prevCfg = prev.roofConfigs?.[groupId];
+        const rebuilt = rebuildStandaloneRoofInPlace(
+          prev.parts,
+          prev.fasteners,
+          groupId,
+          nextCfg,
+          prevCfg
+        );
+        const newIds = rebuilt.newPartIds;
+        queueMicrotask(() => {
+          if (newIds.length > 0) {
+            const survivedSet = new Set(newIds);
+            setSelectedPartIds((curr) =>
+              curr.length === 1 && survivedSet.has(curr[0]) ? curr : newIds
+            );
+            setSelectedPartId((curr) => (curr && survivedSet.has(curr) ? curr : newIds[0]));
+          }
+        });
+        return {
+          ...prev,
+          parts: rebuilt.parts,
+          fasteners: rebuilt.fasteners,
+          roofConfigs: {
+            ...(prev.roofConfigs ?? {}),
+            [groupId]: structuredClone(rebuilt.syncedConfig),
+          },
+        };
+      });
+    },
+    [commitProject]
+  );
+
+  const handleRefitStandaloneRoof = useCallback(
+    (groupId: string) => {
+      commitProject((prev) => {
+        const prevCfg = prev.roofConfigs?.[groupId];
+        if (!prevCfg) return prev;
+        const res = refitStandaloneRoofToWalls(prev.parts, prev.fasteners, groupId, prevCfg);
+        queueMicrotask(() => {
+          if (!res.fitted) {
+            showToast('Nie znaleziono ścian ani konstrukcji pod dachem do dopasowania');
+            return;
+          }
+          if (res.newPartIds.length > 0) {
+            setSelectedPartIds(res.newPartIds);
+            setSelectedPartId(res.newPartIds[0]);
+          }
+          showToast(
+            `Dopasowano dach do ścian (${res.syncedConfig.widthMm} × ${res.syncedConfig.depthMm} mm, Y=${res.syncedConfig.baseYMm} mm)`
+          );
+        });
+        if (!res.fitted) return prev;
+        return {
+          ...prev,
+          parts: res.parts,
+          fasteners: res.fasteners,
+          roofConfigs: {
+            ...(prev.roofConfigs ?? {}),
+            [groupId]: structuredClone(res.syncedConfig),
+          },
+        };
+      });
+    },
+    [commitProject, showToast]
   );
 
   const handleInsertCabinetTemplate = useCallback(
@@ -1820,6 +2099,68 @@ export default function App() {
   const handleSmartResizeGroup = useCallback(
     (groupId: string, widthMm: number, heightMm: number, depthMm: number) => {
       commitProject((prev) => {
+        const existingCfg = prev.cabinetConfigs?.[groupId];
+        if (existingCfg) {
+          const rebuilt = rebuildParametricCabinetInPlace(
+            prev.parts,
+            prev.fasteners,
+            groupId,
+            { ...structuredClone(existingCfg), widthMm, heightMm, depthMm },
+            existingCfg
+          );
+          const newIds = rebuilt.newPartIds;
+          queueMicrotask(() => {
+            if (newIds.length > 0) {
+              setSelectedPartIds(newIds);
+              setSelectedPartId(newIds[0]);
+            }
+          });
+          return {
+            ...prev,
+            parts: rebuilt.parts,
+            fasteners: rebuilt.fasteners,
+            cabinetConfigs: {
+              ...(prev.cabinetConfigs ?? {}),
+              [groupId]: structuredClone(rebuilt.syncedConfig),
+            },
+          };
+        }
+
+        const existingTimber = prev.timberConfigs?.[groupId];
+        if (existingTimber) {
+          const prevBounds = getGroupBoundingSizeMm(prev.parts, groupId);
+          const deltaH = prevBounds ? heightMm - prevBounds.height : 0;
+          const nextWallH = Math.max(250, Math.round(existingTimber.wallHeightMm + deltaH));
+          const rebuilt = rebuildTimberStructureInPlace(
+            prev.parts,
+            prev.fasteners,
+            groupId,
+            {
+              ...structuredClone(existingTimber),
+              widthMm,
+              depthMm,
+              wallHeightMm: nextWallH,
+            },
+            existingTimber
+          );
+          const newIds = rebuilt.newPartIds;
+          queueMicrotask(() => {
+            if (newIds.length > 0) {
+              setSelectedPartIds(newIds);
+              setSelectedPartId(newIds[0]);
+            }
+          });
+          return {
+            ...prev,
+            parts: rebuilt.parts,
+            fasteners: rebuilt.fasteners,
+            timberConfigs: {
+              ...(prev.timberConfigs ?? {}),
+              [groupId]: structuredClone(rebuilt.syncedConfig),
+            },
+          };
+        }
+
         const resized = smartResizeGroup(
           prev.parts,
           prev.fasteners,
@@ -1828,25 +2169,13 @@ export default function App() {
           heightMm,
           depthMm
         );
-        const existingCfg = prev.cabinetConfigs?.[groupId];
         return {
           ...prev,
           parts: resized.parts,
           fasteners: resized.fasteners,
-          cabinetConfigs: existingCfg
-            ? {
-                ...(prev.cabinetConfigs ?? {}),
-                [groupId]: {
-                  ...existingCfg,
-                  widthMm,
-                  heightMm,
-                  depthMm,
-                },
-              }
-            : prev.cabinetConfigs,
         };
       });
-      showToast(`Przeskalowano szafkę na ${widthMm} × ${heightMm} × ${depthMm} mm`);
+      showToast(`Przeskalowano grupę na ${widthMm} × ${heightMm} × ${depthMm} mm`);
     },
     [commitProject, showToast]
   );
@@ -2232,33 +2561,154 @@ export default function App() {
         selectedPartIds.length > 1 && selectedPartIds.includes(id)
           ? selectedPartIds
           : [id];
-      const copies: FurniturePart[] = [];
-      for (const srcId of idsToCopy) {
-        const src = project.parts.find((p) => p.id === srcId);
-        if (!src) continue;
-        const newId = `part_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        copies.push({
-          ...structuredClone(src),
-          id: newId,
-          name: `${src.name} (kopia)`,
-          position: [src.position[0] + 60, src.position[1], src.position[2] + 60],
+
+      commitProject((prev) => {
+        const srcParts = idsToCopy
+          .map((srcId) => prev.parts.find((p) => p.id === srcId))
+          .filter((p): p is FurniturePart => Boolean(p));
+        if (srcParts.length === 0) return prev;
+
+        // Detect if user is duplicating an entire parametric group (cabinet / timber / roof)
+        const srcGroupId = srcParts[0]?.groupId;
+        const allSameGroup =
+          Boolean(srcGroupId) && srcParts.every((p) => p.groupId === srcGroupId);
+        const totalInSrcGroup = allSameGroup
+          ? prev.parts.filter((p) => p.groupId === srcGroupId).length
+          : 0;
+        const isWholeGroup = allSameGroup && srcParts.length === totalInSrcGroup;
+
+        const srcCabinetCfg =
+          isWholeGroup && srcGroupId ? prev.cabinetConfigs?.[srcGroupId] : undefined;
+        const srcTimberCfg =
+          isWholeGroup && srcGroupId ? prev.timberConfigs?.[srcGroupId] : undefined;
+        const srcRoofCfg =
+          isWholeGroup && srcGroupId ? prev.roofConfigs?.[srcGroupId] : undefined;
+        const isWholeParametricGroup = Boolean(srcCabinetCfg || srcTimberCfg || srcRoofCfg);
+
+        const suffix = Math.random().toString(36).slice(2, 5);
+        const newGroupId =
+          isWholeParametricGroup && srcGroupId ? `${srcGroupId} #${suffix}` : undefined;
+        const oldHash = srcGroupId ? hashGroupId(srcGroupId) : '';
+        const newHash = newGroupId ? hashGroupId(newGroupId) : '';
+
+        const idMap = new Map<string, string>();
+        const copies: FurniturePart[] = [];
+        const offsetX = 60;
+        const offsetZ = 60;
+
+        for (let i = 0; i < srcParts.length; i++) {
+          const src = srcParts[i];
+          let newId = `part_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`;
+          if (newGroupId && oldHash && newHash) {
+            for (const prefix of ['p_', 't_', 'r_'] as const) {
+              const oldPref = `${prefix}${oldHash}__`;
+              if (src.id.startsWith(oldPref)) {
+                newId = `${prefix}${newHash}__${src.id.slice(oldPref.length)}`;
+                break;
+              }
+            }
+          }
+          idMap.set(src.id, newId);
+
+          const srcBelongsToParametric = Boolean(
+            src.groupId &&
+              (prev.cabinetConfigs?.[src.groupId] ||
+                prev.timberConfigs?.[src.groupId] ||
+                prev.roofConfigs?.[src.groupId])
+          );
+
+          copies.push({
+            ...structuredClone(src),
+            id: newId,
+            groupId: newGroupId
+              ? newGroupId
+              : srcBelongsToParametric
+                ? undefined
+                : src.groupId,
+            name: isWholeParametricGroup ? src.name : `${src.name} (kopia)`,
+            position: [src.position[0] + offsetX, src.position[1], src.position[2] + offsetZ],
+          });
+        }
+
+        // Duplicate internal fasteners when copying a whole parametric group
+        const copiedFasteners: Fastener[] = [];
+        if (isWholeParametricGroup) {
+          for (let i = 0; i < prev.fasteners.length; i++) {
+            const f = prev.fasteners[i];
+            const mappedPartId = idMap.get(f.partId);
+            if (!mappedPartId) continue;
+            if (f.targetPartId && !idMap.has(f.targetPartId)) continue;
+            copiedFasteners.push({
+              ...structuredClone(f),
+              id: `f_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+              partId: mappedPartId,
+              targetPartId: f.targetPartId ? idMap.get(f.targetPartId) : undefined,
+            });
+          }
+        }
+
+        const nextCabinetConfigs =
+          srcCabinetCfg && newGroupId
+            ? {
+                ...(prev.cabinetConfigs ?? {}),
+                [newGroupId]: {
+                  ...structuredClone(srcCabinetCfg),
+                  name: `${srcCabinetCfg.name} (kopia)`,
+                },
+              }
+            : prev.cabinetConfigs;
+
+        const nextTimberConfigs =
+          srcTimberCfg && newGroupId
+            ? {
+                ...(prev.timberConfigs ?? {}),
+                [newGroupId]: {
+                  ...structuredClone(srcTimberCfg),
+                  name: `${srcTimberCfg.name} (kopia)`,
+                },
+              }
+            : prev.timberConfigs;
+
+        const nextRoofConfigs =
+          srcRoofCfg && newGroupId
+            ? {
+                ...(prev.roofConfigs ?? {}),
+                [newGroupId]: {
+                  ...structuredClone(srcRoofCfg),
+                  centerXMm: srcRoofCfg.centerXMm + offsetX,
+                  centerZMm: srcRoofCfg.centerZMm + offsetZ,
+                },
+              }
+            : prev.roofConfigs;
+
+        const newIds = copies.map((c) => c.id);
+        const toastMsg = srcCabinetCfg
+          ? `Zduplikowano szafkę parametryczną: ${srcCabinetCfg.name}`
+          : srcTimberCfg
+            ? `Zduplikowano konstrukcję: ${srcTimberCfg.name}`
+            : srcRoofCfg
+              ? 'Zduplikowano dach parametryczny'
+              : copies.length > 1
+                ? `Zduplikowano ${copies.length} elementów`
+                : 'Zduplikowano element';
+
+        queueMicrotask(() => {
+          setSelectedPartIds(newIds);
+          setSelectedPartId(newIds[0] ?? null);
+          showToast(toastMsg);
         });
-      }
-      if (copies.length === 0) return;
-      commitProject((prev) => ({
-        ...prev,
-        parts: [...prev.parts, ...copies],
-      }));
-      const newIds = copies.map((c) => c.id);
-      setSelectedPartIds(newIds);
-      setSelectedPartId(newIds[newIds.length - 1]);
-      showToast(
-        copies.length > 1
-          ? `Zduplikowano ${copies.length} elementów`
-          : 'Zduplikowano element'
-      );
+
+        return {
+          ...prev,
+          parts: [...prev.parts, ...copies],
+          fasteners: [...prev.fasteners, ...copiedFasteners],
+          cabinetConfigs: nextCabinetConfigs,
+          timberConfigs: nextTimberConfigs,
+          roofConfigs: nextRoofConfigs,
+        };
+      });
     },
-    [project.parts, selectedPartIds, commitProject, showToast]
+    [selectedPartIds, commitProject, showToast]
   );
 
   const handleMirrorPart = useCallback(
@@ -2313,13 +2763,25 @@ export default function App() {
     (ids: string[]) => {
       if (ids.length === 0) return;
       const toRemove = new Set(ids);
-      commitProject((prev) => ({
-        ...prev,
-        parts: prev.parts.filter((p) => !toRemove.has(p.id)),
-        fasteners: prev.fasteners.filter(
-          (f) => !toRemove.has(f.partId) && !(f.targetPartId && toRemove.has(f.targetPartId))
-        ),
-      }));
+      commitProject((prev) => {
+        const nextParts = prev.parts.filter((p) => !toRemove.has(p.id));
+        const pruned = pruneOrphanedParametricConfigs(
+          nextParts,
+          prev.cabinetConfigs,
+          prev.timberConfigs,
+          prev.roofConfigs
+        );
+        return {
+          ...prev,
+          parts: nextParts,
+          fasteners: prev.fasteners.filter(
+            (f) => !toRemove.has(f.partId) && !(f.targetPartId && toRemove.has(f.targetPartId))
+          ),
+          cabinetConfigs: pruned.cabinetConfigs,
+          timberConfigs: pruned.timberConfigs,
+          roofConfigs: pruned.roofConfigs,
+        };
+      });
       if (selectedPartId && toRemove.has(selectedPartId)) {
         setSelectedPartId(null);
         setSelectedPartIds([]);
@@ -2556,7 +3018,25 @@ export default function App() {
             }))
           : rawUpdates;
 
-      handleBatchTransformParts(finalUpdates);
+      // Persist Y-axis rotation on parametric config when rotating an entire parametric group
+      let yawUpdate: { groupId: string; deltaDeg: number } | undefined;
+      if (axis === 'y' && targets.length > 0) {
+        const gid = targets[0]?.groupId;
+        if (
+          gid &&
+          targets.every((t) => t.groupId === gid) &&
+          (project.cabinetConfigs?.[gid] ||
+            project.timberConfigs?.[gid] ||
+            project.roofConfigs?.[gid])
+        ) {
+          const totalInGroup = project.parts.filter((p) => p.groupId === gid).length;
+          if (targets.length === totalInGroup) {
+            yawUpdate = { groupId: gid, deltaDeg };
+          }
+        }
+      }
+
+      handleBatchTransformParts(finalUpdates, yawUpdate);
       const signStr = deltaDeg > 0 ? `+${deltaDeg}°` : `${deltaDeg}°`;
       const axisUpper = axis.toUpperCase();
       showToast(
@@ -2565,7 +3045,16 @@ export default function App() {
           : `Obrócono element o ${signStr} (${axisUpper})`
       );
     },
-    [selectedPartId, selectedPartIds, project.parts, handleBatchTransformParts, showToast]
+    [
+      selectedPartId,
+      selectedPartIds,
+      project.parts,
+      project.cabinetConfigs,
+      project.timberConfigs,
+      project.roofConfigs,
+      handleBatchTransformParts,
+      showToast,
+    ]
   );
 
   // Group-aware 90-degree Y rotation around shared XZ center
@@ -2957,12 +3446,35 @@ export default function App() {
   }, [handleAddPart, project.parts, selectedPartIds, showToast]);
 
   const handleInsertTimberStructure = useCallback(
-    (newParts: FurniturePart[], newFasteners: Fastener[], label: string) => {
+    (
+      newParts: FurniturePart[],
+      newFasteners: Fastener[],
+      label: string,
+      parametricMeta?: {
+        groupId?: string;
+        timberConfig?: TimberStructureConfig;
+        roofConfig?: StandaloneRoofConfig;
+      }
+    ) => {
       if (newParts.length === 0) return;
       commitProject((prev) => ({
         ...prev,
         parts: [...prev.parts, ...newParts],
         fasteners: [...prev.fasteners, ...newFasteners],
+        timberConfigs:
+          parametricMeta?.groupId && parametricMeta.timberConfig
+            ? {
+                ...(prev.timberConfigs ?? {}),
+                [parametricMeta.groupId]: structuredClone(parametricMeta.timberConfig),
+              }
+            : prev.timberConfigs,
+        roofConfigs:
+          parametricMeta?.groupId && parametricMeta.roofConfig
+            ? {
+                ...(prev.roofConfigs ?? {}),
+                [parametricMeta.groupId]: structuredClone(parametricMeta.roofConfig),
+              }
+            : prev.roofConfigs,
       }));
       const ids = newParts.map((p) => p.id);
       setSelectedPartIds(ids);
@@ -3069,18 +3581,78 @@ export default function App() {
         showToast('Zaznacz element lub grupę do odbicia lustrzanego');
         return;
       }
-      const res = mirrorPartsGroup(ids, project.parts, project.fasteners, axis, asDuplicate);
       commitProject((prev) => {
+        const srcTargets = prev.parts.filter((p) => ids.includes(p.id) && !p.locked);
+        const srcGroupId = srcTargets[0]?.groupId;
+        const isWholeGroup =
+          Boolean(srcGroupId) &&
+          srcTargets.every((p) => p.groupId === srcGroupId) &&
+          srcTargets.length === prev.parts.filter((p) => p.groupId === srcGroupId).length;
+
         const next = mirrorPartsGroup(ids, prev.parts, prev.fasteners, axis, asDuplicate);
-        return { ...prev, parts: next.parts, fasteners: next.fasteners };
+
+        let nextCabinetConfigs = prev.cabinetConfigs;
+        let nextTimberConfigs = prev.timberConfigs;
+        let nextRoofConfigs = prev.roofConfigs;
+
+        if (isWholeGroup && srcGroupId) {
+          const mirroredGid = asDuplicate
+            ? next.parts.find((p) => next.selectedIds.includes(p.id))?.groupId
+            : srcGroupId;
+
+          const srcCab = prev.cabinetConfigs?.[srcGroupId];
+          if (srcCab && mirroredGid) {
+            const mirroredCab = mirrorCabinetConfig(srcCab, axis);
+            if (asDuplicate) {
+              mirroredCab.name = `${srcCab.name} (lustro)`;
+            }
+            nextCabinetConfigs = {
+              ...(prev.cabinetConfigs ?? {}),
+              [mirroredGid]: mirroredCab,
+            };
+          }
+
+          const srcTimber = prev.timberConfigs?.[srcGroupId];
+          if (srcTimber && asDuplicate && mirroredGid) {
+            nextTimberConfigs = {
+              ...(prev.timberConfigs ?? {}),
+              [mirroredGid]: {
+                ...structuredClone(srcTimber),
+                name: `${srcTimber.name} (lustro)`,
+              },
+            };
+          }
+
+          const srcRoof = prev.roofConfigs?.[srcGroupId];
+          if (srcRoof && asDuplicate && mirroredGid) {
+            nextRoofConfigs = {
+              ...(prev.roofConfigs ?? {}),
+              [mirroredGid]: structuredClone(srcRoof),
+            };
+          }
+        }
+
+        const selIds = next.selectedIds;
+        const msg = next.message;
+        queueMicrotask(() => {
+          if (selIds.length > 0) {
+            setSelectedPartIds(selIds);
+            setSelectedPartId(selIds[0]);
+          }
+          showToast(msg);
+        });
+
+        return {
+          ...prev,
+          parts: next.parts,
+          fasteners: next.fasteners,
+          cabinetConfigs: nextCabinetConfigs,
+          timberConfigs: nextTimberConfigs,
+          roofConfigs: nextRoofConfigs,
+        };
       });
-      if (res.selectedIds.length > 0) {
-        setSelectedPartIds(res.selectedIds);
-        setSelectedPartId(res.selectedIds[0]);
-      }
-      showToast(res.message);
     },
-    [commitProject, project.fasteners, project.parts, selectedPartId, selectedPartIds, showToast]
+    [commitProject, selectedPartId, selectedPartIds, showToast]
   );
 
   const handleApplyCarpentryJoinery = useCallback(
@@ -3656,14 +4228,22 @@ export default function App() {
 
   const handleGroupSelected = useCallback(() => {
     if (selectedPartIds.length < 2) return;
-    const cabinetGroupIds = new Set(Object.keys(project.cabinetConfigs ?? {}));
-    const preview = groupSelectedParts(project.parts, selectedPartIds, cabinetGroupIds);
+    const parametricGroupIds = new Set([
+      ...Object.keys(project.cabinetConfigs ?? {}),
+      ...Object.keys(project.timberConfigs ?? {}),
+      ...Object.keys(project.roofConfigs ?? {}),
+    ]);
+    const preview = groupSelectedParts(project.parts, selectedPartIds, parametricGroupIds);
     commitProject((prev) => ({
       ...prev,
       parts: groupSelectedParts(
         prev.parts,
         selectedPartIds,
-        new Set(Object.keys(prev.cabinetConfigs ?? {}))
+        new Set([
+          ...Object.keys(prev.cabinetConfigs ?? {}),
+          ...Object.keys(prev.timberConfigs ?? {}),
+          ...Object.keys(prev.roofConfigs ?? {}),
+        ])
       ).parts,
     }));
     const mergedIds = preview.parts
@@ -3680,14 +4260,34 @@ export default function App() {
         ? `Dodano do grupy (łącznie ${preview.totalInGroup} elem.)`
         : `Połączono ${preview.totalInGroup} elementy w jedną grupę`
     );
-  }, [commitProject, project.cabinetConfigs, project.parts, selectedPartIds, showToast]);
+  }, [
+    commitProject,
+    project.cabinetConfigs,
+    project.timberConfigs,
+    project.roofConfigs,
+    project.parts,
+    selectedPartIds,
+    showToast,
+  ]);
 
   const handleUngroupSelected = useCallback(() => {
     if (selectedPartIds.length === 0) return;
-    commitProject((prev) => ({
-      ...prev,
-      parts: ungroupSelectedParts(prev.parts, selectedPartIds),
-    }));
+    commitProject((prev) => {
+      const nextParts = ungroupSelectedParts(prev.parts, selectedPartIds);
+      const pruned = pruneOrphanedParametricConfigs(
+        nextParts,
+        prev.cabinetConfigs,
+        prev.timberConfigs,
+        prev.roofConfigs
+      );
+      return {
+        ...prev,
+        parts: nextParts,
+        cabinetConfigs: pruned.cabinetConfigs,
+        timberConfigs: pruned.timberConfigs,
+        roofConfigs: pruned.roofConfigs,
+      };
+    });
     showToast('Rozgrupowano wybrane elementy');
   }, [commitProject, selectedPartIds, showToast]);
 
@@ -4093,6 +4693,36 @@ export default function App() {
     const allSameCabinet = selectedParts.every((p) => p.groupId === firstGroupId);
     return allSameCabinet ? { groupId: firstGroupId, config: cfg } : null;
   }, [selectedParts, project.cabinetConfigs, activeGroupEditId]);
+
+  const selectedSingleTimber = useMemo(() => {
+    if (selectedParts.length === 0) return null;
+    const firstGroupId = selectedParts[0]?.groupId;
+    if (!firstGroupId || activeGroupEditId === firstGroupId) return null;
+    const cfg = project.timberConfigs?.[firstGroupId];
+    if (!cfg) return null;
+    const allSameGroup = selectedParts.every((p) => p.groupId === firstGroupId);
+    return allSameGroup ? { groupId: firstGroupId, config: cfg } : null;
+  }, [selectedParts, project.timberConfigs, activeGroupEditId]);
+
+  const selectedSingleRoof = useMemo(() => {
+    if (selectedParts.length === 0) return null;
+    const firstGroupId = selectedParts[0]?.groupId;
+    if (!firstGroupId || activeGroupEditId === firstGroupId) return null;
+    const cfg = project.roofConfigs?.[firstGroupId];
+    if (!cfg) return null;
+    const allSameGroup = selectedParts.every((p) => p.groupId === firstGroupId);
+    return allSameGroup ? { groupId: firstGroupId, config: cfg } : null;
+  }, [selectedParts, project.roofConfigs, activeGroupEditId]);
+
+  const totalParametricCabinets = useMemo(() => {
+    if (!project.cabinetConfigs) return 0;
+    const activeGroups = new Set(project.parts.map((p) => p.groupId).filter(Boolean));
+    let count = 0;
+    for (const gid of Object.keys(project.cabinetConfigs)) {
+      if (activeGroups.has(gid)) count++;
+    }
+    return count;
+  }, [project.cabinetConfigs, project.parts]);
 
   const mergedTemplates = useMemo(() => {
     const map = new Map<string, FurnitureTemplateMeta>();
@@ -5676,9 +6306,15 @@ export default function App() {
       <PrecisionNudgePad
         open={!presentationMode && viewMode === '3d' && nudgePadOpen && Boolean(selectedPart) && !anyModalOpen && !inspectorOpen}
         defaultTab={tool === 'rotate' ? 'rotate' : 'move'}
-        label={selectedSingleCabinet?.config.name ?? selectedPart?.name ?? ''}
+        label={
+          selectedSingleCabinet?.config.name ??
+          selectedSingleTimber?.config.name ??
+          (selectedSingleRoof ? 'Dach parametryczny' : undefined) ??
+          selectedPart?.name ??
+          ''
+        }
         selectedCount={selectedPartIds.length}
-        isCabinet={Boolean(selectedSingleCabinet)}
+        isCabinet={Boolean(selectedSingleCabinet || selectedSingleTimber || selectedSingleRoof)}
         locked={Boolean(selectedPart?.locked)}
         currentRotation={selectedPart?.rotation ?? [0, 0, 0]}
         onNudge={handleNudgeSelected}
@@ -5711,7 +6347,12 @@ export default function App() {
         onClose={() => setContextMenu(null)}
         onOpenInspector={(id) => {
           const p = project.parts.find((x) => x.id === id);
-          if (p?.groupId && project.cabinetConfigs?.[p.groupId]) {
+          if (
+            p?.groupId &&
+            (project.cabinetConfigs?.[p.groupId] ||
+              project.timberConfigs?.[p.groupId] ||
+              project.roofConfigs?.[p.groupId])
+          ) {
             handleSelectGroup(p.groupId);
           } else {
             setSelectedPartId(id);
@@ -6027,6 +6668,11 @@ export default function App() {
         hasParametricConfig={selectedHasParametricConfig}
         parametricCabinetConfig={selectedSingleCabinet?.config ?? null}
         parametricCabinetGroupId={selectedSingleCabinet?.groupId ?? null}
+        parametricTimberConfig={selectedSingleTimber?.config ?? null}
+        parametricTimberGroupId={selectedSingleTimber?.groupId ?? null}
+        parametricRoofConfig={selectedSingleRoof?.config ?? null}
+        parametricRoofGroupId={selectedSingleRoof?.groupId ?? null}
+        totalParametricCabinets={totalParametricCabinets}
         materialsVersion={materialsVersion}
         customTextures={customTextures}
         isColliding={Boolean(selectedPart && collisionReport.collidingIds.has(selectedPart.id))}
@@ -6057,6 +6703,10 @@ export default function App() {
         onSetClearanceDistance={handleSetClearanceDistance}
         onOpenParametricEditor={() => handleOpenParametricEditorForPart(selectedPartId)}
         onUpdateParametricCabinet={handleUpdateParametricCabinet}
+        onApplyGlobalCabinetParams={handleApplyGlobalCabinetParams}
+        onUpdateParametricTimber={handleUpdateParametricTimber}
+        onUpdateParametricRoof={handleUpdateParametricRoof}
+        onRefitStandaloneRoof={handleRefitStandaloneRoof}
         onSaveCabinetAsTemplate={(cfg) => void handleSaveCabinetAsTemplate(cfg)}
         onGroupSelected={handleGroupSelected}
         onUngroupSelected={handleUngroupSelected}

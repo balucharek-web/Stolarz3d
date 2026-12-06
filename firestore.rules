@@ -72,6 +72,8 @@ service cloud.firestore {
           'fasteners',
           'room',
           'cabinetConfigs',
+          'timberConfigs',
+          'roofConfigs',
           'clientUpdatedAt',
           'createdAt',
           'updatedAt'
@@ -92,6 +94,8 @@ service cloud.firestore {
         (data.fasteners.size() == 0 || data.fasteners[0] is map) &&
         (!('room' in data) || data.room == null || data.room is map) &&
         (!('cabinetConfigs' in data) || data.cabinetConfigs == null || data.cabinetConfigs is map) &&
+        (!('timberConfigs' in data) || data.timberConfigs == null || data.timberConfigs is map) &&
+        (!('roofConfigs' in data) || data.roofConfigs == null || data.roofConfigs is map) &&
         data.clientUpdatedAt is number &&
         data.clientUpdatedAt >= 0 &&
         data.createdAt is timestamp &&
@@ -101,7 +105,7 @@ service cloud.firestore {
     function isValidTemplatePayload(proj) {
       return proj is map &&
         proj.keys().hasAll(['id', 'name', 'parts', 'fasteners']) &&
-        proj.keys().hasOnly(['id', 'name', 'parts', 'fasteners', 'room', 'cabinetConfigs']) &&
+        proj.keys().hasOnly(['id', 'name', 'parts', 'fasteners', 'room', 'cabinetConfigs', 'timberConfigs', 'roofConfigs']) &&
         isValidId(proj.id) &&
         proj.id.size() <= 80 &&
         proj.name is string &&
@@ -114,7 +118,9 @@ service cloud.firestore {
         proj.fasteners.size() <= 2000 &&
         (proj.fasteners.size() == 0 || proj.fasteners[0] is map) &&
         (!('room' in proj) || proj.room == null || proj.room is map) &&
-        (!('cabinetConfigs' in proj) || proj.cabinetConfigs == null || proj.cabinetConfigs is map);
+        (!('cabinetConfigs' in proj) || proj.cabinetConfigs == null || proj.cabinetConfigs is map) &&
+        (!('timberConfigs' in proj) || proj.timberConfigs == null || proj.timberConfigs is map) &&
+        (!('roofConfigs' in proj) || proj.roofConfigs == null || proj.roofConfigs is map);
     }
 
     function isValidTemplate(data, templateId) {
@@ -188,7 +194,7 @@ service cloud.firestore {
         data.ownerId == request.auth.uid &&
         isValidMaterialsConfig(data.materialsConfig) &&
         data.quoteSettings is map &&
-        data.quoteSettings.size() <= 30 &&
+        data.quoteSettings.size() <= 60 &&
         data.clientUpdatedAt is number &&
         data.clientUpdatedAt >= 0 &&
         data.createdAt is timestamp &&
@@ -263,6 +269,8 @@ service cloud.firestore {
               'fasteners',
               'room',
               'cabinetConfigs',
+              'timberConfigs',
+              'roofConfigs',
               'clientUpdatedAt',
               'updatedAt'
             ]) ||

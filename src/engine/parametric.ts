@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import {
   CabinetPlacementMode,
   CabinetPresetId,
@@ -7,6 +8,7 @@ import {
   HandleStyle,
   MaterialId,
   ParametricCabinetConfig,
+  ResizeAnchorMode,
   RoomConfig,
   ScrewType,
   SurfaceFinish,
@@ -14,7 +16,258 @@ import {
 import { autoDetectJointFasteners } from './geometry';
 import { getPartWorldBox, syncFastenersWithParts } from './carpentry';
 
-export type { CabinetPlacementMode, CabinetPresetId, ParametricCabinetConfig };
+export type { CabinetPlacementMode, CabinetPresetId, ParametricCabinetConfig, ResizeAnchorMode };
+
+/** Single source of truth for parametric cabinet domain bounds (used by kernel, UI & storage) */
+export const CABINET_LIMITS = {
+  widthMm: { min: 240, max: 3600 },
+  heightMm: { min: 240, max: 3000 },
+  depthMm: { min: 180, max: 1200 },
+  boardThicknessMm: { min: 12, max: 38 },
+  plinthHeightMm: { min: 0, max: 200 },
+  elevationYmm: { min: 0, max: 2600 },
+  frontGapMm: { min: 1, max: 6 },
+  wallFillerWidthMm: { min: 18, max: 180 },
+} as const;
+
+export interface PresetCapabilities {
+  supportsBoardThickness: boolean;
+  supportsShelves: boolean;
+  supportsDrawers: boolean;
+  supportsDividers: boolean;
+  supportsDoors: boolean;
+  supportsFrontType: boolean;
+  supportsHandleStyle: boolean;
+  supportsBack: boolean;
+  supportsPlinth: boolean;
+  supportsTopType: boolean;
+  supportsCountertop: boolean;
+  supportsWallFiller: boolean;
+  supportsCornerBlind: boolean;
+  supportsWardrobeRod: boolean;
+  supportsLedGroove: boolean;
+  /** Short Polish hint when a specialized preset manages its own internal layout */
+  infoNote?: string;
+}
+
+export function getPresetCapabilities(preset: CabinetPresetId): PresetCapabilities {
+  switch (preset) {
+    case 'steel_rack':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: true,
+        supportsDrawers: false,
+        supportsDividers: true,
+        supportsDoors: false,
+        supportsFrontType: false,
+        supportsHandleStyle: false,
+        supportsBack: true,
+        supportsPlinth: true,
+        supportsTopType: false,
+        supportsCountertop: false,
+        supportsWallFiller: false,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: false,
+        supportsLedGroove: false,
+        infoNote: 'Regał stalowy: ramę tworzą słupki 40×40 mm; Przegrody określają liczbę przęseł.',
+      };
+    case 'oven_tower':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: false,
+        supportsDrawers: false,
+        supportsDividers: false,
+        supportsDoors: true,
+        supportsFrontType: false,
+        supportsHandleStyle: true,
+        supportsBack: false,
+        supportsPlinth: true,
+        supportsTopType: false,
+        supportsCountertop: false,
+        supportsWallFiller: false,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: false,
+        supportsLedGroove: false,
+        infoNote: 'Słupek AGD: stała wnęka pod piekarnik 600 mm + komin wentylacyjny 50 mm z tyłu.',
+      };
+    case 'fridge_tower':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: false,
+        supportsDrawers: false,
+        supportsDividers: false,
+        supportsDoors: true,
+        supportsFrontType: false,
+        supportsHandleStyle: true,
+        supportsBack: false,
+        supportsPlinth: true,
+        supportsTopType: false,
+        supportsCountertop: false,
+        supportsWallFiller: false,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: false,
+        supportsLedGroove: false,
+        infoNote: 'Zabudowa lodówki: otwarty tył + wentylacja cokołu 200 cm².',
+      };
+    case 'sink_cabinet':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: false,
+        supportsDrawers: false,
+        supportsDividers: false,
+        supportsDoors: true,
+        supportsFrontType: false,
+        supportsHandleStyle: true,
+        supportsBack: false,
+        supportsPlinth: true,
+        supportsTopType: false,
+        supportsCountertop: true,
+        supportsWallFiller: false,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: false,
+        supportsLedGroove: false,
+        infoNote: 'Szafka pod zlew: pionowa trawersa tylna + otwarty tył pod syfon i wycięcie w blacie.',
+      };
+    case 'dishwasher_bay':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: false,
+        supportsDrawers: false,
+        supportsDividers: false,
+        supportsDoors: false,
+        supportsFrontType: false,
+        supportsHandleStyle: true,
+        supportsBack: false,
+        supportsPlinth: true,
+        supportsTopType: false,
+        supportsCountertop: true,
+        supportsWallFiller: false,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: false,
+        supportsLedGroove: false,
+        infoNote: 'Wnęka na zmywarkę: front meblowy + zmywarka do zabudowy + opcjonalny bok końcowy.',
+      };
+    case 'corner_l':
+    case 'wall_corner_l':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: true,
+        supportsDrawers: false,
+        supportsDividers: false,
+        supportsDoors: false,
+        supportsFrontType: false,
+        supportsHandleStyle: true,
+        supportsBack: true,
+        supportsPlinth: preset === 'corner_l',
+        supportsTopType: preset === 'corner_l',
+        supportsCountertop: preset === 'corner_l',
+        supportsWallFiller: true,
+        supportsCornerBlind: true,
+        supportsWardrobeRod: false,
+        supportsLedGroove: true,
+        infoNote: 'Szafka narożna ślepa: front aktywny + blenda narożna 55 mm + strefa ślepa.',
+      };
+    case 'sliding_wardrobe':
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: true,
+        supportsDrawers: false,
+        supportsDividers: true,
+        supportsDoors: false,
+        supportsFrontType: false,
+        supportsHandleStyle: false,
+        supportsBack: true,
+        supportsPlinth: true,
+        supportsTopType: false,
+        supportsCountertop: false,
+        supportsWallFiller: true,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: true,
+        supportsLedGroove: true,
+        infoNote: 'Szafa przesuwna: automatyczny tor aluminiowy 90 mm + zachodzące skrzydła przesuwne.',
+      };
+    default:
+      return {
+        supportsBoardThickness: true,
+        supportsShelves: true,
+        supportsDrawers: true,
+        supportsDividers: true,
+        supportsDoors: true,
+        supportsFrontType: true,
+        supportsHandleStyle: true,
+        supportsBack: true,
+        supportsPlinth: true,
+        supportsTopType: true,
+        supportsCountertop: true,
+        supportsWallFiller: true,
+        supportsCornerBlind: false,
+        supportsWardrobeRod: true,
+        supportsLedGroove: true,
+      };
+  }
+}
+
+/** Deterministic 32-bit FNV-1a base36 hash for stable ASCII topological part IDs */
+export function hashGroupId(groupId: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < groupId.length; i++) {
+    h ^= groupId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36).padStart(7, '0');
+}
+
+/**
+ * Distributes an integer span evenly across `count` parts with ZERO dropped remainder
+ * (eliminates 1–4 mm cumulative gap drift from naive `Math.floor`).
+ */
+export function distributeIntegerSpan(total: number, count: number): number[] {
+  const n = Math.max(1, Math.round(count));
+  const safeTotal = Math.round(total);
+  const base = Math.floor(safeTotal / n);
+  const rem = safeTotal - base * n;
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(base + (i < rem ? 1 : 0));
+  }
+  return out;
+}
+
+/**
+ * Mirrors a ParametricCabinetConfig across X or Z so subsequent parametric rebuilds
+ * preserve flipped door hinge sides, wall fillers, and rotation.
+ */
+export function mirrorCabinetConfig(
+  cfg: ParametricCabinetConfig,
+  axis: 'x' | 'z'
+): ParametricCabinetConfig {
+  const next = structuredClone(cfg);
+  if (axis === 'x') {
+    if (next.doorMode === 'single_left') next.doorMode = 'single_right';
+    else if (next.doorMode === 'single_right') next.doorMode = 'single_left';
+    if (next.wallFillerSide === 'left') next.wallFillerSide = 'right';
+    else if (next.wallFillerSide === 'right') next.wallFillerSide = 'left';
+    if (next.resizeAnchor === 'left') next.resizeAnchor = 'right';
+    else if (next.resizeAnchor === 'right') next.resizeAnchor = 'left';
+    if (typeof next.rotationYDeg === 'number') {
+      next.rotationYDeg = normalizeYawDeg(-next.rotationYDeg);
+    }
+  } else {
+    if (typeof next.rotationYDeg === 'number') {
+      next.rotationYDeg = normalizeYawDeg(180 - next.rotationYDeg);
+    } else {
+      next.rotationYDeg = 180;
+    }
+  }
+  return next;
+}
+
+export function normalizeYawDeg(deg: number): number {
+  let d = ((deg % 360) + 360) % 360;
+  if (d > 180) d -= 360;
+  const r = Math.round(d * 10) / 10;
+  return Math.abs(r - Math.round(r)) < 0.08 ? Math.round(r) : r;
+}
 
 export const CABINET_PRESETS: Record<
   CabinetPresetId,
@@ -566,21 +819,9 @@ export const CABINET_PRESETS: Record<
   },
 };
 
-function uid(prefix: string): string {
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-}
-
 /**
- * Generates a collision-free, workshop-accurate parametric cabinet assembly:
- * - sides (optional System 32 Ø5 rows), bottom deck, full top OR 2 kitchen stretchers (trawersy)
- * - 3 mm HDF back (hdf_white) in dado groove OR nailed
- * - 0 / 1 / 2 internal vertical dividers creating equal bays
- * - hybrid zones (bottom drawers + separator deck + upper shelves / wardrobe rod + doors)
- * - Blum/GTV undermount drawer box with recessed grooved HDF bottom (+13 mm up)
- * - blind corner L kitchen cabinet (`corner_l`)
- * - sliding-door wardrobe (`sliding_wardrobe`) with 90 mm aluminum track recess + overlapping sliding doors
- * - optional wall filler strips (blenda przyścienna L / P)
- * - handle styles (bar, Tip-On, Gola J, 45° chamfer)
+ * Generates a collision-free, workshop-accurate parametric cabinet assembly
+ * with deterministic topological IDs (`p_<groupHash>__<role>`) and zero-drift integer math.
  */
 export function buildParametricCabinet(
   cfg: ParametricCabinetConfig,
@@ -589,18 +830,39 @@ export function buildParametricCabinet(
   existingGroupId?: string
 ): { parts: FurniturePart[]; fasteners: Fastener[]; groupId: string } {
   const parts: FurniturePart[] = [];
-  const t = Math.max(12, Math.min(38, Math.round(cfg.boardThicknessMm)));
-  const W = Math.max(240, Math.round(cfg.widthMm));
-  const H = Math.max(240, Math.round(cfg.heightMm));
-  const D = Math.max(200, Math.round(cfg.depthMm));
+  const t = Math.max(
+    CABINET_LIMITS.boardThicknessMm.min,
+    Math.min(CABINET_LIMITS.boardThicknessMm.max, Math.round(cfg.boardThicknessMm))
+  );
+  const W = Math.max(
+    CABINET_LIMITS.widthMm.min,
+    Math.min(CABINET_LIMITS.widthMm.max, Math.round(cfg.widthMm))
+  );
+  const H = Math.max(
+    CABINET_LIMITS.heightMm.min,
+    Math.min(CABINET_LIMITS.heightMm.max, Math.round(cfg.heightMm))
+  );
+  const D = Math.max(
+    CABINET_LIMITS.depthMm.min,
+    Math.min(CABINET_LIMITS.depthMm.max, Math.round(cfg.depthMm))
+  );
   const plinthH =
     cfg.plinthStyle === 'none'
       ? 0
-      : Math.max(0, Math.min(200, Math.round(cfg.plinthHeightMm)));
-  const baseY = Math.max(0, Math.round(cfg.elevationYmm));
+      : Math.max(
+          CABINET_LIMITS.plinthHeightMm.min,
+          Math.min(CABINET_LIMITS.plinthHeightMm.max, Math.round(cfg.plinthHeightMm))
+        );
+  const baseY = Math.max(
+    CABINET_LIMITS.elevationYmm.min,
+    Math.min(CABINET_LIMITS.elevationYmm.max, Math.round(cfg.elevationYmm))
+  );
   const bodyH = Math.max(160, H - plinthH);
   const innerW = Math.max(120, W - 2 * t);
-  const gap = Math.max(1, Math.min(6, Math.round(cfg.frontGapMm)));
+  const gap = Math.max(
+    CABINET_LIMITS.frontGapMm.min,
+    Math.min(CABINET_LIMITS.frontGapMm.max, Math.round(cfg.frontGapMm))
+  );
   const isSliding = cfg.preset === 'sliding_wardrobe';
   const isCorner = cfg.preset === 'corner_l' || cfg.preset === 'wall_corner_l';
   const topType = cfg.topType ?? 'full_panel';
@@ -627,14 +889,26 @@ export function buildParametricCabinet(
   const groupId =
     existingGroupId ?? `${cfg.name.trim() || 'Szafka'} #${Math.floor(10 + Math.random() * 89)}`;
 
+  // Deterministic topological part ID generator — preserves identity across every parametric rebuild!
+  const groupHash = hashGroupId(groupId);
+  const usedTopoRoles = new Map<string, number>();
+  const uid = (role: string): string => {
+    const cleanRole = role.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const count = (usedTopoRoles.get(cleanRole) ?? 0) + 1;
+    usedTopoRoles.set(cleanRole, count);
+    return count === 1
+      ? `p_${groupHash}__${cleanRole}`
+      : `p_${groupHash}__${cleanRole}_${count}`;
+  };
+
   // Dedicated Industrial Steel-Frame + Wood/OSB Rack Generator
   if (cfg.preset === 'steel_rack') {
     const postSize = 40;
     const bayCount = (Math.max(0, Math.min(2, Math.round(cfg.verticalDividers ?? 1))) + 1) as 1 | 2 | 3;
     const postPairs = bayCount + 1;
     const totalClearW = Math.max(200 * bayCount, W - postPairs * postSize);
-    const bayW = Math.floor(totalClearW / bayCount);
-    const actualW = postPairs * postSize + bayCount * bayW;
+    const bayWidths = distributeIntegerSpan(totalClearW, bayCount);
+    const actualW = postPairs * postSize + bayWidths.reduce((a, b) => a + b, 0);
     const steelMat: MaterialId =
       cfg.frontMaterialId === 'steel_galv' || cfg.frontMaterialId === 'steel_black'
         ? cfg.frontMaterialId
@@ -642,9 +916,16 @@ export function buildParametricCabinet(
     const postFrontZ = offsetZmm + D / 2 - postSize / 2;
     const postBackZ = offsetZmm - D / 2 + postSize / 2;
 
+    const postXs: number[] = [];
+    let cursorX = offsetXmm - actualW / 2;
+    for (let p = 0; p < postPairs; p++) {
+      postXs.push(Math.round(cursorX + postSize / 2));
+      cursorX += postSize + (p < bayCount ? bayWidths[p] : 0);
+    }
+
     // 1. Vertical steel corner & intermediate posts (front + back pairs)
     for (let p = 0; p < postPairs; p++) {
-      const px = Math.round(offsetXmm - actualW / 2 + postSize / 2 + p * (bayW + postSize));
+      const px = postXs[p];
       const label =
         p === 0 ? 'lewy' : p === postPairs - 1 ? 'prawy' : `środek ${p}`;
       parts.push(
@@ -681,10 +962,11 @@ export function buildParametricCabinet(
     const topShelfY = baseY + H - t / 2;
     const levelSpan = Math.max(120, topShelfY - bottomShelfY);
 
+    let bayCursorX = offsetXmm - actualW / 2 + postSize;
     for (let b = 0; b < bayCount; b++) {
-      const bx = Math.round(
-        offsetXmm - actualW / 2 + postSize + b * (bayW + postSize) + bayW / 2
-      );
+      const bayW = bayWidths[b];
+      const bx = Math.round(bayCursorX + bayW / 2);
+      bayCursorX += bayW + postSize;
       for (let lv = 0; lv < totalLevels; lv++) {
         const sy =
           totalLevels === 1
@@ -1128,8 +1410,9 @@ export function buildParametricCabinet(
         groupId,
       });
     } else {
-      const doorW = Math.floor((W - gap * 2) / 2);
-      const dx = doorW / 2 + gap / 2;
+      const [doorWL, doorWR] = distributeIntegerSpan(W - gap * 2, 2);
+      const leftCx = offsetXmm - W / 2 + gap / 2 + doorWL / 2;
+      const rightCx = offsetXmm + W / 2 - gap / 2 - doorWR / 2;
       parts.push(
         {
           id: uid('sink_door_l'),
@@ -1137,12 +1420,12 @@ export function buildParametricCabinet(
           kind: 'door',
           materialId: cfg.frontMaterialId,
           surfaceFinish: cfg.frontFinish,
-          width: doorW,
+          width: doorWL,
           height: doorH,
           depth: t,
-          position: [offsetXmm - dx, bodyCenterY, doorZ],
+          position: [Math.round(leftCx * 10) / 10, bodyCenterY, doorZ],
           rotation: [0, 0, 0],
-          grainRotated: doorH > doorW,
+          grainRotated: doorH > doorWL,
           handleSide: useTopPull ? 'top' : 'right',
           handleStyle,
           hingeSide: 'left',
@@ -1157,12 +1440,12 @@ export function buildParametricCabinet(
           kind: 'door',
           materialId: cfg.frontMaterialId,
           surfaceFinish: cfg.frontFinish,
-          width: doorW,
+          width: doorWR,
           height: doorH,
           depth: t,
-          position: [offsetXmm + dx, bodyCenterY, doorZ],
+          position: [Math.round(rightCx * 10) / 10, bodyCenterY, doorZ],
           rotation: [0, 0, 0],
-          grainRotated: doorH > doorW,
+          grainRotated: doorH > doorWR,
           handleSide: useTopPull ? 'top' : 'left',
           handleStyle,
           hingeSide: 'right',
@@ -2174,10 +2457,12 @@ export function buildParametricCabinet(
       : cfg.frontType === 'overlay'
         ? bodyH - golaTopDropMm - gap
         : innerH - gap;
-    const eachFrontH = Math.max(
-      80,
-      Math.floor((drawerZoneExternalH - (rowsPerCol - 1) * gap) / rowsPerCol)
+    const totalDrawerFrontSpanH = Math.max(
+      80 * rowsPerCol,
+      Math.round(drawerZoneExternalH - (rowsPerCol - 1) * gap)
     );
+    const rowFrontHeights = distributeIntegerSpan(totalDrawerFrontSpanH, rowsPerCol);
+    const eachFrontH = rowFrontHeights[0];
     const drawerZoneCeilingY =
       isHybridCabinet && separatorCenterY !== null
         ? separatorCenterY - separatorT / 2
@@ -2191,7 +2476,13 @@ export function buildParametricCabinet(
       ? { enabled: true, edge: 'bottom' as const, insetMm: 13, widthMm: 4, depthMm: 7 }
       : undefined;
 
+    const overlayColWidths =
+      drawerCols > 1 && cfg.frontType === 'overlay'
+        ? distributeIntegerSpan(W - drawerCols * gap, drawerCols)
+        : null;
+
     let drawerIdx = 0;
+    let colCursorX = offsetXmm - W / 2 + gap / 2;
     for (let col = 0; col < drawerCols; col++) {
       const bayCenterX = drawerCols > 1 ? bayCentersX[col] : offsetXmm;
       const bayClearW = drawerCols > 1 ? bayW : innerW;
@@ -2202,29 +2493,31 @@ export function buildParametricCabinet(
         ? Math.max(60, bayClearW - 75) // Real Blum Tandembox bottom width = LW - 75 mm
         : Math.max(60, boxOuterW - 2 * boxThickness);
       const tandemBackW = Math.max(50, bayClearW - 87); // Real Blum Tandembox back width = LW - 87 mm
-      // Consistent outer reveals (gap/2 on left & right outer edges, full gap between columns — matches base_kitchen & sink_cabinet!)
+      // Consistent outer reveals (gap/2 on left & right outer edges, full gap between columns — exact integer distribution!)
       const frontW =
-        drawerCols > 1
-          ? cfg.frontType === 'overlay'
-            ? Math.floor((W - drawerCols * gap) / drawerCols)
-            : bayW - gap * 2
-          : cfg.frontType === 'overlay'
-            ? W - gap
-            : innerW - gap * 2;
-      const frontCenterX =
-        drawerCols > 1 && cfg.frontType === 'overlay'
-          ? Math.round(offsetXmm - W / 2 + gap / 2 + frontW / 2 + col * (frontW + gap))
-          : bayCenterX;
+        overlayColWidths
+          ? overlayColWidths[col]
+          : drawerCols > 1
+            ? bayW - gap * 2
+            : cfg.frontType === 'overlay'
+              ? W - gap
+              : innerW - gap * 2;
+      const frontCenterX = overlayColWidths
+        ? Math.round((colCursorX + frontW / 2) * 10) / 10
+        : bayCenterX;
+      colCursorX += frontW + gap;
 
+      let rowCursorY =
+        cfg.frontType === 'overlay'
+          ? bodyBottomY + gap / 2
+          : bodyBottomY + t + gap / 2;
       for (let i = 0; i < rowsPerCol; i++) {
         drawerIdx += 1;
-        const frontBottomY =
-          (cfg.frontType === 'overlay'
-            ? bodyBottomY + gap / 2
-            : bodyBottomY + t + gap / 2) +
-          i * (eachFrontH + gap);
-        const frontCenterY = Math.round(frontBottomY + eachFrontH / 2);
-        topDrawerFrontTopY = Math.max(topDrawerFrontTopY ?? 0, frontCenterY + eachFrontH / 2);
+        const rowH = rowFrontHeights[i];
+        const frontBottomY = rowCursorY;
+        rowCursorY += rowH + gap;
+        const frontCenterY = Math.round((frontBottomY + rowH / 2) * 10) / 10;
+        topDrawerFrontTopY = Math.max(topDrawerFrontTopY ?? 0, frontBottomY + rowH);
 
         // Real Blum Movento/Tandem needs >= 14 mm under lowest box for locking devices (sprzęgła) + slide body
         const minBottomClearance = isUndermount ? 14 : isTandembox ? 12 : 8;
@@ -2655,20 +2948,21 @@ export function buildParametricCabinet(
       });
     } else if (cfg.doorMode === 'double') {
       const totalSpan = cfg.frontType === 'overlay' ? W - gap : innerW - gap * 2;
-      const doorW = Math.floor((totalSpan - gap) / 2);
-      const dx = doorW / 2 + gap / 2;
+      const [doorWL, doorWR] = distributeIntegerSpan(totalSpan - gap, 2);
+      const leftCx = offsetXmm - totalSpan / 2 + doorWL / 2;
+      const rightCx = offsetXmm + totalSpan / 2 - doorWR / 2;
       parts.push({
         id: uid('cab_door_l'),
         name: `${cfg.name} — Front lewy`,
         kind: 'door',
         materialId: cfg.frontMaterialId,
         surfaceFinish: cfg.frontFinish,
-        width: doorW,
+        width: doorWL,
         height: doorH,
         depth: t,
-        position: [offsetXmm - dx, doorCenterY, doorZ],
+        position: [Math.round(leftCx * 10) / 10, doorCenterY, doorZ],
         rotation: [0, 0, 0],
-        grainRotated: doorH > doorW,
+        grainRotated: doorH > doorWL,
         handleSide: useTopEdgePull ? 'top' : 'right',
         handleStyle,
         hingeSide: 'left',
@@ -2683,12 +2977,12 @@ export function buildParametricCabinet(
         kind: 'door',
         materialId: cfg.frontMaterialId,
         surfaceFinish: cfg.frontFinish,
-        width: doorW,
+        width: doorWR,
         height: doorH,
         depth: t,
-        position: [offsetXmm + dx, doorCenterY, doorZ],
+        position: [Math.round(rightCx * 10) / 10, doorCenterY, doorZ],
         rotation: [0, 0, 0],
-        grainRotated: doorH > doorW,
+        grainRotated: doorH > doorWR,
         handleSide: useTopEdgePull ? 'top' : 'left',
         handleStyle,
         hingeSide: 'right',
@@ -2702,11 +2996,13 @@ export function buildParametricCabinet(
       // Tall wall cabinets (>= 640 mm) split into 2 stacked flap doors; shorter cabinets use 1 full flap
       const flapW = cfg.frontType === 'overlay' ? W - gap : innerW - gap * 2;
       const flapCount = !isHybridCabinet && doorH >= 640 ? 2 : 1;
-      const eachFlapH = Math.floor((doorH - (flapCount - 1) * gap) / flapCount);
-      const startBottomY = doorCenterY - doorH / 2;
+      const flapHeights = distributeIntegerSpan(doorH - (flapCount - 1) * gap, flapCount);
+      let cursorY = doorCenterY - doorH / 2;
       const flapHinges = flapW >= 800 ? 3 : 2;
       for (let fi = 0; fi < flapCount; fi++) {
-        const cy = Math.round(startBottomY + eachFlapH / 2 + fi * (eachFlapH + gap));
+        const fh = flapHeights[fi];
+        const cy = Math.round((cursorY + fh / 2) * 10) / 10;
+        cursorY += fh + gap;
         parts.push({
           id: uid(`cab_flap_${fi + 1}`),
           name:
@@ -2717,7 +3013,7 @@ export function buildParametricCabinet(
           materialId: cfg.frontMaterialId,
           surfaceFinish: cfg.frontFinish,
           width: flapW,
-          height: eachFlapH,
+          height: fh,
           depth: t,
           position: [offsetXmm, cy, doorZ],
           rotation: [0, 0, 0],
@@ -2843,128 +3139,90 @@ export function getGroupBoundingSizeMm(
 }
 
 /**
- * Commercial Smart Resize for any grouped cabinet or assembly (like PRO100 / Polyboard):
- * Resizes the entire group to targetW × targetH × targetD while PRESERVING real board
- * thicknesses (e.g. 18 mm walls & 3 mm backs stay 18 mm / 3 mm!) and stretching spans
- * proportionally, keeping the bottom anchored on Y = minY and resyncing all fasteners live!
+ * Infers the dominant Y-axis rotation (yaw in degrees) of an existing group's horizontal/vertical boards.
  */
-export function smartResizeGroup(
-  parts: FurniturePart[],
-  fasteners: Fastener[],
-  groupId: string,
-  targetW: number,
-  targetH: number,
-  targetD: number
-): { parts: FurniturePart[]; fasteners: Fastener[] } {
-  const bounds = getGroupBoundingSizeMm(parts, groupId);
-  if (!bounds || bounds.count === 0) return { parts, fasteners };
-
-  const oldW = Math.max(40, bounds.maxX - bounds.minX);
-  const oldH = Math.max(40, bounds.maxY - bounds.minY);
-  const oldD = Math.max(40, bounds.maxZ - bounds.minZ);
-
-  const newW = Math.max(120, Math.round(targetW));
-  const newH = Math.max(120, Math.round(targetH));
-  const newD = Math.max(120, Math.round(targetD));
-
-  const dW = newW - oldW;
-  const dH = newH - oldH;
-  const dD = newD - oldD;
-  if (Math.abs(dW) < 0.5 && Math.abs(dH) < 0.5 && Math.abs(dD) < 0.5) {
-    return { parts, fasteners };
+export function extractGroupYawDeg(
+  members: FurniturePart[],
+  fallbackDeg = 0
+): number {
+  const counts = new Map<number, number>();
+  for (const p of members) {
+    if (p.kind === 'appliance' || p.hardwareTag === 'leg' || p.hardwareTag === 'wall_hanger') continue;
+    const rx = Math.abs(p.rotation?.[0] ?? 0);
+    const rz = Math.abs(p.rotation?.[2] ?? 0);
+    if (rx > 2 || rz > 2) continue;
+    const ry = normalizeYawDeg(p.rotation?.[1] ?? 0);
+    const bucket = Math.round(ry * 2) / 2;
+    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
   }
-
-  const centerX = (bounds.minX + bounds.maxX) / 2;
-  const baseY = bounds.minY;
-  const centerZ = (bounds.minZ + bounds.maxZ) / 2;
-  const changedIds = new Set<string>();
-
-  const nextParts = parts.map((p) => {
-    if (p.groupId !== groupId) return p;
-    changedIds.add(p.id);
-
-    const isThinX = p.width <= 42 && p.width < p.height && p.width < p.depth;
-    const isThinY = p.height <= 42 && p.height < p.width && p.height < p.depth;
-    const isThinZ = p.depth <= 42 && p.depth < p.width && p.depth < p.height;
-    const isProfileLeg =
-      p.hardwareTag === 'leg' ||
-      (p.kind === 'profile' && p.width <= 60 && p.depth <= 60);
-
-    let nextW = p.width;
-    let nextX = p.position[0];
-    if (isThinX || isProfileLeg) {
-      const rel = (p.position[0] - centerX) / (oldW / 2);
-      nextX = centerX + rel * (newW / 2);
-      if (Math.abs(p.position[0] - p.width / 2 - bounds.minX) < 3) {
-        nextX = centerX - newW / 2 + p.width / 2;
-      } else if (Math.abs(p.position[0] + p.width / 2 - bounds.maxX) < 3) {
-        nextX = centerX + newW / 2 - p.width / 2;
-      }
-    } else if (p.width >= oldW * 0.72) {
-      nextW = Math.max(40, Math.round(p.width + dW));
-      nextX = centerX + (p.position[0] - centerX);
-    } else {
-      const ratioX = newW / oldW;
-      nextW = Math.max(40, Math.round(p.width * ratioX));
-      nextX = centerX + (p.position[0] - centerX) * ratioX;
+  if (counts.size === 0) return normalizeYawDeg(fallbackDeg);
+  let bestYaw = normalizeYawDeg(fallbackDeg);
+  let bestCount = -1;
+  for (const [yaw, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      bestCount = cnt;
+      bestYaw = yaw;
     }
+  }
+  return bestYaw;
+}
 
-    let nextH = p.height;
-    let nextY = p.position[1];
-    if (isThinY) {
-      const relY = (p.position[1] - baseY) / oldH;
-      nextY = baseY + relY * newH;
-      if (Math.abs(p.position[1] - p.height / 2 - baseY) < 3) {
-        nextY = baseY + p.height / 2;
-      } else if (Math.abs(p.position[1] + p.height / 2 - bounds.maxY) < 3) {
-        nextY = baseY + newH - p.height / 2;
-      }
-    } else if (isProfileLeg || p.name.toLowerCase().includes('cokół')) {
-      nextH = p.height;
-      nextY = p.position[1];
-    } else if (p.height >= oldH * 0.65) {
-      nextH = Math.max(40, Math.round(p.height + dH));
-      nextY = p.position[1] + dH / 2;
-    } else {
-      const ratioY = newH / oldH;
-      nextH = Math.max(40, Math.round(p.height * ratioY));
-      nextY = baseY + (p.position[1] - baseY) * ratioY;
-    }
+/**
+ * Rigidly transforms parts from local space into world space (Y rotation around pivot + translation).
+ * Fasteners stored in each part's local coordinate frame stay 100% invariant under this transform!
+ */
+export function applyRigidYawTransform(
+  parts: FurniturePart[],
+  pivotLocal: [number, number, number],
+  worldOrigin: [number, number, number],
+  yawDeg: number
+): FurniturePart[] {
+  const cleanYaw = normalizeYawDeg(yawDeg);
+  const hasYaw = Math.abs(cleanYaw) > 0.05;
+  const qYaw = hasYaw
+    ? new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 1, 0),
+        THREE.MathUtils.degToRad(cleanYaw)
+      )
+    : null;
 
-    let nextD = p.depth;
-    let nextZ = p.position[2];
-    if (isThinZ || isProfileLeg) {
-      const relZ = (p.position[2] - centerZ) / (oldD / 2);
-      nextZ = centerZ + relZ * (newD / 2);
-      if (Math.abs(p.position[2] - p.depth / 2 - bounds.minZ) < 3) {
-        nextZ = centerZ - newD / 2 + p.depth / 2;
-      } else if (Math.abs(p.position[2] + p.depth / 2 - bounds.maxZ) < 3) {
-        nextZ = centerZ + newD / 2 - p.depth / 2;
-      }
-    } else if (p.depth >= oldD * 0.68) {
-      nextD = Math.max(60, Math.round(p.depth + dD));
-      nextZ = centerZ + (p.position[2] - centerZ);
-    } else {
-      const ratioZ = newD / oldD;
-      nextD = Math.max(60, Math.round(p.depth * ratioZ));
-      nextZ = centerZ + (p.position[2] - centerZ) * ratioZ;
+  return parts.map((p) => {
+    const v = new THREE.Vector3(
+      p.position[0] - pivotLocal[0],
+      p.position[1] - pivotLocal[1],
+      p.position[2] - pivotLocal[2]
+    );
+    if (qYaw) v.applyQuaternion(qYaw);
+
+    let nextRot: [number, number, number] = [...p.rotation];
+    if (qYaw) {
+      const qCurr = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(
+          THREE.MathUtils.degToRad(p.rotation[0]),
+          THREE.MathUtils.degToRad(p.rotation[1]),
+          THREE.MathUtils.degToRad(p.rotation[2]),
+          'XYZ'
+        )
+      );
+      const qNext = qYaw.clone().multiply(qCurr);
+      const eNext = new THREE.Euler().setFromQuaternion(qNext, 'XYZ');
+      nextRot = [
+        normalizeYawDeg(THREE.MathUtils.radToDeg(eNext.x)),
+        normalizeYawDeg(THREE.MathUtils.radToDeg(eNext.y)),
+        normalizeYawDeg(THREE.MathUtils.radToDeg(eNext.z)),
+      ];
     }
 
     return {
       ...p,
-      width: Math.round(nextW),
-      height: Math.round(nextH),
-      depth: Math.round(nextD),
       position: [
-        Math.round(nextX * 10) / 10,
-        Math.max(Math.round(nextH / 2), Math.round(nextY * 10) / 10),
-        Math.round(nextZ * 10) / 10,
+        Math.round((worldOrigin[0] + v.x) * 10) / 10,
+        Math.round((worldOrigin[1] + v.y) * 10) / 10,
+        Math.round((worldOrigin[2] + v.z) * 10) / 10,
       ] as [number, number, number],
+      rotation: nextRot,
     };
   });
-
-  const synced = syncFastenersWithParts(parts, nextParts, fasteners, changedIds);
-  return { parts: nextParts, fasteners: synced.fasteners };
 }
 
 /**
@@ -3004,9 +3262,271 @@ function getCorpusBounds(parts: FurniturePart[]): {
 }
 
 /**
+ * Commercial Smart Resize for any grouped non-parametric assembly (PRO100 / Polyboard style):
+ * Un-rotates the group into its local frame before scaling so 90°/180° rotated groups NEVER
+ * stretch board thicknesses! Also scales `customPolygon` / `customHoles` vertices cleanly and
+ * preserves plinths via semantic `hardwareTag` metadata.
+ */
+export function smartResizeGroup(
+  parts: FurniturePart[],
+  fasteners: Fastener[],
+  groupId: string,
+  targetW: number,
+  targetH: number,
+  targetD: number
+): { parts: FurniturePart[]; fasteners: Fastener[] } {
+  const members = parts.filter((p) => p.groupId === groupId);
+  if (members.length === 0) return { parts, fasteners };
+
+  const yawDeg = extractGroupYawDeg(members, 0);
+  const worldBounds = getGroupBoundingSizeMm(parts, groupId);
+  if (!worldBounds) return { parts, fasteners };
+
+  const worldCenter: [number, number, number] = [
+    (worldBounds.minX + worldBounds.maxX) / 2,
+    worldBounds.minY,
+    (worldBounds.minZ + worldBounds.maxZ) / 2,
+  ];
+
+  // Transform members into un-rotated local group space around worldCenter
+  const localMembers = applyRigidYawTransform(members, worldCenter, [0, 0, 0], -yawDeg);
+  const localMap = new Map(localMembers.map((m) => [m.id, m]));
+
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+  for (const p of localMembers) {
+    const b = getPartWorldBox(p);
+    minX = Math.min(minX, b.minX);
+    maxX = Math.max(maxX, b.maxX);
+    minY = Math.min(minY, b.minY);
+    maxY = Math.max(maxY, b.maxY);
+    minZ = Math.min(minZ, b.minZ);
+    maxZ = Math.max(maxZ, b.maxZ);
+  }
+
+  // If the group is rotated ±90°, the caller's world targetW / targetD correspond to local D / W
+  const absYaw = Math.abs(yawDeg);
+  const isQuarterTurn = absYaw > 45 && absYaw < 135;
+  const localTargetW = isQuarterTurn ? targetD : targetW;
+  const localTargetD = isQuarterTurn ? targetW : targetD;
+
+  const oldW = Math.max(40, maxX - minX);
+  const oldH = Math.max(40, maxY - minY);
+  const oldD = Math.max(40, maxZ - minZ);
+
+  const newW = Math.max(120, Math.round(localTargetW));
+  const newH = Math.max(120, Math.round(targetH));
+  const newD = Math.max(120, Math.round(localTargetD));
+
+  const dW = newW - oldW;
+  const dH = newH - oldH;
+  const dD = newD - oldD;
+  if (Math.abs(dW) < 0.5 && Math.abs(dH) < 0.5 && Math.abs(dD) < 0.5) {
+    return { parts, fasteners };
+  }
+
+  const centerX = (minX + maxX) / 2;
+  const baseY = minY;
+  const centerZ = (minZ + maxZ) / 2;
+  const changedIds = new Set<string>();
+
+  const resizedLocal: FurniturePart[] = localMembers.map((p) => {
+    changedIds.add(p.id);
+    const isThinX = p.width <= 42 && p.width < p.height && p.width < p.depth;
+    const isThinY = p.height <= 42 && p.height < p.width && p.height < p.depth;
+    const isThinZ = p.depth <= 42 && p.depth < p.width && p.depth < p.height;
+    const isProfileLeg =
+      p.hardwareTag === 'leg' ||
+      (p.kind === 'profile' && p.width <= 60 && p.depth <= 60);
+    const isPlinth =
+      p.hardwareTag === 'plinth_clip' ||
+      p.hardwareTag === 'leg' ||
+      p.name.toLowerCase().includes('cokół');
+
+    let nextW = p.width;
+    let nextX = p.position[0];
+    if (isThinX || isProfileLeg) {
+      const rel = (p.position[0] - centerX) / (oldW / 2);
+      nextX = centerX + rel * (newW / 2);
+      if (Math.abs(p.position[0] - p.width / 2 - minX) < 3) {
+        nextX = centerX - newW / 2 + p.width / 2;
+      } else if (Math.abs(p.position[0] + p.width / 2 - maxX) < 3) {
+        nextX = centerX + newW / 2 - p.width / 2;
+      }
+    } else if (p.width >= oldW * 0.72) {
+      nextW = Math.max(40, Math.round(p.width + dW));
+      nextX = centerX + (p.position[0] - centerX);
+    } else {
+      const ratioX = newW / oldW;
+      nextW = Math.max(40, Math.round(p.width * ratioX));
+      nextX = centerX + (p.position[0] - centerX) * ratioX;
+    }
+
+    let nextH = p.height;
+    let nextY = p.position[1];
+    if (isThinY) {
+      const relY = (p.position[1] - baseY) / oldH;
+      nextY = baseY + relY * newH;
+      if (Math.abs(p.position[1] - p.height / 2 - baseY) < 3) {
+        nextY = baseY + p.height / 2;
+      } else if (Math.abs(p.position[1] + p.height / 2 - maxY) < 3) {
+        nextY = baseY + newH - p.height / 2;
+      }
+    } else if (isPlinth) {
+      nextH = p.height;
+      nextY = p.position[1];
+    } else if (p.height >= oldH * 0.65) {
+      nextH = Math.max(40, Math.round(p.height + dH));
+      nextY = p.position[1] + dH / 2;
+    } else {
+      const ratioY = newH / oldH;
+      nextH = Math.max(40, Math.round(p.height * ratioY));
+      nextY = baseY + (p.position[1] - baseY) * ratioY;
+    }
+
+    let nextD = p.depth;
+    let nextZ = p.position[2];
+    if (isThinZ || isProfileLeg) {
+      const relZ = (p.position[2] - centerZ) / (oldD / 2);
+      nextZ = centerZ + relZ * (newD / 2);
+      if (Math.abs(p.position[2] - p.depth / 2 - minZ) < 3) {
+        nextZ = centerZ - newD / 2 + p.depth / 2;
+      } else if (Math.abs(p.position[2] + p.depth / 2 - maxZ) < 3) {
+        nextZ = centerZ + newD / 2 - p.depth / 2;
+      }
+    } else if (p.depth >= oldD * 0.68) {
+      nextD = Math.max(60, Math.round(p.depth + dD));
+      nextZ = centerZ + (p.position[2] - centerZ);
+    } else {
+      const ratioZ = newD / oldD;
+      nextD = Math.max(60, Math.round(p.depth * ratioZ));
+      nextZ = centerZ + (p.position[2] - centerZ) * ratioZ;
+    }
+
+    const scalePolyX = p.width > 0 ? nextW / p.width : 1;
+    const scalePolyY = p.height > 0 ? nextH / p.height : 1;
+    const nextPoly =
+      p.customPolygon && p.customPolygon.length >= 3
+        ? p.customPolygon.map(
+            ([vx, vy]) =>
+              [
+                Math.round(vx * scalePolyX * 10) / 10,
+                Math.round(vy * scalePolyY * 10) / 10,
+              ] as [number, number]
+          )
+        : p.customPolygon;
+    const nextHoles =
+      p.customHoles && p.customHoles.length > 0
+        ? p.customHoles.map((ring) =>
+            ring.map(
+              ([vx, vy]) =>
+                [
+                  Math.round(vx * scalePolyX * 10) / 10,
+                  Math.round(vy * scalePolyY * 10) / 10,
+                ] as [number, number]
+            )
+          )
+        : p.customHoles;
+
+    return {
+      ...p,
+      width: Math.round(nextW),
+      height: Math.round(nextH),
+      depth: Math.round(nextD),
+      customPolygon: nextPoly,
+      customHoles: nextHoles,
+      position: [
+        Math.round(nextX * 10) / 10,
+        Math.round(nextY * 10) / 10,
+        Math.round(nextZ * 10) / 10,
+      ] as [number, number, number],
+    };
+  });
+
+  // Transform resized local parts back to world coordinates around worldCenter
+  const resizedWorld = applyRigidYawTransform(resizedLocal, [0, 0, 0], worldCenter, yawDeg);
+  const resizedWorldMap = new Map(resizedWorld.map((p) => [p.id, p]));
+  void localMap;
+
+  const nextParts = parts.map((p) => resizedWorldMap.get(p.id) ?? p);
+  const synced = syncFastenersWithParts(parts, nextParts, fasteners, changedIds);
+  return { parts: nextParts, fasteners: synced.fasteners };
+}
+
+/**
+ * Fast O(1) analytical footprint estimator for smart placement (avoids building full 3D geometry just to measure AABB).
+ */
+export function estimateCabinetCorpusFootprint(cfg: ParametricCabinetConfig): {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+} {
+  const W = Math.max(CABINET_LIMITS.widthMm.min, Math.round(cfg.widthMm));
+  const D = Math.max(CABINET_LIMITS.depthMm.min, Math.round(cfg.depthMm));
+  const t = Math.max(CABINET_LIMITS.boardThicknessMm.min, Math.round(cfg.boardThicknessMm));
+  const caps = getPresetCapabilities(cfg.preset);
+  const fillerW =
+    caps.supportsWallFiller && cfg.wallFillerSide !== 'none'
+      ? Math.max(18, Math.min(180, Math.round(cfg.wallFillerWidthMm || 45)))
+      : 0;
+  const leftExtra =
+    cfg.wallFillerSide === 'left' || cfg.wallFillerSide === 'both' ? fillerW : 0;
+  const rightExtra =
+    cfg.wallFillerSide === 'right' || cfg.wallFillerSide === 'both' ? fillerW : 0;
+  const backExtra =
+    cfg.backType === 'hdf_nailed' && caps.supportsBack
+      ? 3
+      : cfg.preset === 'kitchen_island'
+        ? t
+        : 0;
+  const frontExtra =
+    cfg.frontType === 'overlay' && cfg.doorMode !== 'none' ? t + 1 : 0;
+  return {
+    minX: -W / 2 - leftExtra,
+    maxX: W / 2 + rightExtra,
+    minZ: -D / 2 - backExtra,
+    maxZ: D / 2 + frontExtra,
+  };
+}
+
+/** Extracts effective inner room X/Z bounds from either custom polygonal `floorPoints` or legacy rectangular dims */
+function getRoomPlacementBounds(room: RoomConfig | undefined): {
+  minX: number;
+  maxX: number;
+  backWallZ: number | null;
+} | null {
+  if (!room?.enabled) return null;
+  if (room.floorPoints && room.floorPoints.length >= 3) {
+    let minX = Infinity,
+      maxX = -Infinity,
+      minZ = Infinity;
+    for (const pt of room.floorPoints) {
+      minX = Math.min(minX, pt.xMm);
+      maxX = Math.max(maxX, pt.xMm);
+      minZ = Math.min(minZ, pt.zMm);
+    }
+    return {
+      minX,
+      maxX,
+      backWallZ: room.showBackWall ? minZ : null,
+    };
+  }
+  return {
+    minX: -room.widthMm / 2,
+    maxX: room.widthMm / 2,
+    backWallZ: room.showBackWall ? room.backWallZMm : null,
+  };
+}
+
+/**
  * PRO100 / KD Max style smart placement for new parametric cabinets:
- * Automatically aligns a newly inserted module flush next to the selected cabinet
- * (or the rightmost compatible-elevation cabinet in a row), or against the alcove walls.
+ * Uses fast analytical footprint + polygonal room bounds to align new modules flush next to
+ * the selected cabinet (or rightmost compatible-elevation cabinet in a row), or against alcove walls.
  */
 export function computeSmartCabinetPlacement(
   cfg: ParametricCabinetConfig,
@@ -3015,31 +3535,32 @@ export function computeSmartCabinetPlacement(
   room: RoomConfig | undefined,
   mode: CabinetPlacementMode = 'auto'
 ): { offsetXmm: number; offsetZmm: number; label: string } {
-  // Measure new cabinet footprint at origin (including optional wall fillers or dishwasher end gable)
-  const preview = buildParametricCabinet({ ...cfg, autoFasteners: false }, 0, 0);
-  const newBounds = getCorpusBounds(preview.parts);
-  const newMinX = newBounds ? newBounds.minX : -cfg.widthMm / 2;
-  const newMaxX = newBounds ? newBounds.maxX : cfg.widthMm / 2;
-  const newMinZ = newBounds ? newBounds.minZ : -cfg.depthMm / 2;
+  const fp = estimateCabinetCorpusFootprint(cfg);
+  const newMinX = fp.minX;
+  const newMaxX = fp.maxX;
+  const newMinZ = fp.minZ;
 
   if (mode === 'center') {
     return { offsetXmm: 0, offsetZmm: 0, label: 'Środek sceny (0, 0)' };
   }
 
   const isWallHanging = cfg.elevationYmm >= 900;
-  const backWallZ = room?.enabled && room.showBackWall ? room.backWallZMm : null;
+  const roomBounds = getRoomPlacementBounds(room);
+  const backWallZ = roomBounds ? roomBounds.backWallZ : null;
 
   if (mode === 'back_wall') {
     const targetZ = backWallZ !== null ? Math.round(backWallZ - newMinZ) : 0;
+    const centerX = roomBounds ? Math.round((roomBounds.minX + roomBounds.maxX) / 2) : 0;
     return {
-      offsetXmm: 0,
+      offsetXmm: centerX,
       offsetZmm: targetZ,
       label: backWallZ !== null ? 'Wyśrodkowana przy ścianie tylnej' : 'Wyśrodkowana (X: 0)',
     };
   }
 
-  // Find anchor assembly (selected group/part first, else rightmost/leftmost compatible row)
-  const findAnchor = (preferLeftmost: boolean): { bounds: NonNullable<ReturnType<typeof getCorpusBounds>>; name: string } | null => {
+  const findAnchor = (
+    preferLeftmost: boolean
+  ): { bounds: NonNullable<ReturnType<typeof getCorpusBounds>>; name: string } | null => {
     if (existingParts.length === 0) return null;
 
     if (selectedPartId) {
@@ -3058,7 +3579,6 @@ export function computeSmartCabinetPlacement(
       }
     }
 
-    // Group existing parts into logical assemblies (by groupId, or standalone)
     const buckets = new Map<string, FurniturePart[]>();
     for (const p of existingParts) {
       const key = p.groupId ?? `__all__`;
@@ -3085,32 +3605,28 @@ export function computeSmartCabinetPlacement(
   if (mode === 'left') {
     const anchor = findAnchor(true);
     if (anchor) {
-      const offsetXmm = Math.round(anchor.bounds.minX - newMaxX);
-      const offsetZmm = Math.round(anchor.bounds.minZ - newMinZ);
       return {
-        offsetXmm,
-        offsetZmm,
+        offsetXmm: Math.round(anchor.bounds.minX - newMaxX),
+        offsetZmm: Math.round(anchor.bounds.minZ - newMinZ),
         label: `Obok z lewej: ${anchor.name}`,
       };
     }
   }
 
-  // 'auto' or 'right'
   const anchor = findAnchor(false);
   if (anchor) {
-    // Check if placing on the right would exceed the enabled room right wall; if so, try left side in 'auto'
     const rightOffsetX = Math.round(anchor.bounds.maxX - newMinX);
     const alignedZ = Math.round(anchor.bounds.minZ - newMinZ);
     if (
       mode === 'auto' &&
-      room?.enabled &&
-      room.showRightWall &&
-      rightOffsetX + newMaxX > room.widthMm / 2 + 2
+      roomBounds &&
+      room?.showRightWall &&
+      rightOffsetX + newMaxX > roomBounds.maxX + 2
     ) {
       const leftAnchor = findAnchor(true);
       if (leftAnchor) {
         const leftOffsetX = Math.round(leftAnchor.bounds.minX - newMaxX);
-        if (leftOffsetX + newMinX >= -room.widthMm / 2 - 2) {
+        if (leftOffsetX + newMinX >= roomBounds.minX - 2) {
           return {
             offsetXmm: leftOffsetX,
             offsetZmm: Math.round(leftAnchor.bounds.minZ - newMinZ),
@@ -3126,19 +3642,17 @@ export function computeSmartCabinetPlacement(
     };
   }
 
-  // No compatible existing cabinets yet — snap cleanly to room alcove walls if enabled
-  if (room?.enabled) {
+  if (roomBounds) {
     const offsetZmm = backWallZ !== null ? Math.round(backWallZ - newMinZ) : 0;
-    if (room.showLeftWall) {
-      const offsetXmm = Math.round(-room.widthMm / 2 - newMinX);
+    if (room?.showLeftWall) {
       return {
-        offsetXmm,
+        offsetXmm: Math.round(roomBounds.minX - newMinX),
         offsetZmm,
         label: 'Przy lewej i tylnej ścianie wnęki',
       };
     }
     return {
-      offsetXmm: 0,
+      offsetXmm: Math.round((roomBounds.minX + roomBounds.maxX) / 2),
       offsetZmm,
       label: 'Przy tylnej ścianie wnęki',
     };
@@ -3148,42 +3662,406 @@ export function computeSmartCabinetPlacement(
 }
 
 /**
- * Rebuilds an existing parametric cabinet group in place after the user re-opens
- * it in CabinetBuilderModal (preserving its world X center and rear Z alignment!).
+ * Fast metadata-only rename for a parametric cabinet (ZERO geometry rebuild, ZERO fastener recalc!).
+ */
+export function renameParametricCabinetInPlace(
+  existingParts: FurniturePart[],
+  groupId: string,
+  oldName: string,
+  nextName: string
+): FurniturePart[] {
+  const fromPrefix = `${oldName} — `;
+  const toPrefix = `${nextName} — `;
+  return existingParts.map((p) => {
+    if (p.groupId !== groupId) return p;
+    if (p.name.startsWith(fromPrefix)) {
+      return { ...p, name: toPrefix + p.name.slice(fromPrefix.length) };
+    }
+    const dashIdx = p.name.indexOf(' — ');
+    if (dashIdx >= 0) {
+      return { ...p, name: toPrefix + p.name.slice(dashIdx + 3) };
+    }
+    return p;
+  });
+}
+
+/**
+ * Single-pass, transform-preserving parametric cabinet rebuild:
+ * - Preserves Y-axis rotation (`rotationYDeg` or inferred from existing corpus) — NEVER snaps rotated cabinets back to 0°!
+ * - Preserves manual vertical elevation when user moved cabinet in 3D (unless `elevationYmm` was explicitly changed)
+ * - Anchors width changes cleanly to `left | center | right` edge in the cabinet's LOCAL frame
+ * - Anchors rear wall face (`local minZ`) so depth changes grow forward cleanly away from the wall
+ * - Carries forward manual per-part overrides (`cutouts`, `joinery`, `locked`, `hidden`) via deterministic IDs
+ * - Preserves & resyncs cross-cabinet fasteners connecting this module to adjacent modules
+ * - Optionally cascades/shifts aligned neighboring cabinets when `cascadeNeighbors` is enabled
  */
 export function rebuildParametricCabinetInPlace(
   existingParts: FurniturePart[],
   existingFasteners: Fastener[],
   groupId: string,
-  nextCfg: ParametricCabinetConfig
-): { parts: FurniturePart[]; fasteners: Fastener[]; newPartIds: string[] } {
+  nextCfg: ParametricCabinetConfig,
+  prevCfg?: ParametricCabinetConfig
+): {
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  newPartIds: string[];
+  syncedConfig: ParametricCabinetConfig;
+  shiftedNeighborsCount: number;
+} {
   const oldMembers = existingParts.filter((p) => p.groupId === groupId);
   const oldMemberIds = new Set(oldMembers.map((p) => p.id));
-  const oldBounds = getCorpusBounds(oldMembers);
 
-  const preview = buildParametricCabinet({ ...nextCfg, autoFasteners: false }, 0, 0, groupId);
-  const newBounds = getCorpusBounds(preview.parts);
-
-  let offsetXmm = 0;
-  let offsetZmm = 0;
-  if (oldBounds && newBounds) {
-    const oldCenterX = (oldBounds.minX + oldBounds.maxX) / 2;
-    const newCenterX = (newBounds.minX + newBounds.maxX) / 2;
-    offsetXmm = Math.round(oldCenterX - newCenterX);
-    // Anchor rear face so depth changes grow forward cleanly away from the wall
-    offsetZmm = Math.round(oldBounds.minZ - newBounds.minZ);
+  // Detect fast rename-only change (no geometric/hardware/material mutation)
+  if (prevCfg && oldMembers.length > 0) {
+    const stripName = (c: ParametricCabinetConfig) => {
+      const { name: _n, ...rest } = c;
+      void _n;
+      return JSON.stringify(rest);
+    };
+    if (prevCfg.name !== nextCfg.name && stripName(prevCfg) === stripName(nextCfg)) {
+      const renamedParts = renameParametricCabinetInPlace(
+        existingParts,
+        groupId,
+        prevCfg.name,
+        nextCfg.name
+      );
+      return {
+        parts: renamedParts,
+        fasteners: existingFasteners,
+        newPartIds: oldMembers.map((p) => p.id),
+        syncedConfig: structuredClone(nextCfg),
+        shiftedNeighborsCount: 0,
+      };
+    }
   }
 
-  const rebuilt = buildParametricCabinet(nextCfg, offsetXmm, offsetZmm, groupId);
+  // 1. Infer real world transform (yaw + world center + actual elevation Y)
+  const yawDeg = extractGroupYawDeg(oldMembers, nextCfg.rotationYDeg ?? prevCfg?.rotationYDeg ?? 0);
+  const oldWorldBounds = getCorpusBounds(oldMembers);
+  const oldWorldCenter: [number, number, number] = oldWorldBounds
+    ? [
+        (oldWorldBounds.minX + oldWorldBounds.maxX) / 2,
+        0,
+        (oldWorldBounds.minZ + oldWorldBounds.maxZ) / 2,
+      ]
+    : [0, 0, 0];
 
-  const keptParts = existingParts.filter((p) => !oldMemberIds.has(p.id));
-  const keptFasteners = existingFasteners.filter(
-    (f) => !oldMemberIds.has(f.partId) && !(f.targetPartId && oldMemberIds.has(f.targetPartId))
+  // Un-rotate old members into local frame around oldWorldCenter so we measure true local edges even at 90°/180°
+  const oldLocalMembers =
+    oldMembers.length > 0
+      ? applyRigidYawTransform(oldMembers, oldWorldCenter, [0, 0, 0], -yawDeg)
+      : [];
+  const oldLocalBounds = getCorpusBounds(oldLocalMembers);
+
+  // Sync actual floor elevation Y if user vertically dragged cabinet in 3D without editing elevationYmm field
+  const elevationExplicitlyChanged =
+    prevCfg !== undefined &&
+    Math.abs((prevCfg.elevationYmm ?? 0) - (nextCfg.elevationYmm ?? 0)) > 0.5;
+  const effectiveElevationY =
+    !elevationExplicitlyChanged && oldLocalBounds
+      ? Math.max(0, Math.round(oldLocalBounds.minY))
+      : Math.max(0, Math.round(nextCfg.elevationYmm));
+
+  const effectiveCfg: ParametricCabinetConfig = {
+    ...structuredClone(nextCfg),
+    elevationYmm: effectiveElevationY,
+    rotationYDeg: yawDeg,
+  };
+
+  // 2. SINGLE-PASS build in local origin (0, 0) — fasteners are already in part-local coordinates!
+  const rebuiltLocal = buildParametricCabinet(effectiveCfg, 0, 0, groupId);
+  const newLocalBounds = getCorpusBounds(rebuiltLocal.parts);
+
+  // 3. Align local X (respecting resizeAnchor) and local rear Z face
+  let localShiftX = 0;
+  let localShiftZ = 0;
+  let deltaWidthMm = 0;
+  const anchor: ResizeAnchorMode = effectiveCfg.resizeAnchor ?? 'center';
+  if (oldLocalBounds && newLocalBounds) {
+    const oldLocalW = oldLocalBounds.maxX - oldLocalBounds.minX;
+    const newLocalW = newLocalBounds.maxX - newLocalBounds.minX;
+    deltaWidthMm = Math.round(newLocalW - oldLocalW);
+
+    if (anchor === 'left') {
+      localShiftX = Math.round((oldLocalBounds.minX - newLocalBounds.minX) * 10) / 10;
+    } else if (anchor === 'right') {
+      localShiftX = Math.round((oldLocalBounds.maxX - newLocalBounds.maxX) * 10) / 10;
+    } else {
+      const oldCx = (oldLocalBounds.minX + oldLocalBounds.maxX) / 2;
+      const newCx = (newLocalBounds.minX + newLocalBounds.maxX) / 2;
+      localShiftX = Math.round((oldCx - newCx) * 10) / 10;
+    }
+    // Anchor rear face so depth changes grow forward cleanly away from the wall
+    localShiftZ = Math.round((oldLocalBounds.minZ - newLocalBounds.minZ) * 10) / 10;
+  }
+
+  const shiftedLocalParts = rebuiltLocal.parts.map((p) => ({
+    ...p,
+    position: [
+      Math.round((p.position[0] + localShiftX) * 10) / 10,
+      p.position[1],
+      Math.round((p.position[2] + localShiftZ) * 10) / 10,
+    ] as [number, number, number],
+  }));
+
+  // 4. Carry forward manual per-part overrides (user cutouts, joinery, lock/hide) by deterministic ID or legacy role suffix
+  const oldById = new Map(oldMembers.map((p) => [p.id, p]));
+  const oldByNameSuffix = new Map<string, FurniturePart>();
+  for (const p of oldMembers) {
+    const idx = p.name.indexOf(' — ');
+    if (idx >= 0) {
+      const suffix = p.name.slice(idx + 3);
+      if (!oldByNameSuffix.has(suffix)) oldByNameSuffix.set(suffix, p);
+    }
+  }
+  const legacyIdRemap = new Map<string, string>();
+
+  const partsWithOverrides = shiftedLocalParts.map((nextP) => {
+    let matchedOld = oldById.get(nextP.id);
+    if (!matchedOld) {
+      const idx = nextP.name.indexOf(' — ');
+      if (idx >= 0) {
+        const candidate = oldByNameSuffix.get(nextP.name.slice(idx + 3));
+        if (candidate && candidate.kind === nextP.kind) {
+          matchedOld = candidate;
+          legacyIdRemap.set(candidate.id, nextP.id);
+        }
+      }
+    }
+    if (!matchedOld) return nextP;
+
+    const mergedCutouts = (() => {
+      const gen = nextP.cutouts ?? [];
+      const old = matchedOld.cutouts ?? [];
+      if (old.length === 0) return nextP.cutouts;
+      const genIds = new Set(gen.map((c) => c.id));
+      const userAdded = old.filter(
+        (c) => !genIds.has(c.id) && !c.id.startsWith('sink_cutout_')
+      );
+      return userAdded.length > 0 ? [...gen, ...userAdded] : nextP.cutouts;
+    })();
+
+    return {
+      ...nextP,
+      cutouts: mergedCutouts,
+      joinery: matchedOld.joinery && matchedOld.joinery.length > 0 ? matchedOld.joinery : nextP.joinery,
+      locked: matchedOld.locked,
+      hidden: matchedOld.hidden,
+    };
+  });
+
+  // 5. Transform rebuilt parts from local frame back into world space with preserved yawDeg!
+  const rebuiltWorldParts = applyRigidYawTransform(
+    partsWithOverrides,
+    [0, 0, 0],
+    oldWorldCenter,
+    yawDeg
   );
+  const newPartIdSet = new Set(rebuiltWorldParts.map((p) => p.id));
+
+  // 6. Optional Neighbor Cascade along the cabinet's local X row axis
+  let keptParts = existingParts.filter((p) => !oldMemberIds.has(p.id));
+  const shiftedNeighborPartIds = new Set<string>();
+  let shiftedNeighborsCount = 0;
+
+  if (
+    effectiveCfg.cascadeNeighbors &&
+    Math.abs(deltaWidthMm) >= 1 &&
+    (anchor === 'left' || anchor === 'right') &&
+    oldLocalBounds
+  ) {
+    const pushDirLocalX = anchor === 'left' ? 1 : -1;
+    const shiftAmountLocalX = pushDirLocalX * deltaWidthMm;
+    const yawRad = THREE.MathUtils.degToRad(yawDeg);
+    // Local +X unit vector rotated around Y by yawDeg is (cos(yaw), 0, -sin(yaw))
+    const worldShiftX = Math.round(Math.cos(yawRad) * shiftAmountLocalX * 10) / 10;
+    const worldShiftZ = Math.round(-Math.sin(yawRad) * shiftAmountLocalX * 10) / 10;
+
+    // Group other parts by groupId (ignore ungrouped single loose boards)
+    const neighborGroups = new Map<string, FurniturePart[]>();
+    for (const p of keptParts) {
+      if (!p.groupId || p.locked) continue;
+      const list = neighborGroups.get(p.groupId) ?? [];
+      list.push(p);
+      neighborGroups.set(p.groupId, list);
+    }
+
+    const groupsToShift = new Set<string>();
+    for (const [nGroupId, nMembers] of neighborGroups.entries()) {
+      const nYaw = extractGroupYawDeg(nMembers, 0);
+      const yawDiff = Math.abs(normalizeYawDeg(nYaw - yawDeg));
+      if (yawDiff > 5) continue;
+
+      const nLocal = applyRigidYawTransform(nMembers, oldWorldCenter, [0, 0, 0], -yawDeg);
+      const nb = getCorpusBounds(nLocal);
+      if (!nb) continue;
+
+      // Same elevation band & same row depth alignment
+      const yOverlap =
+        Math.min(nb.maxY, oldLocalBounds.maxY) - Math.max(nb.minY, oldLocalBounds.minY) > 100;
+      const zAligned = Math.abs(nb.minZ - oldLocalBounds.minZ) <= 180;
+      if (!yOverlap || !zAligned) continue;
+
+      const isOnPushSide =
+        pushDirLocalX > 0
+          ? nb.minX >= oldLocalBounds.maxX - 15
+          : nb.maxX <= oldLocalBounds.minX + 15;
+      if (isOnPushSide) {
+        groupsToShift.add(nGroupId);
+      }
+    }
+
+    if (groupsToShift.size > 0) {
+      shiftedNeighborsCount = groupsToShift.size;
+      keptParts = keptParts.map((p) => {
+        if (!p.groupId || !groupsToShift.has(p.groupId)) return p;
+        shiftedNeighborPartIds.add(p.id);
+        return {
+          ...p,
+          position: [
+            Math.round((p.position[0] + worldShiftX) * 10) / 10,
+            p.position[1],
+            Math.round((p.position[2] + worldShiftZ) * 10) / 10,
+          ] as [number, number, number],
+        };
+      });
+    }
+  }
+
+  // 7. Preserve external & cross-cabinet fasteners (remapping legacy IDs if matched)
+  const keptExternalFasteners: Fastener[] = [];
+  const crossFastenerIds = new Set<string>();
+  for (const f of existingFasteners) {
+    const mappedPartId = legacyIdRemap.get(f.partId) ?? f.partId;
+    const mappedTargetId = f.targetPartId
+      ? legacyIdRemap.get(f.targetPartId) ?? f.targetPartId
+      : undefined;
+    const partWasOld = oldMemberIds.has(f.partId);
+    const targetWasOld = Boolean(f.targetPartId && oldMemberIds.has(f.targetPartId));
+
+    if (!partWasOld && !targetWasOld) {
+      keptExternalFasteners.push(f);
+    } else if (partWasOld !== targetWasOld) {
+      // Cross-cabinet fastener connecting this cabinet to an external part — preserve if its endpoint still exists!
+      const partExists = !partWasOld || newPartIdSet.has(mappedPartId);
+      const targetExists = !targetWasOld || (mappedTargetId ? newPartIdSet.has(mappedTargetId) : false);
+      if (partExists && targetExists) {
+        keptExternalFasteners.push({
+          ...f,
+          partId: mappedPartId,
+          targetPartId: mappedTargetId,
+        });
+        crossFastenerIds.add(mappedPartId);
+      }
+    }
+  }
+
+  const finalParts = [...keptParts, ...rebuiltWorldParts];
+  let finalExternalFasteners = keptExternalFasteners;
+  if (crossFastenerIds.size > 0 || shiftedNeighborPartIds.size > 0) {
+    const dirtyIds = new Set([...crossFastenerIds, ...shiftedNeighborPartIds]);
+    finalExternalFasteners = syncFastenersWithParts(
+      existingParts,
+      finalParts,
+      keptExternalFasteners,
+      dirtyIds
+    ).fasteners;
+  }
 
   return {
-    parts: [...keptParts, ...rebuilt.parts],
-    fasteners: [...keptFasteners, ...rebuilt.fasteners],
-    newPartIds: rebuilt.parts.map((p) => p.id),
+    parts: finalParts,
+    fasteners: [...finalExternalFasteners, ...rebuiltLocal.fasteners],
+    newPartIds: rebuiltWorldParts.map((p) => p.id),
+    syncedConfig: effectiveCfg,
+    shiftedNeighborsCount,
+  };
+}
+
+/**
+ * Global Parametric Variables batch updater:
+ * Applies shared workshop/design parameters (board thickness, plinth height, front gap,
+ * handle style, or materials) across ALL parametric cabinets in one atomic operation,
+ * preserving every cabinet's rotation, position, elevation, and custom CNC cutouts!
+ */
+export function applyGlobalCabinetParams(
+  parts: FurniturePart[],
+  fasteners: Fastener[],
+  cabinetConfigs: Record<string, ParametricCabinetConfig>,
+  patch: Partial<
+    Pick<
+      ParametricCabinetConfig,
+      | 'boardThicknessMm'
+      | 'plinthHeightMm'
+      | 'frontGapMm'
+      | 'handleStyle'
+      | 'corpusMaterialId'
+      | 'frontMaterialId'
+      | 'frontFinish'
+      | 'countertopMaterialId'
+      | 'fastenerType'
+    >
+  >
+): {
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  cabinetConfigs: Record<string, ParametricCabinetConfig>;
+  updatedCount: number;
+} {
+  let currParts = parts;
+  let currFasteners = fasteners;
+  const nextConfigs: Record<string, ParametricCabinetConfig> = { ...cabinetConfigs };
+  let updatedCount = 0;
+
+  for (const [groupId, prevCfg] of Object.entries(cabinetConfigs)) {
+    if (!currParts.some((p) => p.groupId === groupId)) continue;
+    const caps = getPresetCapabilities(prevCfg.preset);
+    const nextCfg: ParametricCabinetConfig = { ...structuredClone(prevCfg) };
+
+    if (patch.boardThicknessMm !== undefined && caps.supportsBoardThickness) {
+      nextCfg.boardThicknessMm = patch.boardThicknessMm;
+    }
+    if (patch.plinthHeightMm !== undefined && caps.supportsPlinth && nextCfg.plinthStyle !== 'none') {
+      nextCfg.plinthHeightMm = patch.plinthHeightMm;
+    }
+    if (patch.frontGapMm !== undefined) {
+      nextCfg.frontGapMm = patch.frontGapMm;
+    }
+    if (patch.handleStyle !== undefined && caps.supportsHandleStyle) {
+      nextCfg.handleStyle = patch.handleStyle;
+    }
+    if (patch.corpusMaterialId !== undefined) {
+      nextCfg.corpusMaterialId = patch.corpusMaterialId;
+    }
+    if (patch.frontMaterialId !== undefined) {
+      nextCfg.frontMaterialId = patch.frontMaterialId;
+    }
+    if (patch.frontFinish !== undefined) {
+      nextCfg.frontFinish = patch.frontFinish;
+    }
+    if (patch.countertopMaterialId !== undefined && caps.supportsCountertop) {
+      nextCfg.countertopMaterialId = patch.countertopMaterialId;
+    }
+    if (patch.fastenerType !== undefined) {
+      nextCfg.fastenerType = patch.fastenerType;
+    }
+
+    const res = rebuildParametricCabinetInPlace(
+      currParts,
+      currFasteners,
+      groupId,
+      nextCfg,
+      prevCfg
+    );
+    currParts = res.parts;
+    currFasteners = res.fasteners;
+    nextConfigs[groupId] = res.syncedConfig;
+    updatedCount += 1;
+  }
+
+  return {
+    parts: currParts,
+    fasteners: currFasteners,
+    cabinetConfigs: nextConfigs,
+    updatedCount,
   };
 }

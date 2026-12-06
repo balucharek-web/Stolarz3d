@@ -29,7 +29,11 @@ import {
   X,
 } from 'lucide-react';
 import { NumericInput } from './NumericInput';
-import { CabinetInspectorContent } from './CabinetInspectorContent';
+import {
+  CabinetInspectorContent,
+  type GlobalCabinetParamsPatch,
+} from './CabinetInspectorContent';
+import { TimberInspectorContent } from './TimberInspectorContent';
 import {
   ArchCutoutStyle,
   CutoutOpenEdge,
@@ -49,7 +53,9 @@ import {
   PartCutout,
   PartKind,
   SCREW_MAP,
+  StandaloneRoofConfig,
   SurfaceFinish,
+  TimberStructureConfig,
 } from '../types/furniture';
 import { getMaterialSwatchDataUrl } from '../engine/materials';
 import {
@@ -84,6 +90,11 @@ interface InspectorDrawerProps {
   hasParametricConfig?: boolean;
   parametricCabinetConfig?: ParametricCabinetConfig | null;
   parametricCabinetGroupId?: string | null;
+  parametricTimberConfig?: TimberStructureConfig | null;
+  parametricTimberGroupId?: string | null;
+  parametricRoofConfig?: StandaloneRoofConfig | null;
+  parametricRoofGroupId?: string | null;
+  totalParametricCabinets?: number;
   materialsVersion: number;
   customTextures: Partial<Record<MaterialId, string>>;
   isColliding: boolean;
@@ -107,6 +118,10 @@ interface InspectorDrawerProps {
   ) => void;
   onOpenParametricEditor?: () => void;
   onUpdateParametricCabinet?: (groupId: string, nextCfg: ParametricCabinetConfig) => void;
+  onApplyGlobalCabinetParams?: (patch: GlobalCabinetParamsPatch) => void;
+  onUpdateParametricTimber?: (groupId: string, nextCfg: TimberStructureConfig) => void;
+  onUpdateParametricRoof?: (groupId: string, nextCfg: StandaloneRoofConfig) => void;
+  onRefitStandaloneRoof?: (groupId: string) => void;
   onSaveCabinetAsTemplate?: (config: ParametricCabinetConfig) => void;
   onGroupSelected?: () => void;
   onUngroupSelected?: () => void;
@@ -248,6 +263,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   hasParametricConfig = false,
   parametricCabinetConfig = null,
   parametricCabinetGroupId = null,
+  parametricTimberConfig = null,
+  parametricTimberGroupId = null,
+  parametricRoofConfig = null,
+  parametricRoofGroupId = null,
+  totalParametricCabinets = 1,
   materialsVersion,
   customTextures,
   isColliding,
@@ -264,6 +284,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onSetClearanceDistance,
   onOpenParametricEditor,
   onUpdateParametricCabinet,
+  onApplyGlobalCabinetParams,
+  onUpdateParametricTimber,
+  onUpdateParametricRoof,
+  onRefitStandaloneRoof,
   onSaveCabinetAsTemplate,
   onGroupSelected,
   onUngroupSelected,
@@ -394,7 +418,24 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       onUpdateParametricCabinet &&
       !rawSingleBoardMode
   );
-  const isMultiSelected = !showUnifiedCabinetInspector && selectedParts.length >= 2;
+  const showUnifiedTimberInspector = Boolean(
+    !showUnifiedCabinetInspector &&
+      parametricTimberConfig &&
+      parametricTimberGroupId &&
+      onUpdateParametricTimber &&
+      !rawSingleBoardMode
+  );
+  const showUnifiedRoofInspector = Boolean(
+    !showUnifiedCabinetInspector &&
+      !showUnifiedTimberInspector &&
+      parametricRoofConfig &&
+      parametricRoofGroupId &&
+      onUpdateParametricRoof &&
+      !rawSingleBoardMode
+  );
+  const showAnyUnifiedInspector =
+    showUnifiedCabinetInspector || showUnifiedTimberInspector || showUnifiedRoofInspector;
+  const isMultiSelected = !showAnyUnifiedInspector && selectedParts.length >= 2;
   const showBatchView = isMultiSelected && batchMode;
   const selectedIds = selectedParts.map((p) => p.id);
   const selectedDoors = selectedParts.filter((p) => p.kind === 'door');
@@ -554,23 +595,31 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             <h2 className="text-sm font-semibold text-white truncate">
               {showUnifiedCabinetInspector && parametricCabinetConfig
                 ? parametricCabinetConfig.name
-                : showBatchView
-                  ? `Edycja grupowa (${selectedParts.length} elem.)`
-                  : 'Właściwości elementu'}
+                : showUnifiedTimberInspector && parametricTimberConfig
+                  ? parametricTimberConfig.name
+                  : showUnifiedRoofInspector && parametricRoofConfig
+                    ? `Dach ${parametricRoofConfig.roofType === 'gable' ? 'dwuspadowy' : parametricRoofConfig.roofType === 'shed' ? 'jednospadowy' : 'płaski'}`
+                    : showBatchView
+                      ? `Edycja grupowa (${selectedParts.length} elem.)`
+                      : 'Właściwości elementu'}
             </h2>
             <p className="text-[11px] text-zinc-400 font-mono-num truncate">
               {showUnifiedCabinetInspector && parametricCabinetConfig
                 ? `${parametricCabinetConfig.widthMm} × ${parametricCabinetConfig.heightMm} × ${parametricCabinetConfig.depthMm} mm · ~${selectedTotalWeightKg.toFixed(1)} kg`
-                : showBatchView
-                  ? `Łącznie ~${selectedTotalWeightKg.toFixed(1)} kg · zmiana dla wszystkich`
-                  : `${part.width} × ${part.height} × ${part.depth} mm · ${partWeightKg.toFixed(1)} kg`}
+                : showUnifiedTimberInspector && parametricTimberConfig
+                  ? `${parametricTimberConfig.widthMm} × ${parametricTimberConfig.wallHeightMm} × ${parametricTimberConfig.depthMm} mm · ~${selectedTotalWeightKg.toFixed(1)} kg`
+                  : showUnifiedRoofInspector && parametricRoofConfig
+                    ? `${parametricRoofConfig.widthMm} × ${parametricRoofConfig.depthMm} mm · ${parametricRoofConfig.pitchDeg}° · ~${selectedTotalWeightKg.toFixed(1)} kg`
+                    : showBatchView
+                      ? `Łącznie ~${selectedTotalWeightKg.toFixed(1)} kg · zmiana dla wszystkich`
+                      : `${part.width} × ${part.height} × ${part.depth} mm · ${partWeightKg.toFixed(1)} kg`}
             </p>
           </div>
           <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={() =>
-                showUnifiedCabinetInspector || showBatchView
+                showAnyUnifiedInspector || showBatchView
                   ? onBatchUpdateParts(selectedIds, { hidden: !selectedParts.every((p) => p.hidden) })
                   : onUpdatePart(part.id, { hidden: !part.hidden })
               }
@@ -587,7 +636,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             <button
               type="button"
               onClick={() =>
-                showUnifiedCabinetInspector || showBatchView
+                showAnyUnifiedInspector || showBatchView
                   ? onBatchUpdateParts(selectedIds, { locked: !selectedParts.every((p) => p.locked) })
                   : onUpdatePart(part.id, { locked: !part.locked })
               }
@@ -612,7 +661,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           </div>
         </div>
 
-        {/* Dedicated Unified Parametric Cabinet Inspector (Single Commercial Object View) */}
+        {/* Dedicated Unified Parametric Inspector (Cabinet / Timber / Standalone Roof) */}
         {showUnifiedCabinetInspector && parametricCabinetConfig && parametricCabinetGroupId && onUpdateParametricCabinet ? (
           <CabinetInspectorContent
             config={parametricCabinetConfig}
@@ -620,7 +669,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             materialsVersion={materialsVersion}
             swatches={swatches}
             uiMode={uiMode}
+            totalParametricCabinets={totalParametricCabinets}
             onUpdateCabinet={onUpdateParametricCabinet}
+            onApplyGlobalParams={onApplyGlobalCabinetParams}
             onSaveAsTemplate={onSaveCabinetAsTemplate}
             onOpenFullBuilder={onOpenParametricEditor}
             onDuplicateCabinet={() => onDuplicatePart(part.id)}
@@ -630,19 +681,56 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               setBatchMode(false);
             }}
           />
+        ) : showUnifiedTimberInspector && parametricTimberConfig && parametricTimberGroupId && onUpdateParametricTimber ? (
+          <TimberInspectorContent
+            mode="timber"
+            groupId={parametricTimberGroupId}
+            timberConfig={parametricTimberConfig}
+            materialsVersion={materialsVersion}
+            swatches={swatches}
+            uiMode={uiMode}
+            onUpdateTimber={onUpdateParametricTimber}
+            onDuplicateGroup={() => onDuplicatePart(part.id)}
+            onDeleteGroup={() => onDeletePart(part.id)}
+            onSwitchToSinglePartMode={() => {
+              setRawSingleBoardMode(true);
+              setBatchMode(false);
+            }}
+          />
+        ) : showUnifiedRoofInspector && parametricRoofConfig && parametricRoofGroupId && onUpdateParametricRoof ? (
+          <TimberInspectorContent
+            mode="roof"
+            groupId={parametricRoofGroupId}
+            roofConfig={parametricRoofConfig}
+            materialsVersion={materialsVersion}
+            swatches={swatches}
+            uiMode={uiMode}
+            onUpdateRoof={onUpdateParametricRoof}
+            onRefitRoofToWalls={onRefitStandaloneRoof}
+            onDuplicateGroup={() => onDuplicatePart(part.id)}
+            onDeleteGroup={() => onDeletePart(part.id)}
+            onSwitchToSinglePartMode={() => {
+              setRawSingleBoardMode(true);
+              setBatchMode(false);
+            }}
+          />
         ) : (
         <>
-        {rawSingleBoardMode && parametricCabinetConfig && (
+        {rawSingleBoardMode && (parametricCabinetConfig || parametricTimberConfig || parametricRoofConfig) && (
           <div className="flex items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/10 px-3.5 py-2">
             <span className="text-[11px] font-medium text-sky-200 truncate">
-              Tryb pojedynczej płyty (CNC)
+              Tryb pojedynczego elementu (CNC)
             </span>
             <button
               type="button"
               onClick={() => setRawSingleBoardMode(false)}
               className="rounded-lg bg-sky-500/20 border border-sky-400/40 px-2 py-0.5 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/30 whitespace-nowrap cursor-pointer"
             >
-              ← Wróć do szafki
+              {parametricCabinetConfig
+                ? '← Wróć do szafki'
+                : parametricTimberConfig
+                  ? '← Wróć do konstrukcji'
+                  : '← Wróć do dachu'}
             </button>
           </div>
         )}

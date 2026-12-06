@@ -731,15 +731,67 @@ export function sanitizeImportedProject(
         cleaned[gid] = {
           ...(c as ParametricCabinetConfig),
           name: typeof c.name === 'string' ? c.name.slice(0, 60) : gid,
-          widthMm: toFiniteNumber(c.widthMm, 800, 200, 4000),
-          heightMm: toFiniteNumber(c.heightMm, 820, 200, 3200),
+          widthMm: toFiniteNumber(c.widthMm, 800, 240, 3600),
+          heightMm: toFiniteNumber(c.heightMm, 820, 240, 3000),
           depthMm: toFiniteNumber(c.depthMm, 560, 180, 1200),
           boardThicknessMm: toFiniteNumber(c.boardThicknessMm, 18, 12, 38),
+          rotationYDeg:
+            typeof c.rotationYDeg === 'number' && Number.isFinite(c.rotationYDeg)
+              ? c.rotationYDeg
+              : undefined,
+          resizeAnchor:
+            c.resizeAnchor === 'left' || c.resizeAnchor === 'center' || c.resizeAnchor === 'right'
+              ? c.resizeAnchor
+              : undefined,
+          cascadeNeighbors: typeof c.cascadeNeighbors === 'boolean' ? c.cascadeNeighbors : undefined,
         };
       }
     }
     if (Object.keys(cleaned).length > 0) {
       cabinetConfigs = cleaned;
+    }
+  }
+
+  let timberConfigs: FurnitureProject['timberConfigs'];
+  if (obj.timberConfigs && typeof obj.timberConfigs === 'object') {
+    const rawMap = obj.timberConfigs as Record<string, unknown>;
+    const cleaned: NonNullable<FurnitureProject['timberConfigs']> = {};
+    for (const [gid, rawCfg] of Object.entries(rawMap)) {
+      if (!activeGroupIds.has(gid) || !rawCfg || typeof rawCfg !== 'object') continue;
+      const c = rawCfg as Record<string, unknown>;
+      if (typeof c.widthMm === 'number' && typeof c.wallHeightMm === 'number') {
+        cleaned[gid] = {
+          ...(c as unknown as NonNullable<FurnitureProject['timberConfigs']>[string]),
+          name: typeof c.name === 'string' ? c.name.slice(0, 60) : gid,
+          widthMm: toFiniteNumber(c.widthMm, 1000, 300, 12000),
+          depthMm: toFiniteNumber(c.depthMm, 1000, 100, 12000),
+          wallHeightMm: toFiniteNumber(c.wallHeightMm, 700, 250, 5000),
+        };
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      timberConfigs = cleaned;
+    }
+  }
+
+  let roofConfigs: FurnitureProject['roofConfigs'];
+  if (obj.roofConfigs && typeof obj.roofConfigs === 'object') {
+    const rawMap = obj.roofConfigs as Record<string, unknown>;
+    const cleaned: NonNullable<FurnitureProject['roofConfigs']> = {};
+    for (const [gid, rawCfg] of Object.entries(rawMap)) {
+      if (!activeGroupIds.has(gid) || !rawCfg || typeof rawCfg !== 'object') continue;
+      const c = rawCfg as Record<string, unknown>;
+      if (typeof c.widthMm === 'number' && typeof c.depthMm === 'number' && typeof c.roofType === 'string') {
+        cleaned[gid] = {
+          ...(c as unknown as NonNullable<FurnitureProject['roofConfigs']>[string]),
+          widthMm: toFiniteNumber(c.widthMm, 900, 120, 15000),
+          depthMm: toFiniteNumber(c.depthMm, 1100, 120, 15000),
+          pitchDeg: toFiniteNumber(c.pitchDeg, 28, 0, 55),
+        };
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      roofConfigs = cleaned;
     }
   }
 
@@ -756,6 +808,8 @@ export function sanitizeImportedProject(
     fasteners: sanitizedFasteners,
     room: sanitizeRoomConfig(obj.room),
     cabinetConfigs,
+    timberConfigs,
+    roofConfigs,
     updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : Date.now(),
   };
 

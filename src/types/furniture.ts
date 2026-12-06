@@ -730,6 +730,8 @@ export type CabinetPresetId =
 
 export type CabinetPlacementMode = 'auto' | 'right' | 'left' | 'back_wall' | 'center';
 
+export type ResizeAnchorMode = 'left' | 'center' | 'right';
+
 export interface ParametricCabinetConfig {
   name: string;
   preset: CabinetPresetId;
@@ -772,6 +774,94 @@ export interface ParametricCabinetConfig {
   countertopMaterialId: MaterialId;
   autoFasteners: boolean;
   fastenerType: ScrewType;
+  /** Persistent Y-axis rotation in world degrees so rotated cabinets never snap back to 0° on rebuild */
+  rotationYDeg?: number;
+  /** Which horizontal edge stays fixed when widthMm changes ('left' | 'center' | 'right') */
+  resizeAnchor?: ResizeAnchorMode;
+  /** When true, resizing widthMm cascades/shifts aligned neighboring cabinets along the row */
+  cascadeNeighbors?: boolean;
+}
+
+export type TimberRoofType = 'gable' | 'shed' | 'flat' | 'none';
+export type TimberCladdingStyle = 'none' | 'panel' | 'vertical_boards' | 'horizontal_boards';
+export type TimberInsulationType = 'none' | 'styrofoam_eps' | 'mineral_wool';
+
+export interface TimberStructureConfig {
+  name: string;
+  widthMm: number;
+  depthMm: number;
+  wallHeightMm: number;
+  postSizeMm: number;
+  frameMaterial: MaterialId;
+  roofType: TimberRoofType;
+  roofPitchDeg: number;
+  overhangMm: number;
+  rafterSpacingMm: number;
+  roofMaterial: MaterialId;
+  /** Separate waterproofing roof layer (e.g. 4 mm bituminous shingle on top of OSB/plank deck) */
+  roofCovering?: 'none' | 'roof_shingle';
+  addFloor: boolean;
+  /** Pressure-treated larch floor joists lifting OSB/plank floor off damp ground */
+  addFloorJoists?: boolean;
+  floorMaterial: MaterialId;
+  /** Galvanized steel H-anchors under corner posts when structure has no floor deck */
+  addPostAnchors?: boolean;
+  /** 45° carpentry wind knee braces (miecze / zastrzały) under top wall plates */
+  addKneeBraces?: boolean;
+  /** Horizontal gable collar ties (jętki dachowe) stiffening opposing rafters */
+  addCollarTies?: boolean;
+  insulation: TimberInsulationType;
+  claddingStyle: TimberCladdingStyle;
+  claddingMaterial: MaterialId;
+  claddingThicknessMm: number;
+  claddingBoardWidthMm: number;
+  addArchEntrance: boolean;
+  archWidthMm: number;
+  archHeightMm: number;
+  archStyle: ArchCutoutStyle;
+  addCornerBrackets: boolean;
+  autoFasteners: boolean;
+  /** Persistent Y-axis rotation in degrees */
+  rotationYDeg?: number;
+}
+
+export type StandaloneRoofType = 'gable' | 'shed' | 'flat';
+export type RoofRidgeAxis = 'z' | 'x';
+export type ShedSlopeDirection = 'back' | 'front' | 'left' | 'right';
+
+export interface StandaloneRoofConfig {
+  roofType: StandaloneRoofType;
+  widthMm: number;
+  depthMm: number;
+  centerXMm: number;
+  centerZMm: number;
+  baseYMm: number;
+  pitchDeg: number;
+  overhangEaveMm: number;
+  overhangGableMm: number;
+  ridgeAxis: RoofRidgeAxis;
+  shedSlopeDir: ShedSlopeDirection;
+  includeRafters: boolean;
+  rafterWidthMm: number;
+  rafterHeightMm: number;
+  rafterSpacingMm: number;
+  rafterMaterial: MaterialId;
+  includeDeck: boolean;
+  deckThicknessMm: number;
+  deckMaterial: MaterialId;
+  includeGables: boolean;
+  gableThicknessMm: number;
+  gableMaterial: MaterialId;
+  includeBirdsmouth?: boolean;
+  includeEaveBlocking?: boolean;
+  includeFascia?: boolean;
+  includeRidgeCap?: boolean;
+  includeCollarTies?: boolean;
+  includeRoofCovering?: boolean;
+  autoFasteners?: boolean;
+  groupRoof: boolean;
+  /** Persistent extra Y-axis rotation in degrees */
+  rotationYDeg?: number;
 }
 
 export interface FurnitureProject {
@@ -782,6 +872,10 @@ export interface FurnitureProject {
   room?: RoomConfig;
   /** Saved parametric generator configurations keyed by groupId so cabinets can be re-edited later */
   cabinetConfigs?: Record<string, ParametricCabinetConfig>;
+  /** Saved parametric timber structure configurations keyed by groupId for live re-editing */
+  timberConfigs?: Record<string, TimberStructureConfig>;
+  /** Saved parametric standalone roof configurations keyed by groupId for live re-editing */
+  roofConfigs?: Record<string, StandaloneRoofConfig>;
   updatedAt?: number;
 }
 

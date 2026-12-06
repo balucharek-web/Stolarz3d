@@ -1,7 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookmarkPlus,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Globe,
+  Info,
   Layers,
   LayoutPanelTop,
   Palette,
@@ -15,13 +19,30 @@ import {
   MATERIAL_CATALOG,
   MaterialId,
   ParametricCabinetConfig,
+  ResizeAnchorMode,
   SCREW_CATALOG,
   ScrewType,
   SurfaceFinish,
 } from '../types/furniture';
+import { CABINET_LIMITS, getPresetCapabilities } from '../engine/parametric';
 import { NumericInput } from './NumericInput';
 
 type CabinetTab = 'structure' | 'hardware' | 'materials';
+
+export type GlobalCabinetParamsPatch = Partial<
+  Pick<
+    ParametricCabinetConfig,
+    | 'boardThicknessMm'
+    | 'plinthHeightMm'
+    | 'frontGapMm'
+    | 'handleStyle'
+    | 'corpusMaterialId'
+    | 'frontMaterialId'
+    | 'frontFinish'
+    | 'countertopMaterialId'
+    | 'fastenerType'
+  >
+>;
 
 interface CabinetInspectorContentProps {
   config: ParametricCabinetConfig;
@@ -29,7 +50,9 @@ interface CabinetInspectorContentProps {
   materialsVersion: number;
   swatches: Partial<Record<MaterialId, string>>;
   uiMode: 'simple' | 'expert';
+  totalParametricCabinets?: number;
   onUpdateCabinet: (groupId: string, nextCfg: ParametricCabinetConfig) => void;
+  onApplyGlobalParams?: (patch: GlobalCabinetParamsPatch) => void;
   onSaveAsTemplate?: (config: ParametricCabinetConfig) => void;
   onOpenFullBuilder?: () => void;
   onDuplicateCabinet?: () => void;
@@ -38,6 +61,12 @@ interface CabinetInspectorContentProps {
 }
 
 const BOARD_THICKNESSES = [16, 18, 22, 25];
+
+const ANCHOR_OPTIONS: Array<{ id: ResizeAnchorMode; label: string }> = [
+  { id: 'left', label: 'Lewo' },
+  { id: 'center', label: 'Środek' },
+  { id: 'right', label: 'Prawo' },
+];
 
 const DOOR_OPTIONS: Array<{ id: ParametricCabinetConfig['doorMode']; label: string }> = [
   { id: 'none', label: 'Brak' },
@@ -80,7 +109,9 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
   materialsVersion,
   swatches,
   uiMode,
+  totalParametricCabinets = 1,
   onUpdateCabinet,
+  onApplyGlobalParams,
   onSaveAsTemplate,
   onOpenFullBuilder,
   onDuplicateCabinet,
@@ -89,9 +120,26 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
 }) => {
   const [tab, setTab] = useState<CabinetTab>('structure');
   const [matTarget, setMatTarget] = useState<'corpus' | 'front' | 'countertop'>('front');
+  const [nameDraft, setNameDraft] = useState<string>(config.name);
+  const [globalSyncOpen, setGlobalSyncOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    setNameDraft(config.name);
+  }, [config.name, groupId]);
+
+  const caps = useMemo(() => getPresetCapabilities(config.preset), [config.preset]);
 
   const patch = (partial: Partial<ParametricCabinetConfig>) => {
     onUpdateCabinet(groupId, { ...structuredClone(config), ...partial });
+  };
+
+  const commitName = () => {
+    const trimmed = nameDraft.trim() || config.name;
+    if (trimmed !== config.name) {
+      patch({ name: trimmed });
+    } else if (nameDraft !== config.name) {
+      setNameDraft(config.name);
+    }
   };
 
   const catalog = useMemo(() => {
@@ -111,6 +159,16 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
     else if (matTarget === 'countertop') patch({ countertopMaterialId: matId });
     else patch({ frontMaterialId: matId });
   };
+
+  const resizeAnchor: ResizeAnchorMode = config.resizeAnchor ?? 'center';
+  const showInteriorSection =
+    caps.supportsShelves || caps.supportsDrawers || caps.supportsDividers;
+  const showExtrasSection =
+    caps.supportsTopType ||
+    caps.supportsCountertop ||
+    caps.supportsWardrobeRod ||
+    caps.supportsLedGroove ||
+    caps.supportsShelves;
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -169,21 +227,38 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
 
       {/* Scrollable Body */}
       <div className="cad-scroll flex-1 overflow-y-auto px-4 py-3.5 space-y-4">
+        {caps.infoNote && (
+          <div className="flex items-start gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-100 leading-snug">
+            <Info className="h-3.5 w-3.5 text-sky-400 shrink-0 mt-0.5" />
+            <span>{caps.infoNote}</span>
+          </div>
+        )}
+
         {tab === 'structure' && (
           <>
-            {/* Cabinet Name */}
+            {/* Cabinet Name (debounced commit on blur / Enter -> fast rename-only path) */}
             <div className="space-y-1">
               <label className="text-[11px] font-medium text-zinc-400">Nazwa szafki</label>
               <input
                 type="text"
-                value={config.name}
-                onChange={(e) => patch({ name: e.target.value })}
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onBlur={commitName}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    commitName();
+                    (e.target as HTMLInputElement).blur();
+                  } else if (e.key === 'Escape') {
+                    setNameDraft(config.name);
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
                 className="w-full rounded-xl border border-white/[0.1] bg-zinc-900/90 px-3 py-2 text-xs font-medium text-white focus:border-amber-500 focus:outline-none"
               />
             </div>
 
             {/* External Dimensions (W × H × D) */}
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                 Wymiary zewnętrzne (mm)
               </div>
@@ -192,8 +267,8 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                   <span className="text-[10px] text-zinc-400">Szerokość</span>
                   <NumericInput
                     value={config.widthMm}
-                    min={150}
-                    max={3200}
+                    min={CABINET_LIMITS.widthMm.min}
+                    max={CABINET_LIMITS.widthMm.max}
                     step={10}
                     ariaLabel="Szerokość szafki"
                     onChange={(v) => patch({ widthMm: v })}
@@ -204,8 +279,8 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                   <span className="text-[10px] text-zinc-400">Wysokość</span>
                   <NumericInput
                     value={config.heightMm}
-                    min={200}
-                    max={2800}
+                    min={CABINET_LIMITS.heightMm.min}
+                    max={CABINET_LIMITS.heightMm.max}
                     step={10}
                     ariaLabel="Wysokość szafki"
                     onChange={(v) => patch({ heightMm: v })}
@@ -216,8 +291,8 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                   <span className="text-[10px] text-zinc-400">Głębokość</span>
                   <NumericInput
                     value={config.depthMm}
-                    min={150}
-                    max={950}
+                    min={CABINET_LIMITS.depthMm.min}
+                    max={CABINET_LIMITS.depthMm.max}
                     step={10}
                     ariaLabel="Głębokość szafki"
                     onChange={(v) => patch({ depthMm: v })}
@@ -225,134 +300,190 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                   />
                 </div>
               </div>
-            </div>
 
-            {/* Board Thickness */}
-            <div className="space-y-1.5">
-              <span className="text-[11px] font-medium text-zinc-400">Grubość płyty korpusu</span>
-              <div className="grid grid-cols-4 gap-1.5">
-                {BOARD_THICKNESSES.map((th) => (
-                  <button
-                    key={th}
-                    type="button"
-                    onClick={() => patch({ boardThicknessMm: th })}
-                    className={`min-h-[32px] rounded-lg border text-xs font-mono-num transition-colors cursor-pointer ${
-                      config.boardThicknessMm === th
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
-                    }`}
-                  >
-                    {th} mm
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Interior Layout: Shelves, Drawers, Dividers */}
-            <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Wnętrze szafki
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div className="space-y-1">
-                  <span className="text-[10px] text-zinc-400">Półki</span>
-                  <NumericInput
-                    value={config.shelfCount}
-                    min={0}
-                    max={10}
-                    step={1}
-                    ariaLabel="Liczba półek"
-                    onChange={(v) => patch({ shelfCount: v })}
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <span className="text-[10px] text-zinc-400">Szuflady</span>
-                  <NumericInput
-                    value={config.drawerCount}
-                    min={0}
-                    max={8}
-                    step={1}
-                    ariaLabel="Liczba szuflad"
-                    onChange={(v) => patch({ drawerCount: v })}
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <span className="text-[10px] text-zinc-400">Przegrody</span>
+              {/* Width Resize Anchor & Row Neighbor Cascade */}
+              <div className="space-y-1.5 rounded-xl border border-white/[0.08] bg-white/[0.02] p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-zinc-400">
+                    Kotwica zmiany szerokości
+                  </span>
                   <div className="grid grid-cols-3 gap-1">
-                    {([0, 1, 2] as const).map((d) => (
+                    {ANCHOR_OPTIONS.map((opt) => (
                       <button
-                        key={d}
+                        key={opt.id}
                         type="button"
-                        onClick={() => patch({ verticalDividers: d })}
-                        className={`h-[30px] rounded-lg border text-xs font-mono-num cursor-pointer transition-colors ${
-                          config.verticalDividers === d
+                        onClick={() => patch({ resizeAnchor: opt.id })}
+                        className={`min-h-[26px] rounded-md border px-2 text-[10px] font-medium transition-colors cursor-pointer ${
+                          resizeAnchor === opt.id
                             ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
                         }`}
                       >
-                        {d}
+                        {opt.label}
                       </button>
                     ))}
                   </div>
                 </div>
+                {resizeAnchor !== 'center' && (
+                  <label className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-zinc-300 cursor-pointer">
+                    <span>Przesuwaj sąsiadów w ciągu</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.cascadeNeighbors)}
+                      onChange={(e) => patch({ cascadeNeighbors: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-amber-500"
+                    />
+                  </label>
+                )}
               </div>
             </div>
 
-            {/* Back Panel (Tył szafki) */}
-            <div className="space-y-1.5">
-              <span className="text-[11px] font-medium text-zinc-400">Tył szafki (plecy)</span>
-              <div className="grid grid-cols-3 gap-1.5">
-                {BACK_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => patch({ backType: opt.id })}
-                    className={`min-h-[34px] rounded-lg border px-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                      config.backType === opt.id
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+            {/* Board Thickness */}
+            {caps.supportsBoardThickness && (
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">Grubość płyty korpusu</span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {BOARD_THICKNESSES.map((th) => (
+                    <button
+                      key={th}
+                      type="button"
+                      onClick={() => patch({ boardThicknessMm: th })}
+                      className={`min-h-[32px] rounded-lg border text-xs font-mono-num transition-colors cursor-pointer ${
+                        config.boardThicknessMm === th
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {th} mm
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
+
+            {/* Interior Layout: Shelves, Drawers, Dividers */}
+            {showInteriorSection && (
+              <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Wnętrze szafki
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {caps.supportsShelves && (
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-zinc-400">Półki</span>
+                      <NumericInput
+                        value={config.shelfCount}
+                        min={0}
+                        max={10}
+                        step={1}
+                        ariaLabel="Liczba półek"
+                        onChange={(v) => patch({ shelfCount: v })}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                  {caps.supportsDrawers && (
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-zinc-400">Szuflady</span>
+                      <NumericInput
+                        value={config.drawerCount}
+                        min={0}
+                        max={8}
+                        step={1}
+                        ariaLabel="Liczba szuflad"
+                        onChange={(v) => patch({ drawerCount: v })}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                  {caps.supportsDividers && (
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-zinc-400">Przegrody</span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([0, 1, 2] as const).map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            onClick={() => patch({ verticalDividers: d })}
+                            className={`h-[30px] rounded-lg border text-xs font-mono-num cursor-pointer transition-colors ${
+                              config.verticalDividers === d
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {d}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Back Panel (Tył szafki) */}
+            {caps.supportsBack && (
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">Tył szafki (plecy)</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {BACK_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patch({ backType: opt.id })}
+                      className={`min-h-[34px] rounded-lg border px-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        config.backType === opt.id
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Plinth / Legs / Wall-hung elevation */}
             <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
               <span className="text-[11px] font-medium text-zinc-400">Podstawa i zawieszenie</span>
-              <div className="grid grid-cols-3 gap-1.5">
-                {PLINTH_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() =>
-                      patch({
-                        plinthStyle: opt.id,
-                        plinthHeightMm: opt.id === 'none' ? 0 : Math.max(60, config.plinthHeightMm || 100),
-                      })
-                    }
-                    className={`min-h-[32px] rounded-lg border px-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                      config.plinthStyle === opt.id
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              {caps.supportsPlinth && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  {PLINTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        patch({
+                          plinthStyle: opt.id,
+                          plinthHeightMm:
+                            opt.id === 'none'
+                              ? 0
+                              : Math.min(
+                                  CABINET_LIMITS.plinthHeightMm.max,
+                                  Math.max(60, config.plinthHeightMm || 100)
+                                ),
+                        })
+                      }
+                      className={`min-h-[32px] rounded-lg border px-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        config.plinthStyle === opt.id
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2 pt-1">
-                {config.plinthStyle !== 'none' && (
+                {caps.supportsPlinth && config.plinthStyle !== 'none' && (
                   <div className="space-y-1">
                     <span className="text-[10px] text-zinc-400">Wys. cokołu / nóżek (mm)</span>
                     <NumericInput
                       value={config.plinthHeightMm}
-                      min={0}
-                      max={300}
+                      min={CABINET_LIMITS.plinthHeightMm.min}
+                      max={CABINET_LIMITS.plinthHeightMm.max}
                       step={10}
                       ariaLabel="Wysokość cokołu"
                       onChange={(v) => patch({ plinthHeightMm: v })}
@@ -364,8 +495,8 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                   <span className="text-[10px] text-zinc-400">Wys. zawieszenia od podłogi</span>
                   <NumericInput
                     value={config.elevationYmm}
-                    min={0}
-                    max={2200}
+                    min={CABINET_LIMITS.elevationYmm.min}
+                    max={CABINET_LIMITS.elevationYmm.max}
                     step={50}
                     ariaLabel="Wysokość zawieszenia"
                     onChange={(v) => patch({ elevationYmm: v })}
@@ -376,225 +507,247 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
             </div>
 
             {/* Top Construction + Extra Carpentry Options */}
-            <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => patch({ topType: 'full_panel' })}
-                  className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer transition-colors ${
-                    config.topType === 'full_panel'
-                      ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                      : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                  }`}
-                >
-                  Pełny wieniec górny
-                </button>
-                <button
-                  type="button"
-                  onClick={() => patch({ topType: 'stretchers' })}
-                  className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer transition-colors ${
-                    config.topType === 'stretchers'
-                      ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                      : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                  }`}
-                >
-                  Trawersy (pod blat)
-                </button>
-              </div>
+            {showExtrasSection && (
+              <div className="space-y-2">
+                {caps.supportsTopType && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => patch({ topType: 'full_panel' })}
+                      className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer transition-colors ${
+                        config.topType === 'full_panel'
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                      }`}
+                    >
+                      Pełny wieniec górny
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => patch({ topType: 'stretchers' })}
+                      className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer transition-colors ${
+                        config.topType === 'stretchers'
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                      }`}
+                    >
+                      Trawersy (pod blat)
+                    </button>
+                  </div>
+                )}
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={config.addCountertop}
-                    onChange={(e) => patch({ addCountertop: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-amber-500"
-                  />
-                  <span>Blat 38 mm</span>
-                </label>
-                <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(config.addWardrobeRod)}
-                    onChange={(e) => patch({ addWardrobeRod: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-amber-500"
-                  />
-                  <span>Drążek ubraniowy</span>
-                </label>
-                <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(config.addLedGroove)}
-                    onChange={(e) => patch({ addLedGroove: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-amber-500"
-                  />
-                  <span>Frez LED w dnie</span>
-                </label>
-                <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={config.system32Holes}
-                    onChange={(e) => patch({ system32Holes: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-amber-500"
-                  />
-                  <span>Nawierty System 32</span>
-                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {caps.supportsCountertop && (
+                    <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.addCountertop}
+                        onChange={(e) => patch({ addCountertop: e.target.checked })}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      <span>Blat 38 mm</span>
+                    </label>
+                  )}
+                  {caps.supportsWardrobeRod && (
+                    <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.addWardrobeRod)}
+                        onChange={(e) => patch({ addWardrobeRod: e.target.checked })}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      <span>Drążek ubraniowy</span>
+                    </label>
+                  )}
+                  {caps.supportsLedGroove && (
+                    <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.addLedGroove)}
+                        onChange={(e) => patch({ addLedGroove: e.target.checked })}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      <span>Frez LED w dnie</span>
+                    </label>
+                  )}
+                  {caps.supportsShelves && (
+                    <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.system32Holes}
+                        onChange={(e) => patch({ system32Holes: e.target.checked })}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      <span>Nawierty System 32</span>
+                    </label>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </>
         )}
 
         {tab === 'hardware' && (
           <>
             {/* Doors & Hinges */}
-            <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Fronty i zawiasy puszkowe
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {DOOR_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => patch({ doorMode: opt.id })}
-                    className={`min-h-[32px] rounded-lg border px-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                      config.doorMode === opt.id
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+            {caps.supportsDoors && (
+              <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Fronty i zawiasy puszkowe
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {DOOR_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patch({ doorMode: opt.id })}
+                      className={`min-h-[32px] rounded-lg border px-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        config.doorMode === opt.id
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
 
-              <div className="grid grid-cols-2 gap-1.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => patch({ frontType: 'overlay' })}
-                  className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer ${
-                    config.frontType === 'overlay'
-                      ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                      : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                  }`}
-                >
-                  Zawias nakładany
-                </button>
-                <button
-                  type="button"
-                  onClick={() => patch({ frontType: 'inset' })}
-                  className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer ${
-                    config.frontType === 'inset'
-                      ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                      : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                  }`}
-                >
-                  Zawias wpuszczany
-                </button>
-              </div>
+                {caps.supportsFrontType && (
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => patch({ frontType: 'overlay' })}
+                      className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer ${
+                        config.frontType === 'overlay'
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                      }`}
+                    >
+                      Zawias nakładany
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => patch({ frontType: 'inset' })}
+                      className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium cursor-pointer ${
+                        config.frontType === 'inset'
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                      }`}
+                    >
+                      Zawias wpuszczany
+                    </button>
+                  </div>
+                )}
 
-              <div className="flex items-center justify-between gap-3 pt-1">
-                <span className="text-[11px] text-zinc-400">Szczelina między frontami (mm)</span>
-                <NumericInput
-                  value={config.frontGapMm}
-                  min={1}
-                  max={8}
-                  step={1}
-                  ariaLabel="Szczelina frontu"
-                  onChange={(v) => patch({ frontGapMm: v })}
-                  className="w-20 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            {/* Drawer Slides (Prowadnice) */}
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Prowadnice szuflad
-              </div>
-              <div className="space-y-1.5">
-                {SLIDE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => patch({ slideType: opt.id })}
-                    className={`w-full rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
-                      config.slideType === opt.id
-                        ? 'border-amber-500 bg-amber-500/15 text-white'
-                        : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">{opt.label}</div>
-                    <div className="text-[10px] text-zinc-400">{opt.desc}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Handles (Uchwyty) */}
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Uchwyty i otwieranie
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {HANDLE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => patch({ handleStyle: opt.id })}
-                    className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium transition-colors cursor-pointer ${
-                      config.handleStyle === opt.id
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Wall Filler Strip (Blenda przyścienna) */}
-            <div className="space-y-1.5 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
-              <span className="text-[11px] font-medium text-zinc-400">Blenda przyścienna</span>
-              <div className="grid grid-cols-4 gap-1">
-                {(
-                  [
-                    { id: 'none', label: 'Brak' },
-                    { id: 'left', label: 'Lewa' },
-                    { id: 'right', label: 'Prawa' },
-                    { id: 'both', label: 'Obie' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => patch({ wallFillerSide: opt.id })}
-                    className={`min-h-[30px] rounded-lg border text-[11px] font-medium cursor-pointer ${
-                      config.wallFillerSide === opt.id
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900 text-zinc-400'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              {config.wallFillerSide !== 'none' && (
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-zinc-400">Szerokość blendy (mm)</span>
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <span className="text-[11px] text-zinc-400">Szczelina między frontami (mm)</span>
                   <NumericInput
-                    value={config.wallFillerWidthMm}
-                    min={18}
-                    max={180}
-                    step={5}
-                    ariaLabel="Szerokość blendy"
-                    onChange={(v) => patch({ wallFillerWidthMm: v })}
+                    value={config.frontGapMm}
+                    min={CABINET_LIMITS.frontGapMm.min}
+                    max={CABINET_LIMITS.frontGapMm.max}
+                    step={1}
+                    ariaLabel="Szczelina frontu"
+                    onChange={(v) => patch({ frontGapMm: v })}
                     className="w-20 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
                   />
                 </div>
-              )}
-            </div>
+              </div>
+            )}
+
+            {/* Drawer Slides (Prowadnice) */}
+            {caps.supportsDrawers && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Prowadnice szuflad
+                </div>
+                <div className="space-y-1.5">
+                  {SLIDE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patch({ slideType: opt.id })}
+                      className={`w-full rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                        config.slideType === opt.id
+                          ? 'border-amber-500 bg-amber-500/15 text-white'
+                          : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{opt.label}</div>
+                      <div className="text-[10px] text-zinc-400">{opt.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Handles (Uchwyty) */}
+            {caps.supportsHandleStyle && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Uchwyty i otwieranie
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {HANDLE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patch({ handleStyle: opt.id })}
+                      className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                        config.handleStyle === opt.id
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Wall Filler Strip (Blenda przyścienna) */}
+            {caps.supportsWallFiller && (
+              <div className="space-y-1.5 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                <span className="text-[11px] font-medium text-zinc-400">Blenda przyścienna</span>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: 'none', label: 'Brak' },
+                      { id: 'left', label: 'Lewa' },
+                      { id: 'right', label: 'Prawa' },
+                      { id: 'both', label: 'Obie' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => patch({ wallFillerSide: opt.id })}
+                      className={`min-h-[30px] rounded-lg border text-[11px] font-medium cursor-pointer ${
+                        config.wallFillerSide === opt.id
+                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {config.wallFillerSide !== 'none' && (
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] text-zinc-400">Szerokość blendy (mm)</span>
+                    <NumericInput
+                      value={config.wallFillerWidthMm}
+                      min={CABINET_LIMITS.wallFillerWidthMm.min}
+                      max={CABINET_LIMITS.wallFillerWidthMm.max}
+                      step={5}
+                      ariaLabel="Szerokość blendy"
+                      onChange={(v) => patch({ wallFillerWidthMm: v })}
+                      className="w-20 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-center text-xs font-mono-num text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Fasteners (Łączniki) */}
             <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
@@ -729,6 +882,123 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
               })}
             </div>
           </>
+        )}
+
+        {/* Global Project Parameters Sync (when 2+ parametric cabinets exist) */}
+        {totalParametricCabinets >= 2 && onApplyGlobalParams && (
+          <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setGlobalSyncOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-semibold text-amber-200 hover:bg-amber-500/10 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 truncate">
+                <Globe className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  Zastosuj do wszystkich szafek ({totalParametricCabinets})
+                </span>
+              </span>
+              {globalSyncOpen ? (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              )}
+            </button>
+
+            {globalSyncOpen && (
+              <div className="border-t border-amber-500/15 px-3 py-2.5 space-y-2">
+                <p className="text-[10px] text-zinc-400 leading-snug">
+                  Skopiuj wybrane ustawienie tej szafki na wszystkie szafki parametryczne w projekcie:
+                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyGlobalParams({ boardThicknessMm: config.boardThicknessMm })
+                    }
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Płyta {config.boardThicknessMm} mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyGlobalParams({ plinthHeightMm: config.plinthHeightMm })
+                    }
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Cokół {config.plinthHeightMm} mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onApplyGlobalParams({ frontGapMm: config.frontGapMm })}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Szczelina {config.frontGapMm} mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onApplyGlobalParams({ handleStyle: config.handleStyle })}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Uchwyty
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyGlobalParams({ corpusMaterialId: config.corpusMaterialId })
+                    }
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Kolor korpusu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyGlobalParams({
+                        frontMaterialId: config.frontMaterialId,
+                        frontFinish: config.frontFinish,
+                      })
+                    }
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    Kolor frontów
+                  </button>
+                  {config.addCountertop && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onApplyGlobalParams({ countertopMaterialId: config.countertopMaterialId })
+                      }
+                      className="rounded-lg border border-zinc-800 bg-zinc-900/90 px-2 py-1.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 transition-colors cursor-pointer"
+                    >
+                      Materiał blatu
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyGlobalParams({
+                        boardThicknessMm: config.boardThicknessMm,
+                        plinthHeightMm: config.plinthHeightMm,
+                        frontGapMm: config.frontGapMm,
+                        handleStyle: config.handleStyle,
+                        corpusMaterialId: config.corpusMaterialId,
+                        frontMaterialId: config.frontMaterialId,
+                        frontFinish: config.frontFinish,
+                        ...(config.addCountertop
+                          ? { countertopMaterialId: config.countertopMaterialId }
+                          : {}),
+                      })
+                    }
+                    className="col-span-2 rounded-lg bg-amber-500/20 border border-amber-400/40 px-2 py-1.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30 transition-colors cursor-pointer"
+                  >
+                    Synchronizuj cały styl (materiały, uchwyty, cokół, płytę)
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {/* Footer Utility Actions */}

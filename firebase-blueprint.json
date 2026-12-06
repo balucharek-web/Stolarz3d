@@ -72,6 +72,14 @@
           "type": "object",
           "description": "Optional map of parametric cabinet group IDs to ParametricCabinetConfig maps (or null)."
         },
+        "timberConfigs": {
+          "type": "object",
+          "description": "Optional map of parametric timber structure group IDs to TimberStructureConfig maps (or null)."
+        },
+        "roofConfigs": {
+          "type": "object",
+          "description": "Optional map of parametric standalone roof group IDs to StandaloneRoofConfig maps (or null)."
+        },
         "clientUpdatedAt": {
           "type": "number",
           "description": "Client-side epoch millisecond timestamp for local/cloud sync ordering."
@@ -178,7 +186,7 @@
         },
         "quoteSettings": {
           "type": "object",
-          "description": "Commercial carpentry quote rates (cutting, banding, hardware, margin, VAT)."
+          "description": "Commercial carpentry quote rates (cutting, banding + waste %, hardware, slides, CNC machining, margin, VAT; max 60 fields)."
         },
         "clientUpdatedAt": {
           "type": "number",

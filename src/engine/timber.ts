@@ -6,50 +6,29 @@ import {
   type FurniturePart,
   type MaterialId,
   type PartCutout,
+  type RoofRidgeAxis,
+  type ShedSlopeDirection,
+  type StandaloneRoofConfig,
+  type StandaloneRoofType,
+  type TimberCladdingStyle,
+  type TimberInsulationType,
+  type TimberRoofType,
+  type TimberStructureConfig,
 } from '../types/furniture';
 import { autoDetectJointFasteners } from './geometry';
-import { getPartQuaternion, getPartWorldBox } from './carpentry';
+import { getPartQuaternion, getPartWorldBox, syncFastenersWithParts } from './carpentry';
+import { applyRigidYawTransform, extractGroupYawDeg, hashGroupId } from './parametric';
 
-export type TimberRoofType = 'gable' | 'shed' | 'flat' | 'none';
-export type TimberCladdingStyle = 'none' | 'panel' | 'vertical_boards' | 'horizontal_boards';
-export type TimberInsulationType = 'none' | 'styrofoam_eps' | 'mineral_wool';
-
-export interface TimberStructureConfig {
-  name: string;
-  widthMm: number;
-  depthMm: number;
-  wallHeightMm: number;
-  postSizeMm: number;
-  frameMaterial: MaterialId;
-  roofType: TimberRoofType;
-  roofPitchDeg: number;
-  overhangMm: number;
-  rafterSpacingMm: number;
-  roofMaterial: MaterialId;
-  /** Separate waterproofing roof layer (e.g. 4 mm bituminous shingle on top of OSB/plank deck) */
-  roofCovering?: 'none' | 'roof_shingle';
-  addFloor: boolean;
-  /** Pressure-treated larch floor joists lifting OSB/plank floor off damp ground */
-  addFloorJoists?: boolean;
-  floorMaterial: MaterialId;
-  /** Galvanized steel H-anchors under corner posts when structure has no floor deck */
-  addPostAnchors?: boolean;
-  /** 45° carpentry wind knee braces (miecze / zastrzały) under top wall plates */
-  addKneeBraces?: boolean;
-  /** Horizontal gable collar ties (jętki dachowe) stiffening opposing rafters */
-  addCollarTies?: boolean;
-  insulation: TimberInsulationType;
-  claddingStyle: TimberCladdingStyle;
-  claddingMaterial: MaterialId;
-  claddingThicknessMm: number;
-  claddingBoardWidthMm: number;
-  addArchEntrance: boolean;
-  archWidthMm: number;
-  archHeightMm: number;
-  archStyle: ArchCutoutStyle;
-  addCornerBrackets: boolean;
-  autoFasteners: boolean;
-}
+export type {
+  RoofRidgeAxis,
+  ShedSlopeDirection,
+  StandaloneRoofConfig,
+  StandaloneRoofType,
+  TimberCladdingStyle,
+  TimberInsulationType,
+  TimberRoofType,
+  TimberStructureConfig,
+};
 
 export interface TimberPresetMeta {
   id: string;
@@ -490,7 +469,8 @@ function computeBlockingIntervals(
 export function buildTimberStructure(
   cfg: TimberStructureConfig,
   originX = 0,
-  originZ = 0
+  originZ = 0,
+  existingGroupId?: string
 ): { parts: FurniturePart[]; fasteners: Fastener[]; groupId: string } {
   const W = Math.max(300, Math.round(cfg.widthMm));
   const D = Math.max(100, Math.round(cfg.depthMm));
@@ -499,7 +479,10 @@ export function buildTimberStructure(
   const pitchRad = (Math.max(0, Math.min(55, cfg.roofPitchDeg)) * Math.PI) / 180;
   const overhang = Math.max(0, Math.min(400, Math.round(cfg.overhangMm)));
   const cladT = Math.max(8, Math.min(38, Math.round(cfg.claddingThicknessMm || 18)));
-  const groupId = `timber_${Date.now().toString(36)}`;
+  const groupId = existingGroupId ?? `timber_${Date.now().toString(36)}`;
+  const groupHash = hashGroupId(groupId);
+  let seq = 1;
+  const mkId = (prefix: string) => `t_${groupHash}__${prefix}_${seq++}`;
   const r1 = (v: number) => Math.round(v * 10) / 10;
 
   const parts: FurniturePart[] = [];
@@ -1616,42 +1599,7 @@ export function buildTimberStructure(
   return { parts, fasteners, groupId };
 }
 
-export type StandaloneRoofType = 'gable' | 'shed' | 'flat';
-export type RoofRidgeAxis = 'z' | 'x';
-export type ShedSlopeDirection = 'back' | 'front' | 'left' | 'right';
-
-export interface StandaloneRoofConfig {
-  roofType: StandaloneRoofType;
-  widthMm: number;
-  depthMm: number;
-  centerXMm: number;
-  centerZMm: number;
-  baseYMm: number;
-  pitchDeg: number;
-  overhangEaveMm: number;
-  overhangGableMm: number;
-  ridgeAxis: RoofRidgeAxis;
-  shedSlopeDir: ShedSlopeDirection;
-  includeRafters: boolean;
-  rafterWidthMm: number;
-  rafterHeightMm: number;
-  rafterSpacingMm: number;
-  rafterMaterial: MaterialId;
-  includeDeck: boolean;
-  deckThicknessMm: number;
-  deckMaterial: MaterialId;
-  includeGables: boolean;
-  gableThicknessMm: number;
-  gableMaterial: MaterialId;
-  includeBirdsmouth?: boolean;
-  includeEaveBlocking?: boolean;
-  includeFascia?: boolean;
-  includeRidgeCap?: boolean;
-  includeCollarTies?: boolean;
-  includeRoofCovering?: boolean;
-  autoFasteners?: boolean;
-  groupRoof: boolean;
-}
+// Standalone roof types re-exported from ../types/furniture at top of file
 
 export interface RoofTargetFootprint {
   widthMm: number;
@@ -1822,13 +1770,15 @@ export function computeRoofTargetFootprint(
  * centered over the user's existing structure at `(cfg.centerXMm, cfg.centerZMm)`.
  */
 export function buildStandaloneRoof(
-  cfg: StandaloneRoofConfig
+  cfg: StandaloneRoofConfig,
+  existingGroupId?: string
 ): { parts: FurniturePart[]; fasteners: Fastener[]; groupId?: string } {
   const parts: FurniturePart[] = [];
   const stamp = Date.now().toString(36);
-  const groupId = cfg.groupRoof ? `Dach ${stamp.slice(-3).toUpperCase()}` : undefined;
+  const groupId = existingGroupId ?? (cfg.groupRoof ? `Dach ${stamp.slice(-3).toUpperCase()}` : undefined);
+  const idScope = groupId ? `r_${hashGroupId(groupId)}` : `r_${stamp}`;
   let seq = 1;
-  const mkId = (prefix: string) => `${prefix}_${stamp}_${seq++}`;
+  const mkId = (prefix: string) => `${idScope}__${prefix}_${seq++}`;
   const r1 = (v: number) => Math.round(v * 10) / 10;
 
   const W = Math.max(120, cfg.widthMm);
@@ -3414,4 +3364,196 @@ export function trimPartsToRoofPlane(
           : `Przycięto ${patches.size} elem. idealnie pod skos połaci „${roof.name}”.`
         : 'Nie udało się przyciąć zaznaczonych elementów.',
   };
+}
+
+/**
+ * Parametric in-place rebuild for a TimberStructureConfig group:
+ * Preserves world X/Z center, Y-axis rotation (`rotationYDeg`), and manual cutouts/joinery.
+ */
+export function rebuildTimberStructureInPlace(
+  existingParts: FurniturePart[],
+  existingFasteners: Fastener[],
+  groupId: string,
+  nextCfg: TimberStructureConfig,
+  prevCfg?: TimberStructureConfig
+): {
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  newPartIds: string[];
+  syncedConfig: TimberStructureConfig;
+} {
+  const oldMembers = existingParts.filter((p) => p.groupId === groupId);
+  const oldMemberIds = new Set(oldMembers.map((p) => p.id));
+
+  let minX = Infinity,
+    maxX = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+  for (const p of oldMembers) {
+    const b = getPartWorldBox(p);
+    minX = Math.min(minX, b.minX);
+    maxX = Math.max(maxX, b.maxX);
+    minZ = Math.min(minZ, b.minZ);
+    maxZ = Math.max(maxZ, b.maxZ);
+  }
+  const worldCenter: [number, number, number] =
+    oldMembers.length > 0 ? [(minX + maxX) / 2, 0, (minZ + maxZ) / 2] : [0, 0, 0];
+
+  const yawDeg = extractGroupYawDeg(oldMembers, nextCfg.rotationYDeg ?? prevCfg?.rotationYDeg ?? 0);
+  const syncedConfig: TimberStructureConfig = {
+    ...structuredClone(nextCfg),
+    rotationYDeg: yawDeg,
+  };
+
+  // Build in local space at (0, 0), then rigidly transform to worldCenter with preserved yawDeg
+  const rebuiltLocal = buildTimberStructure(syncedConfig, 0, 0, groupId);
+  const oldById = new Map(oldMembers.map((p) => [p.id, p]));
+  const partsWithOverrides = rebuiltLocal.parts.map((np) => {
+    const prev = oldById.get(np.id);
+    if (!prev) return np;
+    return {
+      ...np,
+      locked: prev.locked,
+      hidden: prev.hidden,
+    };
+  });
+  const worldParts = applyRigidYawTransform(partsWithOverrides, [0, 0, 0], worldCenter, yawDeg);
+
+  const keptParts = existingParts.filter((p) => !oldMemberIds.has(p.id));
+  const keptFasteners = existingFasteners.filter(
+    (f) => !oldMemberIds.has(f.partId) && !(f.targetPartId && oldMemberIds.has(f.targetPartId))
+  );
+
+  return {
+    parts: [...keptParts, ...worldParts],
+    fasteners: [...keptFasteners, ...rebuiltLocal.fasteners],
+    newPartIds: worldParts.map((p) => p.id),
+    syncedConfig,
+  };
+}
+
+/**
+ * Parametric in-place rebuild for a StandaloneRoofConfig group:
+ * Preserves manual X/Z translation and Y rotation, and keeps non-roof fasteners intact.
+ */
+export function rebuildStandaloneRoofInPlace(
+  existingParts: FurniturePart[],
+  existingFasteners: Fastener[],
+  groupId: string,
+  nextCfg: StandaloneRoofConfig,
+  prevCfg?: StandaloneRoofConfig
+): {
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  newPartIds: string[];
+  syncedConfig: StandaloneRoofConfig;
+} {
+  const oldMembers = existingParts.filter((p) => p.groupId === groupId);
+  const oldMemberIds = new Set(oldMembers.map((p) => p.id));
+
+  let centerX = nextCfg.centerXMm;
+  let centerZ = nextCfg.centerZMm;
+  const centerExplicitlyChanged =
+    prevCfg !== undefined &&
+    (Math.abs(prevCfg.centerXMm - nextCfg.centerXMm) > 0.5 ||
+      Math.abs(prevCfg.centerZMm - nextCfg.centerZMm) > 0.5);
+
+  if (!centerExplicitlyChanged && oldMembers.length > 0) {
+    let minX = Infinity,
+      maxX = -Infinity,
+      minZ = Infinity,
+      maxZ = -Infinity;
+    for (const p of oldMembers) {
+      const b = getPartWorldBox(p);
+      minX = Math.min(minX, b.minX);
+      maxX = Math.max(maxX, b.maxX);
+      minZ = Math.min(minZ, b.minZ);
+      maxZ = Math.max(maxZ, b.maxZ);
+    }
+    centerX = Math.round(((minX + maxX) / 2) * 10) / 10;
+    centerZ = Math.round(((minZ + maxZ) / 2) * 10) / 10;
+  }
+
+  const extraYaw = nextCfg.rotationYDeg ?? prevCfg?.rotationYDeg ?? 0;
+  const syncedConfig: StandaloneRoofConfig = {
+    ...structuredClone(nextCfg),
+    centerXMm: centerX,
+    centerZMm: centerZ,
+    groupRoof: true,
+    rotationYDeg: extraYaw,
+  };
+
+  const built = buildStandaloneRoof(
+    { ...syncedConfig, centerXMm: 0, centerZMm: 0 },
+    groupId
+  );
+  const worldParts = applyRigidYawTransform(
+    built.parts,
+    [0, 0, 0],
+    [centerX, 0, centerZ],
+    extraYaw
+  );
+
+  const keptParts = existingParts.filter((p) => !oldMemberIds.has(p.id));
+  const keptFasteners = existingFasteners.filter(
+    (f) => !oldMemberIds.has(f.partId) && !(f.targetPartId && oldMemberIds.has(f.targetPartId))
+  );
+  const finalParts = [...keptParts, ...worldParts];
+  const finalFasteners = syncFastenersWithParts(
+    existingParts,
+    finalParts,
+    keptFasteners,
+    new Set()
+  ).fasteners;
+
+  return {
+    parts: finalParts,
+    fasteners: [...finalFasteners, ...built.fasteners],
+    newPartIds: worldParts.map((p) => p.id),
+    syncedConfig,
+  };
+}
+
+/**
+ * Re-fits an existing parametric standalone roof to the current non-roof walls/structure below it!
+ */
+export function refitStandaloneRoofToWalls(
+  existingParts: FurniturePart[],
+  existingFasteners: Fastener[],
+  groupId: string,
+  prevCfg: StandaloneRoofConfig
+): {
+  parts: FurniturePart[];
+  fasteners: Fastener[];
+  newPartIds: string[];
+  syncedConfig: StandaloneRoofConfig;
+  fitted: boolean;
+} {
+  const nonRoofParts = existingParts.filter((p) => p.groupId !== groupId);
+  const fp = computeRoofTargetFootprint(nonRoofParts);
+  if (!fp) {
+    return {
+      parts: existingParts,
+      fasteners: existingFasteners,
+      newPartIds: existingParts.filter((p) => p.groupId === groupId).map((p) => p.id),
+      syncedConfig: prevCfg,
+      fitted: false,
+    };
+  }
+  const nextCfg: StandaloneRoofConfig = {
+    ...structuredClone(prevCfg),
+    widthMm: fp.widthMm,
+    depthMm: fp.depthMm,
+    centerXMm: fp.centerXMm,
+    centerZMm: fp.centerZMm,
+    baseYMm: fp.baseYMm,
+  };
+  const rebuilt = rebuildStandaloneRoofInPlace(
+    existingParts,
+    existingFasteners,
+    groupId,
+    nextCfg,
+    prevCfg
+  );
+  return { ...rebuilt, fitted: true };
 }

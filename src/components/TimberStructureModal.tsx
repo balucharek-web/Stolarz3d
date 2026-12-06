@@ -42,7 +42,12 @@ interface TimberStructureModalProps {
   onInsertStructure: (
     parts: FurniturePart[],
     fasteners: Fastener[],
-    label: string
+    label: string,
+    parametricMeta?: {
+      groupId?: string;
+      timberConfig?: TimberStructureConfig;
+      roofConfig?: StandaloneRoofConfig;
+    }
   ) => void;
 }
 
@@ -370,7 +375,10 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
       onInsertStructure(
         built.parts,
         built.fasteners,
-        `${typeLabel} ${roofSummary.outerW}×${roofSummary.outerD} mm (${built.parts.length} elem.)`
+        `${typeLabel} ${roofSummary.outerW}×${roofSummary.outerD} mm (${built.parts.length} elem.)`,
+        built.groupId
+          ? { groupId: built.groupId, roofConfig: structuredClone(roofCfg) }
+          : undefined
       );
       onClose();
       return;
@@ -380,7 +388,8 @@ export const TimberStructureModal: React.FC<TimberStructureModalProps> = ({
     onInsertStructure(
       built.parts,
       built.fasteners,
-      `${cfg.name} (${built.parts.length} elem.)`
+      `${cfg.name} (${built.parts.length} elem.)`,
+      { groupId: built.groupId, timberConfig: structuredClone(cfg) }
     );
     onClose();
   };
