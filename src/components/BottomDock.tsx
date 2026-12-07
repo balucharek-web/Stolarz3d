@@ -21,6 +21,7 @@ import {
   FlipHorizontal2,
   FolderOpen,
   Gamepad2,
+  Grid2X2,
   Group,
   Hammer,
   HelpCircle,
@@ -183,6 +184,7 @@ interface BottomDockProps {
   onStartRegionSelect?: () => void;
   canCutWallArchOpening?: boolean;
   onCutWallArchOpening?: () => void;
+  onOpenSpacingLayout?: () => void;
 }
 
 const QUICK_INFILL_MATERIALS: Array<{ id: MaterialId; label: string }> = [
@@ -322,6 +324,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
   onStartRegionSelect,
   canCutWallArchOpening = false,
   onCutWallArchOpening,
+  onOpenSpacingLayout,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<MobileSheetTab>('tools');
@@ -755,6 +758,16 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                         <span>Wypełnij lukę ({detectedCavityLabel})</span>
                       </button>
                     )}
+                    {onOpenSpacingLayout && (
+                      <button
+                        type="button"
+                        onClick={onOpenSpacingLayout}
+                        className="flex min-h-[36px] items-center justify-center gap-1 rounded-xl border border-sky-400/50 bg-sky-500/20 px-2.5 text-[11px] font-semibold text-sky-100 active:bg-sky-500 active:text-zinc-950 whitespace-nowrap shrink-0"
+                      >
+                        <Grid2X2 className="h-3.5 w-3.5" />
+                        <span>Rozstaw (mm)</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onJoinSelected('corner_l')}
@@ -963,6 +976,17 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           className="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.05] text-zinc-200 active:bg-white/[0.12]"
                         >
                           <Ungroup className="h-4 w-4" />
+                        </button>
+                      )}
+                      {onOpenSpacingLayout && !selectedCabinetName && (
+                        <button
+                          type="button"
+                          onClick={onOpenSpacingLayout}
+                          aria-label="Rozstaw 4 nogi lub siatkę elementów"
+                          title="Rozstaw 4 nogi / siatkę (mm)"
+                          className="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-sky-400/35 bg-sky-500/15 text-sky-200 active:bg-sky-500 active:text-zinc-950"
+                        >
+                          <Grid2X2 className="h-4 w-4" />
                         </button>
                       )}
                       <button
@@ -2253,6 +2277,19 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                             </button>
                           </div>
                           <div className="space-y-0.5">
+                            {onOpenSpacingLayout && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDockMenu('none');
+                                  onOpenSpacingLayout();
+                                }}
+                                className="flex w-full min-h-[36px] items-center gap-2.5 rounded-xl px-2.5 text-left text-xs font-medium text-sky-200 hover:bg-sky-500/15 transition-colors cursor-pointer"
+                              >
+                                <Grid2X2 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                                <span>Rozstaw 4 nogi / Siatka (mm)...</span>
+                              </button>
+                            )}
                             {canFitToSpace && onStartFitTargetPick && (
                               <button
                                 type="button"

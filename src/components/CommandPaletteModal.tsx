@@ -9,6 +9,7 @@ import {
   Focus,
   FolderOpen,
   FolderPlus,
+  Grid2X2,
   Hammer,
   HelpCircle,
   Home,
@@ -25,6 +26,7 @@ import {
   Plus,
   RotateCw,
   Ruler,
+  Save,
   Scissors,
   Search,
   Sparkles,
@@ -83,6 +85,8 @@ export interface CommandPaletteModalProps {
   onToggleUiMode: () => void;
   onAutoFasteners: () => void;
   onSnapshot: () => void;
+  onOpenSaveProject?: () => void;
+  onOpenSpacingLayout?: () => void;
 }
 
 interface CommandItem {
@@ -142,6 +146,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onToggleUiMode,
   onAutoFasteners,
   onSnapshot,
+  onOpenSaveProject,
+  onOpenSpacingLayout,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -276,6 +282,35 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: FolderOpen,
         run: onOpenTemplates,
       },
+      ...(onOpenSaveProject
+        ? [
+            {
+              id: 'save-project-as',
+              group: 'Projekt i wycena' as const,
+              label: 'Zapisz projekt pod własną nazwą',
+              subtitle: 'Zmień nazwę lub zapisz niezależną kopię projektu',
+              shortcut: 'Ctrl+S',
+              keywords: 'zapisz projekt nazwa kopia save as zapis',
+              icon: Save,
+              accent: true,
+              run: onOpenSaveProject,
+            },
+          ]
+        : []),
+      ...(onOpenSpacingLayout
+        ? [
+            {
+              id: 'spacing-layout',
+              group: 'Narzędzia i widok' as const,
+              label: 'Rozstaw 4 nogi / Siatka elementów (mm)',
+              subtitle: 'Ustaw 4 stopy stołu, słupki wiaty lub siatkę na dokładne wymiary',
+              keywords: 'rozstaw nogi stopy stół siatka słupki prostokąt odległości osie',
+              icon: Grid2X2,
+              accent: true,
+              run: onOpenSpacingLayout,
+            },
+          ]
+        : []),
       {
         id: 'open-projects',
         group: 'Projekt i wycena',
@@ -571,6 +606,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onToggleUiMode,
     onAutoFasteners,
     onSnapshot,
+    onOpenSaveProject,
+    onOpenSpacingLayout,
   ]);
 
   const filteredItems = useMemo(() => {

@@ -1203,6 +1203,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       title: string;
       angles: string;
     } | null>(null);
+    const [liveTransformHud, setLiveTransformHud] = useState<{
+      title: string;
+      xDist?: string;
+      zDist?: string;
+      yElev: string;
+      delta?: string;
+      angles: string;
+      aligned: string[];
+    } | null>(null);
     const [activeClearanceEdit, setActiveClearanceEdit] = useState<{
       x: number;
       y: number;
@@ -1242,6 +1251,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       regionLiveRoot: THREE.Group;
       sectionFrameRoot: THREE.Group;
       autoConstructorRoot: THREE.Group;
+      liveDragGuidesRoot: THREE.Group;
       clipPlane: THREE.Plane;
       partNodes: Map<string, THREE.Group>;
       partBasePos: Map<string, THREE.Vector3>;
@@ -1417,6 +1427,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const prevRegionVis = rt.regionLiveRoot.visible;
         const prevSectionFrameVis = rt.sectionFrameRoot.visible;
         const prevAutoConVis = rt.autoConstructorRoot.visible;
+        const prevLiveDragVis = rt.liveDragGuidesRoot.visible;
         if (helper) helper.visible = false;
         rt.screwPreview.visible = false;
         rt.guidesRoot.visible = false;
@@ -1427,6 +1438,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.regionLiveRoot.visible = false;
         rt.sectionFrameRoot.visible = false;
         rt.autoConstructorRoot.visible = false;
+        rt.liveDragGuidesRoot.visible = false;
 
         let dataUrl: string | null = null;
         if (options?.highRes) {
@@ -1486,6 +1498,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         rt.regionLiveRoot.visible = prevRegionVis;
         rt.sectionFrameRoot.visible = prevSectionFrameVis;
         rt.autoConstructorRoot.visible = prevAutoConVis;
+        rt.liveDragGuidesRoot.visible = prevLiveDragVis;
         rt.requestRender();
         return dataUrl;
       },
@@ -1722,6 +1735,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       const autoConstructorRoot = new THREE.Group();
       scene.add(autoConstructorRoot);
+
+      const liveDragGuidesRoot = new THREE.Group();
+      scene.add(liveDragGuidesRoot);
 
       const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
       const sectionHatchTex = createSectionHatchTexture();
@@ -2764,6 +2780,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         regionLiveRoot,
         sectionFrameRoot,
         autoConstructorRoot,
+        liveDragGuidesRoot,
         clipPlane,
         partNodes,
         partBasePos,
@@ -2820,6 +2837,57 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       // Gizmo dragging integration with live Magnetic Face-to-Face Snapping
       let applyingMagneticSnap = false;
 
+      const applySmartAxisAlignSnap = (
+        movingPart: FurniturePart,
+        posMm: [number, number, number],
+        excludeIds?: Set<string>,
+        toleranceMm = 14
+      ): [number, number, number] => {
+        const box = getPartWorldBox({ ...movingPart, position: posMm });
+        const boxCx = (box.minX + box.maxX) * 0.5;
+        const boxCz = (box.minZ + box.maxZ) * 0.5;
+        let bestDx: number | null = null;
+        let bestAbsDx = toleranceMm + 1;
+        let bestDz: number | null = null;
+        let bestAbsDz = toleranceMm + 1;
+
+        for (const other of propsRef.current.parts) {
+          if (other.id === movingPart.id || excludeIds?.has(other.id)) continue;
+          const ob = getPartWorldBox(other);
+          const obCx = (ob.minX + ob.maxX) * 0.5;
+          const obCz = (ob.minZ + ob.maxZ) * 0.5;
+          const xCandidates = [
+            ob.minX - box.minX,
+            obCx - boxCx,
+            ob.maxX - box.maxX,
+          ];
+          for (const dx of xCandidates) {
+            const adx = Math.abs(dx);
+            if (adx <= toleranceMm && adx < bestAbsDx) {
+              bestAbsDx = adx;
+              bestDx = dx;
+            }
+          }
+          const zCandidates = [
+            ob.minZ - box.minZ,
+            obCz - boxCz,
+            ob.maxZ - box.maxZ,
+          ];
+          for (const dz of zCandidates) {
+            const adz = Math.abs(dz);
+            if (adz <= toleranceMm && adz < bestAbsDz) {
+              bestAbsDz = adz;
+              bestDz = dz;
+            }
+          }
+        }
+        return [
+          bestDx !== null ? Math.round((posMm[0] + bestDx) * 10) / 10 : posMm[0],
+          posMm[1],
+          bestDz !== null ? Math.round((posMm[2] + bestDz) * 10) / 10 : posMm[2],
+        ];
+      };
+
       const computeSnappedTransformPos = (
         partId: string,
         rawPosMm: [number, number, number]
@@ -2837,11 +2905,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
               propsRef.current.parts,
               26
             );
-            return [
+            let out: [number, number, number] = [
               mag.snappedAxes.x ? mag.position[0] : roundSnap(mag.position[0]),
               mag.snappedAxes.y ? mag.position[1] : Math.max(10, roundSnap(mag.position[1])),
               mag.snappedAxes.z ? mag.position[2] : roundSnap(mag.position[2]),
             ];
+            // Also apply long-range Smart Guide axis alignment snap (ideal for aligning 4 legs / posts squarely)
+            if (!mag.snappedAxes.x || !mag.snappedAxes.z) {
+              const aligned = applySmartAxisAlignSnap(movingPart, out, undefined, 14);
+              out = [
+                mag.snappedAxes.x ? out[0] : aligned[0],
+                out[1],
+                mag.snappedAxes.z ? out[2] : aligned[2],
+              ];
+            }
+            return out;
           }
         }
         return [
@@ -2849,6 +2927,285 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           Math.max(10, roundSnap(rawPosMm[1])),
           roundSnap(rawPosMm[2]),
         ];
+      };
+
+      let lastLiveHudKey = '';
+      let singleGizmoDragStartPosMm: [number, number, number] | null = null;
+
+      const clearLiveDragFeedback = () => {
+        if (liveDragGuidesRoot.children.length > 0) {
+          disposeObjectTree(liveDragGuidesRoot);
+          liveDragGuidesRoot.clear();
+        }
+        if (lastLiveHudKey !== '') {
+          lastLiveHudKey = '';
+          setLiveTransformHud(null);
+        }
+      };
+
+      const addLiveDimLine = (
+        a: THREE.Vector3,
+        b: THREE.Vector3,
+        tickDir: THREE.Vector3,
+        label: string,
+        colorHex: number
+      ) => {
+        const len = a.distanceTo(b);
+        if (len < 0.008) return;
+        const mat = new THREE.LineBasicMaterial({
+          color: colorHex,
+          transparent: true,
+          opacity: 0.92,
+          depthTest: false,
+        });
+        const tick = tickDir.clone().normalize().multiplyScalar(0.032);
+        const pts = [
+          a.clone(),
+          b.clone(),
+          a.clone().sub(tick),
+          a.clone().add(tick),
+          b.clone().sub(tick),
+          b.clone().add(tick),
+        ];
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const lines = new THREE.LineSegments(geo, mat);
+        lines.renderOrder = 999;
+        liveDragGuidesRoot.add(lines);
+
+        const mid = a.clone().add(b).multiplyScalar(0.5);
+        mid.y += 0.045;
+        const sprite = createClearanceSprite(label, false);
+        sprite.position.copy(mid);
+        sprite.renderOrder = 1000;
+        liveDragGuidesRoot.add(sprite);
+      };
+
+      const addLiveAlignLaser = (a: THREE.Vector3, b: THREE.Vector3) => {
+        const mat = new THREE.LineDashedMaterial({
+          color: 0x10b981,
+          dashSize: 0.045,
+          gapSize: 0.025,
+          transparent: true,
+          opacity: 0.95,
+          depthTest: false,
+        });
+        const geo = new THREE.BufferGeometry().setFromPoints([a, b]);
+        const line = new THREE.Line(geo, mat);
+        line.computeLineDistances();
+        line.renderOrder = 998;
+        liveDragGuidesRoot.add(line);
+      };
+
+      const updateLiveDragFeedback = (
+        movingPart: FurniturePart,
+        posMm: [number, number, number],
+        rotDeg: [number, number, number],
+        excludeIds?: Set<string>,
+        startPosMm?: [number, number, number] | null,
+        customTitle?: string
+      ) => {
+        disposeObjectTree(liveDragGuidesRoot);
+        liveDragGuidesRoot.clear();
+
+        const mBox = getPartWorldBox({
+          ...movingPart,
+          position: posMm,
+          rotation: rotDeg,
+        });
+        const mCx = (mBox.minX + mBox.maxX) * 0.5;
+        const mCz = (mBox.minZ + mBox.maxZ) * 0.5;
+
+        type NeighborMeasure = {
+          otherBox: ReturnType<typeof getPartWorldBox>;
+          gapMm: number;
+          pitchMm: number;
+          outerMm: number;
+          score: number;
+        };
+
+        let bestX: NeighborMeasure | null = null;
+        let bestZ: NeighborMeasure | null = null;
+
+        let alignLaserX: { xMm: number; minZMm: number; maxZMm: number; yMm: number } | null = null;
+        let alignLaserZ: { zMm: number; minXMm: number; maxXMm: number; yMm: number } | null = null;
+        const alignedTags: string[] = [];
+
+        for (const other of propsRef.current.parts) {
+          if (other.id === movingPart.id || excludeIds?.has(other.id)) continue;
+          const ob = getPartWorldBox(other);
+          const obCx = (ob.minX + ob.maxX) * 0.5;
+          const obCz = (ob.minZ + ob.maxZ) * 0.5;
+
+          // Check X-axis separation (left / right neighbor)
+          let gapX: number | null = null;
+          if (mBox.minX >= ob.maxX - 1) gapX = Math.max(0, mBox.minX - ob.maxX);
+          else if (ob.minX >= mBox.maxX - 1) gapX = Math.max(0, ob.minX - mBox.maxX);
+
+          if (gapX !== null && gapX <= 10000) {
+            const zOverlap = Math.min(mBox.maxZ, ob.maxZ) - Math.max(mBox.minZ, ob.minZ);
+            const zPenalty = zOverlap >= -10 ? 0 : Math.abs(zOverlap) * 0.65;
+            const score = gapX + zPenalty;
+            if (!bestX || score < bestX.score) {
+              bestX = {
+                otherBox: ob,
+                gapMm: Math.round(gapX),
+                pitchMm: Math.round(Math.abs(mCx - obCx)),
+                outerMm: Math.round(Math.max(mBox.maxX, ob.maxX) - Math.min(mBox.minX, ob.minX)),
+                score,
+              };
+            }
+          }
+
+          // Check Z-axis separation (front / back neighbor)
+          let gapZ: number | null = null;
+          if (mBox.minZ >= ob.maxZ - 1) gapZ = Math.max(0, mBox.minZ - ob.maxZ);
+          else if (ob.minZ >= mBox.maxZ - 1) gapZ = Math.max(0, ob.minZ - mBox.maxZ);
+
+          if (gapZ !== null && gapZ <= 10000) {
+            const xOverlap = Math.min(mBox.maxX, ob.maxX) - Math.max(mBox.minX, ob.minX);
+            const xPenalty = xOverlap >= -10 ? 0 : Math.abs(xOverlap) * 0.65;
+            const score = gapZ + xPenalty;
+            if (!bestZ || score < bestZ.score) {
+              bestZ = {
+                otherBox: ob,
+                gapMm: Math.round(gapZ),
+                pitchMm: Math.round(Math.abs(mCz - obCz)),
+                outerMm: Math.round(Math.max(mBox.maxZ, ob.maxZ) - Math.min(mBox.minZ, ob.minZ)),
+                score,
+              };
+            }
+          }
+
+          // Smart Alignment Laser Detection (within 3 mm along X or Z)
+          if (!alignLaserX) {
+            const matchX =
+              Math.abs(mCx - obCx) <= 3
+                ? obCx
+                : Math.abs(mBox.minX - ob.minX) <= 3
+                  ? ob.minX
+                  : Math.abs(mBox.maxX - ob.maxX) <= 3
+                    ? ob.maxX
+                    : null;
+            if (matchX !== null && Math.abs(mCz - obCz) > 5) {
+              alignLaserX = {
+                xMm: matchX,
+                minZMm: Math.min(mBox.minZ, ob.minZ) - 80,
+                maxZMm: Math.max(mBox.maxZ, ob.maxZ) + 80,
+                yMm: Math.max(12, Math.min(mBox.minY, ob.minY) + 10),
+              };
+            }
+          }
+          if (!alignLaserZ) {
+            const matchZ =
+              Math.abs(mCz - obCz) <= 3
+                ? obCz
+                : Math.abs(mBox.minZ - ob.minZ) <= 3
+                  ? ob.minZ
+                  : Math.abs(mBox.maxZ - ob.maxZ) <= 3
+                    ? ob.maxZ
+                    : null;
+            if (matchZ !== null && Math.abs(mCx - obCx) > 5) {
+              alignLaserZ = {
+                zMm: matchZ,
+                minXMm: Math.min(mBox.minX, ob.minX) - 80,
+                maxXMm: Math.max(mBox.maxX, ob.maxX) + 80,
+                yMm: Math.max(12, Math.min(mBox.minY, ob.minY) + 10),
+              };
+            }
+          }
+        }
+
+        const guideYMm = Math.max(24, (mBox.minY + mBox.maxY) * 0.5);
+
+        if (bestX && bestX.gapMm >= 4) {
+          const ob = bestX.otherBox;
+          const x1 = mBox.minX >= ob.maxX - 1 ? ob.maxX : mBox.maxX;
+          const x2 = mBox.minX >= ob.maxX - 1 ? mBox.minX : ob.minX;
+          const zLine = mCz;
+          addLiveDimLine(
+            new THREE.Vector3(x1 * MM_TO_M, guideYMm * MM_TO_M, zLine * MM_TO_M),
+            new THREE.Vector3(x2 * MM_TO_M, guideYMm * MM_TO_M, zLine * MM_TO_M),
+            new THREE.Vector3(0, 0, 1),
+            `↔ ${bestX.gapMm} mm (osie ${bestX.pitchMm})`,
+            0x38bdf8
+          );
+        }
+
+        if (bestZ && bestZ.gapMm >= 4) {
+          const ob = bestZ.otherBox;
+          const z1 = mBox.minZ >= ob.maxZ - 1 ? ob.maxZ : mBox.maxZ;
+          const z2 = mBox.minZ >= ob.maxZ - 1 ? mBox.minZ : ob.minZ;
+          const xLine = mCx;
+          addLiveDimLine(
+            new THREE.Vector3(xLine * MM_TO_M, guideYMm * MM_TO_M, z1 * MM_TO_M),
+            new THREE.Vector3(xLine * MM_TO_M, guideYMm * MM_TO_M, z2 * MM_TO_M),
+            new THREE.Vector3(1, 0, 0),
+            `↕ ${bestZ.gapMm} mm (osie ${bestZ.pitchMm})`,
+            0x38bdf8
+          );
+        }
+
+        const minYRounded = Math.max(0, Math.round(mBox.minY));
+        if (minYRounded >= 6) {
+          addLiveDimLine(
+            new THREE.Vector3(mCx * MM_TO_M, 0, mCz * MM_TO_M),
+            new THREE.Vector3(mCx * MM_TO_M, mBox.minY * MM_TO_M, mCz * MM_TO_M),
+            new THREE.Vector3(1, 0, 0),
+            `↑ ${minYRounded} mm`,
+            0xf59e0b
+          );
+        }
+
+        if (alignLaserX) {
+          addLiveAlignLaser(
+            new THREE.Vector3(alignLaserX.xMm * MM_TO_M, alignLaserX.yMm * MM_TO_M, alignLaserX.minZMm * MM_TO_M),
+            new THREE.Vector3(alignLaserX.xMm * MM_TO_M, alignLaserX.yMm * MM_TO_M, alignLaserX.maxZMm * MM_TO_M)
+          );
+          alignedTags.push('Wyrównano w osi X');
+        }
+        if (alignLaserZ) {
+          addLiveAlignLaser(
+            new THREE.Vector3(alignLaserZ.minXMm * MM_TO_M, alignLaserZ.yMm * MM_TO_M, alignLaserZ.zMm * MM_TO_M),
+            new THREE.Vector3(alignLaserZ.maxXMm * MM_TO_M, alignLaserZ.yMm * MM_TO_M, alignLaserZ.zMm * MM_TO_M)
+          );
+          alignedTags.push('Wyrównano w osi Z');
+        }
+
+        const rx = Math.round(rotDeg[0] * 10) / 10;
+        const ry = Math.round(rotDeg[1] * 10) / 10;
+        const rz = Math.round(rotDeg[2] * 10) / 10;
+        const xDist = bestX
+          ? `X: ${bestX.gapMm} mm (osie ${bestX.pitchMm} · zew. ${bestX.outerMm})`
+          : undefined;
+        const zDist = bestZ
+          ? `Z: ${bestZ.gapMm} mm (osie ${bestZ.pitchMm} · zew. ${bestZ.outerMm})`
+          : undefined;
+        const yElev = minYRounded > 0 ? `Wys. Y: ${minYRounded} mm` : 'Na podłodze (0 mm)';
+        let delta: string | undefined;
+        if (startPosMm) {
+          const dx = Math.round(posMm[0] - startPosMm[0]);
+          const dy = Math.round(posMm[1] - startPosMm[1]);
+          const dz = Math.round(posMm[2] - startPosMm[2]);
+          if (dx !== 0 || dy !== 0 || dz !== 0) {
+            const fmt = (v: number) => `${v > 0 ? '+' : ''}${v}`;
+            delta = `Δ ${fmt(dx)} / ${fmt(dy)} / ${fmt(dz)} mm`;
+          }
+        }
+        const angles = `∠ X: ${rx}° · Y: ${ry}° · Z: ${rz}°`;
+        const title = customTitle ?? movingPart.name;
+        const nextKey = `${title}|${xDist ?? ''}|${zDist ?? ''}|${yElev}|${delta ?? ''}|${angles}|${alignedTags.join(',')}`;
+        if (nextKey !== lastLiveHudKey) {
+          lastLiveHudKey = nextKey;
+          setLiveTransformHud({
+            title,
+            xDist,
+            zDist,
+            yElev,
+            delta,
+            angles,
+            aligned: alignedTags,
+          });
+        }
       };
 
       const normalizeCleanDeg = (rad: number): number => {
@@ -2926,10 +3283,18 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             pivotStartQuatInv: groupPivotProxy.quaternion.clone().invert(),
             members,
           };
+        } else if (dragging && transform.object) {
+          singleGizmoDragStartPosMm = [
+            transform.object.position.x * M_TO_MM,
+            transform.object.position.y * M_TO_MM,
+            transform.object.position.z * M_TO_MM,
+          ];
         }
 
         if (!dragging) {
           setRotateHud(null);
+          clearLiveDragFeedback();
+          singleGizmoDragStartPosMm = null;
           if (transform.object === groupPivotProxy && groupDragStart) {
             syncGroupMembersFromProxy();
             const isTranslate = transform.mode === 'translate';
@@ -3049,6 +3414,30 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 : `Obrót grupy (${groupDragStart.members.length} elem.)`,
               angles: parts.join(' · '),
             });
+          } else if (transform.mode === 'translate' && groupDragStart.members.length > 0) {
+            const firstMember = groupDragStart.members[0];
+            const firstPart = propsRef.current.parts.find((p) => p.id === firstMember.id);
+            if (firstPart) {
+              const memberIdSet = new Set(groupDragStart.members.map((m) => m.id));
+              const curPosMm: [number, number, number] = [
+                firstMember.node.position.x * M_TO_MM,
+                firstMember.node.position.y * M_TO_MM,
+                firstMember.node.position.z * M_TO_MM,
+              ];
+              const startPosMm: [number, number, number] = [
+                firstMember.startPos.x * M_TO_MM,
+                firstMember.startPos.y * M_TO_MM,
+                firstMember.startPos.z * M_TO_MM,
+              ];
+              updateLiveDragFeedback(
+                firstPart,
+                curPosMm,
+                firstPart.rotation,
+                memberIdSet,
+                startPosMm,
+                `Grupa (${groupDragStart.members.length} elem.)`
+              );
+            }
           }
           requestRender();
           return;
@@ -3059,9 +3448,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           transform.object &&
           transform.mode === 'rotate'
         ) {
-          const rx = Math.round(normalizeCleanDeg(transform.object.rotation.x));
-          const ry = Math.round(normalizeCleanDeg(transform.object.rotation.y));
-          const rz = Math.round(normalizeCleanDeg(transform.object.rotation.z));
+          const rx = Math.round(normalizeCleanDeg(transform.object.rotation.x) * 10) / 10;
+          const ry = Math.round(normalizeCleanDeg(transform.object.rotation.y) * 10) / 10;
+          const rz = Math.round(normalizeCleanDeg(transform.object.rotation.z) * 10) / 10;
           setRotateHud({
             title: 'Obrót elementu',
             angles: `X: ${rx}° · Y: ${ry}° · Z: ${rz}°`,
@@ -3072,31 +3461,61 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           !applyingMagneticSnap &&
           runtimeRef.current?.isDraggingGizmo &&
           transform.object &&
-          transform.mode === 'translate' &&
-          propsRef.current.magneticSnap
+          transform.mode === 'translate'
         ) {
           const partId = transform.object.userData.partId as string | undefined;
           if (partId) {
             const movingPart = propsRef.current.parts.find((p) => p.id === partId);
             if (movingPart) {
-              const rawPosMm: [number, number, number] = [
+              let curPosMm: [number, number, number] = [
                 transform.object.position.x * M_TO_MM,
                 transform.object.position.y * M_TO_MM,
                 transform.object.position.z * M_TO_MM,
               ];
-              const mag = snapPartToNeighbors(
-                movingPart,
-                rawPosMm,
-                propsRef.current.parts,
-                26
-              );
-              if (mag.snappedAxes.x || mag.snappedAxes.y || mag.snappedAxes.z) {
-                applyingMagneticSnap = true;
-                if (mag.snappedAxes.x) transform.object.position.x = mag.position[0] * MM_TO_M;
-                if (mag.snappedAxes.y) transform.object.position.y = mag.position[1] * MM_TO_M;
-                if (mag.snappedAxes.z) transform.object.position.z = mag.position[2] * MM_TO_M;
-                applyingMagneticSnap = false;
+              if (propsRef.current.magneticSnap) {
+                const mag = snapPartToNeighbors(
+                  movingPart,
+                  curPosMm,
+                  propsRef.current.parts,
+                  26
+                );
+                let targetX = mag.snappedAxes.x ? mag.position[0] : curPosMm[0];
+                const targetY = mag.snappedAxes.y ? mag.position[1] : curPosMm[1];
+                let targetZ = mag.snappedAxes.z ? mag.position[2] : curPosMm[2];
+                let didSnap = mag.snappedAxes.x || mag.snappedAxes.y || mag.snappedAxes.z;
+
+                if (!mag.snappedAxes.x || !mag.snappedAxes.z) {
+                  const aligned = applySmartAxisAlignSnap(movingPart, [targetX, targetY, targetZ], undefined, 14);
+                  if (!mag.snappedAxes.x && aligned[0] !== targetX) {
+                    targetX = aligned[0];
+                    didSnap = true;
+                  }
+                  if (!mag.snappedAxes.z && aligned[2] !== targetZ) {
+                    targetZ = aligned[2];
+                    didSnap = true;
+                  }
+                }
+
+                if (didSnap) {
+                  applyingMagneticSnap = true;
+                  transform.object.position.set(targetX * MM_TO_M, targetY * MM_TO_M, targetZ * MM_TO_M);
+                  applyingMagneticSnap = false;
+                  curPosMm = [targetX, targetY, targetZ];
+                }
               }
+
+              const rotDeg: [number, number, number] = [
+                normalizeCleanDeg(transform.object.rotation.x),
+                normalizeCleanDeg(transform.object.rotation.y),
+                normalizeCleanDeg(transform.object.rotation.z),
+              ];
+              updateLiveDragFeedback(
+                movingPart,
+                curPosMm,
+                rotDeg,
+                undefined,
+                singleGizmoDragStartPosMm
+              );
             }
           }
         }
@@ -3355,6 +3774,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         if (directDragCandidate) {
           directDragCandidate.node.position.copy(directDragCandidate.startWorldPos);
           directDragCandidate = null;
+          clearLiveDragFeedback();
           orbit.enabled = true;
           requestRender();
         }
@@ -3475,6 +3895,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 snapped[1] * MM_TO_M,
                 snapped[2] * MM_TO_M
               );
+              const coMoveIds = new Set<string>([movingPart.id]);
               if (!directDragCandidate.cloneOnDrop) {
                 const selectedSet = new Set(propsRef.current.selectedPartIds);
                 for (const other of propsRef.current.parts) {
@@ -3483,6 +3904,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                     (movingPart.groupId && other.groupId === movingPart.groupId) ||
                     (selectedSet.has(movingPart.id) && selectedSet.has(other.id));
                   if (coMove) {
+                    coMoveIds.add(other.id);
                     const otherNode = partNodes.get(other.id);
                     if (otherNode) {
                       otherNode.position.x += dxM;
@@ -3492,6 +3914,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                   }
                 }
               }
+              const startPosMm: [number, number, number] = [
+                directDragCandidate.startWorldPos.x * M_TO_MM,
+                directDragCandidate.startWorldPos.y * M_TO_MM,
+                directDragCandidate.startWorldPos.z * M_TO_MM,
+              ];
+              updateLiveDragFeedback(
+                movingPart,
+                snapped,
+                movingPart.rotation,
+                coMoveIds,
+                startPosMm,
+                directDragCandidate.cloneOnDrop ? `Kopia: ${movingPart.name}` : movingPart.name
+              );
             }
             requestRender();
             return;
@@ -3754,6 +4189,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         if (directDragCandidate) {
           const drag = directDragCandidate;
           directDragCandidate = null;
+          clearLiveDragFeedback();
           orbit.enabled = true;
           if (drag.active) {
             const finalPos = computeSnappedTransformPos(drag.partId, [
@@ -4353,6 +4789,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         disposeObjectTree(regionLiveRoot);
         disposeObjectTree(sectionFrameRoot);
         disposeObjectTree(autoConstructorRoot);
+        disposeObjectTree(liveDragGuidesRoot);
         materials.dispose();
         floorGeo.dispose();
         floorMat.dispose();
@@ -5932,6 +6369,41 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-xl border border-amber-400/60 bg-[#101216]/95 px-3.5 py-1.5 text-xs shadow-2xl whitespace-nowrap">
             <span className="font-medium text-zinc-300">{rotateHud.title}</span>
             <span className="font-mono-num font-bold text-amber-300">{rotateHud.angles}</span>
+          </div>
+        )}
+        {/* Live 3D Distance, Alignment & Angle HUD during positioning */}
+        {!rotateHud && liveTransformHud && (
+          <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 max-w-[92vw] rounded-xl border border-sky-400/55 bg-[#101216]/95 px-3.5 py-2 text-[11px] shadow-2xl">
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+              <span className="font-semibold text-zinc-100">{liveTransformHud.title}</span>
+              {liveTransformHud.xDist && (
+                <span className="font-mono-num font-bold text-sky-300">
+                  ↔ {liveTransformHud.xDist}
+                </span>
+              )}
+              {liveTransformHud.zDist && (
+                <span className="font-mono-num font-bold text-sky-300">
+                  ↕ {liveTransformHud.zDist}
+                </span>
+              )}
+              <span className="font-mono-num text-amber-300">{liveTransformHud.yElev}</span>
+              <span className="font-mono-num text-zinc-300">{liveTransformHud.angles}</span>
+              {liveTransformHud.delta && (
+                <span className="font-mono-num text-zinc-400">{liveTransformHud.delta}</span>
+              )}
+            </div>
+            {liveTransformHud.aligned.length > 0 && (
+              <div className="mt-1 flex items-center justify-center gap-2 border-t border-zinc-800 pt-1">
+                {liveTransformHud.aligned.map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded-md bg-emerald-500/20 border border-emerald-500/45 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300"
+                  >
+                    ✓ {tag}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
         {/* Live 3D Face Resize HUD near cursor */}

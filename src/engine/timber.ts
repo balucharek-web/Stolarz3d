@@ -1302,7 +1302,103 @@ export function buildTimberStructure(
         }
       }
 
-      // Optional horizontal collar ties (jętki dachowe) connecting opposite rafters on wider gable roofs
+      // Front & Back king posts (słupki kalenicowe) supporting ridge board cleanly on open frames (carport/pergola)
+      if (cfg.claddingStyle === 'none') {
+        const kingH = r1(ridgeBotY - wallTopY);
+        if (kingH >= 60) {
+          const kingW = Math.min(P, Math.max(ridgeW, Math.round(P * 0.85)));
+          const kingY = wallTopY + kingH / 2;
+          addBeam(
+            'Słupek kalenicowy przód',
+            kingW,
+            kingH,
+            P,
+            0,
+            kingY,
+            D / 2 - P / 2
+          );
+          addBeam(
+            'Słupek kalenicowy tył',
+            kingW,
+            kingH,
+            P,
+            0,
+            kingY,
+            -D / 2 + P / 2
+          );
+        }
+      }
+
+      // Gable barge / fly rafters + lookout outriggers supporting front/back OSB roof overhangs
+      if (overhang >= rafterW + 20) {
+        const bargeZ = D / 2 + overhang - rafterW / 2;
+        const lookoutLenZ = overhang - rafterW;
+        const lookoutH = Math.max(24, Math.round(rafterH * 0.65));
+        const xMid = halfSpan * 0.5;
+        const rafterRunX = halfSpan + overhang - fasciaInset - ridgeStopX;
+        const bargeRafterLen = rafterRunX / cosP + rafterH * tanP;
+        const bargeLeftX = -(halfSpan + overhang - fasciaInset + ridgeStopX) / 2;
+        const bargeLeftY = yRafterUnder(bargeLeftX) + (rafterH / 2) / cosP;
+        const lookoutHalfProjX = (rafterW / 2) * cosP + (lookoutH / 2) * Math.sin(effectivePitchRad);
+        const canPlaceLookouts =
+          lookoutLenZ >= 25 &&
+          xMid - lookoutHalfProjX > ridgeStopX + 8 &&
+          xMid + lookoutHalfProjX < halfSpan + overhang - fasciaInset - 8;
+
+        for (const [sign, label] of [
+          [1, 'przód'],
+          [-1, 'tył'],
+        ] as const) {
+          addBeam(
+            `Krokiew skrajna okapu L (${label})`,
+            bargeRafterLen,
+            rafterH,
+            rafterW,
+            bargeLeftX,
+            bargeLeftY,
+            sign * bargeZ,
+            [0, 0, pitchDeg],
+            { beamCutStartDeg: -pitchDeg, beamCutEndDeg: pitchDeg, beamCutAxis: 'x' }
+          );
+          addBeam(
+            `Krokiew skrajna okapu P (${label})`,
+            bargeRafterLen,
+            rafterH,
+            rafterW,
+            -bargeLeftX,
+            bargeLeftY,
+            sign * bargeZ,
+            [0, 0, -pitchDeg],
+            { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+          );
+          if (canPlaceLookouts) {
+            const lookoutZ = sign * (D / 2 + lookoutLenZ / 2);
+            const lookoutY = yDeckUnder(-xMid) - (lookoutH / 2) / cosP;
+            addBeam(
+              `Wysuwnica okapu L (${label})`,
+              rafterW,
+              lookoutH,
+              lookoutLenZ,
+              -xMid,
+              lookoutY,
+              lookoutZ,
+              [0, 0, pitchDeg]
+            );
+            addBeam(
+              `Wysuwnica okapu P (${label})`,
+              rafterW,
+              lookoutH,
+              lookoutLenZ,
+              xMid,
+              lookoutY,
+              lookoutZ,
+              [0, 0, -pitchDeg]
+            );
+          }
+        }
+      }
+
+      // Optional horizontal collar ties (jętki dachowe) — exact symmetric roof-slope trapezoid flush against rafter undersides
       const useCollarTies = cfg.addCollarTies ?? W >= 1500;
       if (useCollarTies && W >= 1100 && ridgeBotY - wallTopY >= 240) {
         const collarH = Math.max(40, Math.min(rafterH, 90));
@@ -1312,6 +1408,15 @@ export function buildTimberStructure(
         const collarSpanBot = r1(-2 * xBot);
         const collarSpanTop = r1(-2 * xTop);
         if (collarSpanTop >= 240 && collarSpanBot > collarSpanTop) {
+          const halfBot = collarSpanBot / 2;
+          const halfTop = collarSpanTop / 2;
+          const halfH = collarH / 2;
+          const collarPoly: [number, number][] = [
+            [-halfBot, -halfH],
+            [halfBot, -halfH],
+            [halfTop, halfH],
+            [-halfTop, halfH],
+          ];
           rafterZs.forEach((rz, idx) => {
             addBeam(
               `Jętka dachowa #${idx + 1}`,
@@ -1322,7 +1427,7 @@ export function buildTimberStructure(
               collarY,
               rz,
               [0, 0, 0],
-              { beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+              { kind: 'custom', stockMode: 'linear', customPolygon: collarPoly }
             );
           });
         }
@@ -2241,7 +2346,7 @@ export function buildStandaloneRoof(
         }
       });
 
-      // Optional gable collar ties (jętki dachowe) connecting opposite rafters on wider roofs
+      // Optional gable collar ties (jętki dachowe) — exact symmetric roof-slope trapezoid flush against rafter undersides
       const useCollarTies = cfg.includeCollarTies ?? span >= 1600;
       if (useCollarTies && span >= 1100 && ridgeBotY - baseY >= 240) {
         const collarH = Math.max(40, Math.min(rafterH, 90));
@@ -2251,18 +2356,27 @@ export function buildStandaloneRoof(
         const collarSpanBot = r1(-2 * xBot);
         const collarSpanTop = r1(-2 * xTop);
         if (collarSpanTop >= 240 && collarSpanBot > collarSpanTop) {
+          const halfBot = collarSpanBot / 2;
+          const halfTop = collarSpanTop / 2;
+          const halfH = collarH / 2;
+          const collarPoly: [number, number][] = [
+            [-halfBot, -halfH],
+            [halfBot, -halfH],
+            [halfTop, halfH],
+            [-halfTop, halfH],
+          ];
           rafterZs.forEach((rz, idx) => {
             pushPart(
               'rj',
               `Jętka dachowa #${idx + 1}`,
-              'profile',
+              'custom',
               collarSpanBot,
               collarH,
               rafterW,
               [0, collarY, rz],
               [0, 0, 0],
               cfg.rafterMaterial,
-              { stockMode: 'linear', beamCutStartDeg: pitchDeg, beamCutEndDeg: -pitchDeg, beamCutAxis: 'x' }
+              { stockMode: 'linear', customPolygon: collarPoly }
             );
           });
         }

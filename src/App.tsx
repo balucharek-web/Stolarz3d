@@ -20,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Save,
   Scissors,
   Search,
   SlidersHorizontal,
@@ -225,6 +226,11 @@ import {
   Region3DActionPanel,
   type Region3DPhase,
 } from './components/Region3DActionPanel';
+import { SaveProjectModal } from './components/SaveProjectModal';
+import {
+  SpacingLayoutModal,
+  type SpacingLayoutConfig,
+} from './components/SpacingLayoutModal';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 
 const SNAP_STEPS = [10, 5, 25, 0];
@@ -447,6 +453,8 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean>(false);
+  const [saveProjectModalOpen, setSaveProjectModalOpen] = useState<boolean>(false);
+  const [spacingModalOpen, setSpacingModalOpen] = useState<boolean>(false);
   const [diagnosticsInitialTab, setDiagnosticsInitialTab] =
     useState<DiagnosticCategory>('all');
   const [structureProfile, setStructureProfile] =
@@ -1448,6 +1456,255 @@ export default function App() {
       }
     },
     [cloudUser, formatCloudError]
+  );
+
+  const handleSaveProjectRename = useCallback(
+    (newName: string) => {
+      const trimmed = newName.trim().slice(0, 80);
+      if (!trimmed) return;
+      handleRenameProject(projectStoreRef.current.activeProjectId, trimmed);
+      showToast(
+        cloudUser
+          ? `Zapisano projekt „${trimmed}” (lokalnie + chmura)`
+          : `Zapisano projekt „${trimmed}”`
+      );
+    },
+    [handleRenameProject, showToast, cloudUser]
+  );
+
+  const handleSaveProjectAsCopy = useCallback(
+    (newName: string) => {
+      const trimmed = newName.trim().slice(0, 80);
+      if (!trimmed) return;
+      const src = projectStoreRef.current.projects.find(
+        (p) => p.id === projectStoreRef.current.activeProjectId
+      );
+      if (!src) return;
+      const now = Date.now();
+      const copy: FurnitureProject = {
+        ...structuredClone(src),
+        id: `proj_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        name: trimmed,
+        updatedAt: now,
+      };
+      setProjectStore((store) => ({
+        activeProjectId: copy.id,
+        projects: [copy, ...store.projects],
+      }));
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setSelectedPartId(null);
+      setSelectedPartIds([]);
+      setSelectedFastenerId(null);
+      setActiveGroupEditId(null);
+      setNudgePadOpen(false);
+      setContextMenu(null);
+      showToast(
+        cloudUser
+          ? `Zapisano jako nowy projekt „${trimmed}” (lokalnie + chmura)`
+          : `Zapisano jako nowy projekt „${trimmed}”`
+      );
+    },
+    [showToast, cloudUser]
+  );
+
+  const handleApplySpacingLayout = useCallback(
+    (cfg: SpacingLayoutConfig) => {
+      const currentParts = project.parts;
+      const selectedList =
+        selectedPartIds.length > 0
+          ? currentParts.filter((p) => selectedPartIds.includes(p.id))
+          : selectedPartId
+            ? currentParts.filter((p) => p.id === selectedPartId)
+            : [];
+      if (selectedList.length === 0) {
+        showToast('Najpierw zaznacz element (np. nogę stołu), który chcesz rozstawić.');
+        return;
+      }
+
+      const templatePart = selectedList[0];
+      const firstBox = getPartWorldBox(templatePart);
+      const partW = Math.max(10, Math.round(firstBox.maxX - firstBox.minX));
+      const partD = Math.max(10, Math.round(firstBox.maxZ - firstBox.minZ));
+
+      const cols =
+        cfg.mode === 'rect_4'
+          ? 2
+          : cfg.mode === 'grid'
+            ? Math.max(2, Math.min(8, Math.round(cfg.cols)))
+            : cfg.rowAxis === 'x'
+              ? Math.max(2, Math.min(12, Math.round(cfg.rowCount)))
+              : 1;
+      const rows =
+        cfg.mode === 'rect_4'
+          ? 2
+          : cfg.mode === 'grid'
+            ? Math.max(2, Math.min(8, Math.round(cfg.rows)))
+            : cfg.rowAxis === 'z'
+              ? Math.max(2, Math.min(12, Math.round(cfg.rowCount)))
+              : 1;
+      const totalSlots = cols * rows;
+
+      const computePitch = (inputMm: number, count: number, elemSize: number) => {
+        if (count <= 1) return 0;
+        if (cfg.measureRef === 'outer') {
+          const outer = Math.max(count * elemSize, inputMm);
+          return (outer - elemSize) / (count - 1);
+        }
+        if (cfg.measureRef === 'clear') {
+          return Math.max(0, inputMm) + elemSize;
+        }
+        return Math.max(elemSize, inputMm);
+      };
+
+      const pitchX = computePitch(
+        cfg.mode === 'row_1d' ? cfg.rowSpacingMm : cfg.spanXMm,
+        cols,
+        partW
+      );
+      const pitchZ = computePitch(
+        cfg.mode === 'row_1d' ? cfg.rowSpacingMm : cfg.spanZMm,
+        rows,
+        partD
+      );
+
+      // Keep the layout centered on the centroid of the current selection
+      const boxCx = (b: ReturnType<typeof getPartWorldBox>) => (b.minX + b.maxX) * 0.5;
+      const boxCz = (b: ReturnType<typeof getPartWorldBox>) => (b.minZ + b.maxZ) * 0.5;
+      let sumCx = 0;
+      let sumCz = 0;
+      for (const p of selectedList) {
+        const b = getPartWorldBox(p);
+        sumCx += boxCx(b);
+        sumCz += boxCz(b);
+      }
+      const anchorCx = sumCx / selectedList.length;
+      const anchorCz = sumCz / selectedList.length;
+
+      const totalPitchX = pitchX * (cols - 1);
+      const totalPitchZ = pitchZ * (rows - 1);
+      const startX = anchorCx - totalPitchX / 2;
+      const startZ = anchorCz - totalPitchZ / 2;
+
+      const targetCoords: Array<[number, number]> = [];
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          targetCoords.push([
+            Math.round((startX + c * pitchX) * 10) / 10,
+            Math.round((startZ + r * pitchZ) * 10) / 10,
+          ]);
+        }
+      }
+
+      const newGroupId = cfg.groupTogether
+        ? `grp_layout_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+        : undefined;
+
+      const isRepositioningExisting =
+        selectedList.length > 1 && selectedList.length === totalSlots;
+
+      let nextParts: FurniturePart[];
+      let nextSelectedIds: string[];
+
+      if (isRepositioningExisting) {
+        // Sort existing parts by row (Z) then column (X) so legs don't cross awkwardly
+        const sortedExisting = [...selectedList].sort((a, b) => {
+          const ba = getPartWorldBox(a);
+          const bb = getPartWorldBox(b);
+          if (Math.abs(boxCz(ba) - boxCz(bb)) > partD * 0.6) return boxCz(ba) - boxCz(bb);
+          return boxCx(ba) - boxCx(bb);
+        });
+
+        const posById = new Map<string, [number, number, number]>();
+        sortedExisting.forEach((p, idx) => {
+          const [tx, tz] = targetCoords[idx];
+          const b = getPartWorldBox(p);
+          const dx = tx - boxCx(b);
+          const dz = tz - boxCz(b);
+          const nextY = cfg.alignYToFirst ? templatePart.position[1] : p.position[1];
+          posById.set(p.id, [
+            Math.round((p.position[0] + dx) * 10) / 10,
+            Math.round(nextY * 10) / 10,
+            Math.round((p.position[2] + dz) * 10) / 10,
+          ]);
+        });
+
+        nextParts = currentParts.map((p) => {
+          const updatedPos = posById.get(p.id);
+          if (!updatedPos) return p;
+          return {
+            ...p,
+            position: updatedPos,
+            groupId: newGroupId ?? p.groupId,
+          };
+        });
+        nextSelectedIds = sortedExisting.map((p) => p.id);
+      } else {
+        // Keep the first selected part at slot 0 and clone remaining slots cleanly
+        const baseName = templatePart.name.replace(/\s+#\d+$/, '');
+        const firstCx = boxCx(firstBox);
+        const firstCz = boxCz(firstBox);
+        const [x0, z0] = targetCoords[0];
+        const dx0 = x0 - firstCx;
+        const dz0 = z0 - firstCz;
+
+        const createdParts: FurniturePart[] = [];
+        for (let i = 1; i < targetCoords.length; i++) {
+          const [tx, tz] = targetCoords[i];
+          const dx = tx - firstCx;
+          const dz = tz - firstCz;
+          const cloneId = `part_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
+          createdParts.push({
+            ...structuredClone(templatePart),
+            id: cloneId,
+            name: `${baseName} #${i + 1}`,
+            position: [
+              Math.round((templatePart.position[0] + dx) * 10) / 10,
+              Math.round(templatePart.position[1] * 10) / 10,
+              Math.round((templatePart.position[2] + dz) * 10) / 10,
+            ],
+            groupId: newGroupId ?? undefined,
+          });
+        }
+
+        nextParts = [
+          ...currentParts.map((p) =>
+            p.id === templatePart.id
+              ? {
+                  ...p,
+                  position: [
+                    Math.round((p.position[0] + dx0) * 10) / 10,
+                    Math.round(p.position[1] * 10) / 10,
+                    Math.round((p.position[2] + dz0) * 10) / 10,
+                  ] as [number, number, number],
+                  groupId: newGroupId ?? p.groupId,
+                }
+              : p
+          ),
+          ...createdParts,
+        ];
+        nextSelectedIds = [templatePart.id, ...createdParts.map((p) => p.id)];
+      }
+
+      const outerX = Math.round(totalPitchX + partW);
+      const outerZ = Math.round(totalPitchZ + partD);
+      const changedIds = new Set(nextSelectedIds);
+      commitProject((prev) => ({
+        ...prev,
+        parts: nextParts,
+        fasteners: syncFastenersWithParts(prev.parts, nextParts, prev.fasteners, changedIds).fasteners,
+      }));
+      setSelectedPartId(nextSelectedIds[0] ?? null);
+      setSelectedPartIds(nextSelectedIds);
+      setSelectedFastenerId(null);
+      setSpacingModalOpen(false);
+      showToast(
+        cfg.mode === 'row_1d'
+          ? `Rozstawiono ${totalSlots} elem. w rzędzie (co ${Math.round(cfg.rowAxis === 'x' ? pitchX : pitchZ)} mm w osiach)`
+          : `Rozstawiono ${totalSlots} elem. idealnie na ${outerX} × ${outerZ} mm (zewnętrzny)`
+      );
+    },
+    [project.parts, selectedPartIds, selectedPartId, commitProject, showToast]
   );
 
   const handleDeleteProject = useCallback(
@@ -4411,6 +4668,8 @@ export default function App() {
     cabinetBuilderOpen ||
     timberModalOpen ||
     diagnosticsOpen ||
+    saveProjectModalOpen ||
+    spacingModalOpen ||
     materialsModalOpen ||
     roomModalOpen ||
     shortcutsOpen ||
@@ -4447,6 +4706,11 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((open) => !open);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        setSaveProjectModalOpen(true);
         return;
       }
 
@@ -4493,6 +4757,14 @@ export default function App() {
         if (previewingConstructorIssue) {
           setPreviewingConstructorIssue(null);
           showToast('Zamknięto podgląd poprawki Auto-Konstruktora');
+          return;
+        }
+        if (saveProjectModalOpen) {
+          setSaveProjectModalOpen(false);
+          return;
+        }
+        if (spacingModalOpen) {
+          setSpacingModalOpen(false);
           return;
         }
         if (diagnosticsOpen) {
@@ -4728,6 +5000,8 @@ export default function App() {
     viewMode,
     commandPaletteOpen,
     diagnosticsOpen,
+    saveProjectModalOpen,
+    spacingModalOpen,
     previewingConstructorIssue,
     cloudModalOpen,
     shortcutsOpen,
@@ -5493,6 +5767,17 @@ export default function App() {
             <kbd className="hidden lg:inline rounded bg-white/[0.08] px-1 py-0.5 text-[10px] font-mono-num text-zinc-400">
               ⌘K
             </kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSaveProjectModalOpen(true)}
+            className="flex min-h-[34px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 sm:px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.09] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Zapisz projekt pod własną nazwą lub jako kopię (Ctrl+S)"
+            aria-label="Zapisz projekt pod własną nazwą (Ctrl+S)"
+          >
+            <Save className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="hidden sm:inline">Zapisz</span>
           </button>
 
           <button
@@ -7150,6 +7435,13 @@ export default function App() {
         onOpenTimberBuilder={() => setTimberModalOpen(true)}
         onMirrorSelectedGroup={handleMirrorSelectedGroup}
         onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
+        onOpenSpacingLayout={() => {
+          if (selectedPartIds.length === 0 && !selectedPartId) {
+            showToast('Najpierw zaznacz element (np. stopę lub nogę stołu), który chcesz rozstawić.');
+            return;
+          }
+          setSpacingModalOpen(true);
+        }}
       />
       )}
 
@@ -7603,6 +7895,14 @@ export default function App() {
         }
         onAutoFasteners={() => handleAutoFasteners()}
         onSnapshot={handleSnapshot}
+        onOpenSaveProject={() => setSaveProjectModalOpen(true)}
+        onOpenSpacingLayout={() => {
+          if (selectedPartIds.length === 0 && !selectedPartId) {
+            showToast('Najpierw zaznacz element (np. stopę lub nogę stołu), który chcesz rozstawić.');
+            return;
+          }
+          setSpacingModalOpen(true);
+        }}
       />
 
       <TimberStructureModal
@@ -7660,6 +7960,29 @@ export default function App() {
         }}
         onOpenRoom={() => setRoomModalOpen(true)}
         onOpenCutList={() => setCutListOpen(true)}
+      />
+
+      <SaveProjectModal
+        open={saveProjectModalOpen}
+        currentName={project.name}
+        partsCount={project.parts.length}
+        isCloudSignedIn={Boolean(cloudUser)}
+        onClose={() => setSaveProjectModalOpen(false)}
+        onSaveRename={handleSaveProjectRename}
+        onSaveAsCopy={handleSaveProjectAsCopy}
+      />
+
+      <SpacingLayoutModal
+        open={spacingModalOpen}
+        selectedParts={
+          selectedPartIds.length > 0
+            ? project.parts.filter((p) => selectedPartIds.includes(p.id))
+            : selectedPart
+              ? [selectedPart]
+              : []
+        }
+        onClose={() => setSpacingModalOpen(false)}
+        onApply={handleApplySpacingLayout}
       />
 
       {clientSharePayload && (
