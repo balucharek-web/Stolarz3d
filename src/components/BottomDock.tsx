@@ -2513,6 +2513,20 @@ export const BottomDock: React.FC<BottomDockProps> = ({
               >
                 {snapMm > 0 ? `${snapMm}mm` : '0mm'}
               </button>
+
+              <button
+                type="button"
+                onClick={onToggleShowDimensions}
+                className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  showDimensions
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'text-zinc-400 hover:bg-white/[0.07] hover:text-white'
+                }`}
+                title="Linie wymiarowe na scenie 3D — włącz/wyłącz (D)"
+              >
+                <Ruler className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">Wymiary</span>
+              </button>
             </div>
 
             <div className="h-4 w-px bg-white/[0.08] shrink-0" aria-hidden="true" />
@@ -2730,7 +2744,7 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                           }`}
                         >
                           <Ruler className="h-3.5 w-3.5" />
-                          <span>Prześwit (D)</span>
+                          <span>Wymiary (D)</span>
                         </button>
 
                         <button

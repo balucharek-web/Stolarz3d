@@ -46,11 +46,13 @@ import {
   evaluateScrewPlacement,
   getPartQuaternion,
   getPartWorldBox,
-  snapPartToNeighbors,
+  snapGroupBoxToNeighbors,
   type ClearanceGuide,
   type FastenerAudit,
   type JointZone,
   type ScrewHoverFeedback,
+  type SnapContactSeam,
+  type WorldBox,
 } from '../engine/carpentry';
 import { buildArchitecturalRoom3D } from '../engine/roomMesh3D';
 import {
@@ -270,11 +272,163 @@ function createClearanceSprite(label: string, editable = false): THREE.Sprite {
     transparent: true,
   });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(editable ? 0.14 : 0.12, 0.032, 1);
+  sprite.scale.set(editable ? 0.32 : 0.28, 0.068, 1);
   sprite.renderOrder = 998;
   sprite.userData.disposeMaterial = true;
   sprite.userData.disposeTexture = tex;
   return sprite;
+}
+
+interface BlueprintDimLabel {
+  posMm: [number, number, number];
+  text: string;
+  subText?: string;
+  variant: 'paper' | 'gap' | 'snap' | 'elev';
+  clickableGuide?: { partId: string; guide: ClearanceGuide };
+}
+
+/**
+ * Draws an architectural technical drafting dimension line in 3D space (ISO / PN carpentry style):
+ *  - Thin witness/extension lines from both measured origin points to the offset dimension line (+ overshoot)
+ *  - Crisp main dimension line
+ *  - Authentic 45° architectural diagonal slash ticks at both endpoints
+ *  - Registers the midpoint in `labels` for fixed-pixel screen-space rendering (always razor-sharp at any zoom)
+ */
+function addArchitecturalDimLine(
+  root: THREE.Group,
+  labels: BlueprintDimLabel[],
+  originAMm: [number, number, number],
+  originBMm: [number, number, number],
+  offsetMm: [number, number, number],
+  text: string,
+  colorHex: number,
+  variant: BlueprintDimLabel['variant'],
+  subText?: string,
+  clickableGuide?: { partId: string; guide: ClearanceGuide }
+) {
+  const oA = new THREE.Vector3(originAMm[0] * MM_TO_M, originAMm[1] * MM_TO_M, originAMm[2] * MM_TO_M);
+  const oB = new THREE.Vector3(originBMm[0] * MM_TO_M, originBMm[1] * MM_TO_M, originBMm[2] * MM_TO_M);
+  const off = new THREE.Vector3(offsetMm[0] * MM_TO_M, offsetMm[1] * MM_TO_M, offsetMm[2] * MM_TO_M);
+
+  const pA = oA.clone().add(off);
+  const pB = oB.clone().add(off);
+  const spanVec = pB.clone().sub(pA);
+  const spanM = spanVec.length();
+  if (spanM < 0.004) return;
+
+  const spanDir = spanVec.clone().normalize();
+  let perpDir: THREE.Vector3;
+  if (off.lengthSq() > 1e-6) {
+    perpDir = off.clone().normalize();
+  } else {
+    perpDir =
+      Math.abs(spanDir.y) > 0.9
+        ? new THREE.Vector3(1, 0, 0)
+        : new THREE.Vector3(0, 1, 0);
+  }
+
+  // Witness / extension lines (with crisp 24 mm drafting overshoot)
+  if (off.lengthSq() > 1e-5) {
+    const extStartGap = perpDir.clone().multiplyScalar(0.012);
+    const overshoot = perpDir.clone().multiplyScalar(0.026);
+    const extPts = [
+      oA.clone().add(extStartGap),
+      pA.clone().add(overshoot),
+      oB.clone().add(extStartGap),
+      pB.clone().add(overshoot),
+    ];
+    const extGeo = new THREE.BufferGeometry().setFromPoints(extPts);
+    const extMat = new THREE.LineBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.48,
+      depthTest: false,
+    });
+    const extLines = new THREE.LineSegments(extGeo, extMat);
+    extLines.renderOrder = 996;
+    extLines.userData.disposeMaterial = true;
+    root.add(extLines);
+  }
+
+  // Main dimension line + 45° architectural diagonal tick marks at both ends
+  const tickHalf = THREE.MathUtils.clamp(spanM * 0.045, 0.022, 0.065);
+  const diagTick = spanDir.clone().add(perpDir).normalize().multiplyScalar(tickHalf);
+  const endStub = spanDir.clone().multiplyScalar(tickHalf * 0.45);
+  const mainPts = [
+    pA.clone().sub(endStub),
+    pB.clone().add(endStub),
+    pA.clone().sub(diagTick),
+    pA.clone().add(diagTick),
+    pB.clone().sub(diagTick),
+    pB.clone().add(diagTick),
+  ];
+  const mainGeo = new THREE.BufferGeometry().setFromPoints(mainPts);
+  const mainMat = new THREE.LineBasicMaterial({
+    color: colorHex,
+    transparent: true,
+    opacity: 0.94,
+    depthTest: false,
+  });
+  const mainLines = new THREE.LineSegments(mainGeo, mainMat);
+  mainLines.renderOrder = 997;
+  mainLines.userData.disposeMaterial = true;
+  root.add(mainLines);
+
+  const mid = pA.clone().add(pB).multiplyScalar(0.5);
+  labels.push({
+    posMm: [mid.x * M_TO_MM, mid.y * M_TO_MM, mid.z * M_TO_MM],
+    text,
+    subText,
+    variant,
+    clickableGuide,
+  });
+}
+
+function addSnapSeamHighlight(
+  root: THREE.Group,
+  labels: BlueprintDimLabel[],
+  seam: SnapContactSeam
+) {
+  let a: THREE.Vector3;
+  let b: THREE.Vector3;
+  if (seam.axis === 'x') {
+    const minY = Number.isFinite(seam.minA) && seam.maxA > seam.minA ? seam.minA : 0;
+    const maxY = Number.isFinite(seam.maxA) && seam.maxA > seam.minA ? seam.maxA : 400;
+    const zMid = Number.isFinite(seam.minB) && Number.isFinite(seam.maxB) ? (seam.minB + seam.maxB) * 0.5 : 0;
+    a = new THREE.Vector3(seam.coordMm * MM_TO_M, minY * MM_TO_M, zMid * MM_TO_M);
+    b = new THREE.Vector3(seam.coordMm * MM_TO_M, maxY * MM_TO_M, zMid * MM_TO_M);
+  } else if (seam.axis === 'z') {
+    const xMid = Number.isFinite(seam.minA) && Number.isFinite(seam.maxA) ? (seam.minA + seam.maxA) * 0.5 : 0;
+    const minY = Number.isFinite(seam.minB) && seam.maxB > seam.minB ? seam.minB : 0;
+    const maxY = Number.isFinite(seam.maxB) && seam.maxB > seam.minB ? seam.maxB : 400;
+    a = new THREE.Vector3(xMid * MM_TO_M, minY * MM_TO_M, seam.coordMm * MM_TO_M);
+    b = new THREE.Vector3(xMid * MM_TO_M, maxY * MM_TO_M, seam.coordMm * MM_TO_M);
+  } else {
+    const minX = Number.isFinite(seam.minA) && seam.maxA > seam.minA ? seam.minA : -200;
+    const maxX = Number.isFinite(seam.maxA) && seam.maxA > seam.minA ? seam.maxA : 200;
+    const zMid = Number.isFinite(seam.minB) && Number.isFinite(seam.maxB) ? (seam.minB + seam.maxB) * 0.5 : 0;
+    a = new THREE.Vector3(minX * MM_TO_M, seam.coordMm * MM_TO_M, zMid * MM_TO_M);
+    b = new THREE.Vector3(maxX * MM_TO_M, seam.coordMm * MM_TO_M, zMid * MM_TO_M);
+  }
+
+  const geo = new THREE.BufferGeometry().setFromPoints([a, b]);
+  const mat = new THREE.LineBasicMaterial({
+    color: 0x059669,
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+  });
+  const line = new THREE.Line(geo, mat);
+  line.renderOrder = 999;
+  line.userData.disposeMaterial = true;
+  root.add(line);
+
+  const mid = a.clone().add(b).multiplyScalar(0.5);
+  labels.push({
+    posMm: [mid.x * M_TO_MM, mid.y * M_TO_MM, mid.z * M_TO_MM],
+    text: '0 mm · STYK',
+    variant: 'snap',
+  });
 }
 
 function formatMeasureDistanceMm(mm: number): string {
@@ -1203,15 +1357,6 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       title: string;
       angles: string;
     } | null>(null);
-    const [liveTransformHud, setLiveTransformHud] = useState<{
-      title: string;
-      xDist?: string;
-      zDist?: string;
-      yElev: string;
-      delta?: string;
-      angles: string;
-      aligned: string[];
-    } | null>(null);
     const [activeClearanceEdit, setActiveClearanceEdit] = useState<{
       x: number;
       y: number;
@@ -1252,6 +1397,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       sectionFrameRoot: THREE.Group;
       autoConstructorRoot: THREE.Group;
       liveDragGuidesRoot: THREE.Group;
+      staticBlueprintLabels: BlueprintDimLabel[];
+      liveBlueprintLabels: BlueprintDimLabel[];
       clipPlane: THREE.Plane;
       partNodes: Map<string, THREE.Group>;
       partBasePos: Map<string, THREE.Vector3>;
@@ -2633,6 +2780,118 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             }
           }
         }
+
+        // Architectural Blueprint Dimension Callouts ("Linie wymiarowe jak na kartce")
+        // Always crisp fixed-pixel typography at any zoom level with automatic 2D anti-overlap de-collision
+        const rt = runtimeRef.current;
+        if (!rt) return;
+        const activeLabels: BlueprintDimLabel[] =
+          rt.liveBlueprintLabels.length > 0
+            ? rt.liveBlueprintLabels
+            : propsRef.current.showDimensions &&
+                !propsRef.current.presentationMode &&
+                propsRef.current.explodedAmount < 0.01
+              ? rt.staticBlueprintLabels
+              : [];
+
+        if (activeLabels.length === 0) return;
+
+        const w = container.clientWidth || 1;
+        const h = container.clientHeight || 1;
+        const placed: Array<{ x: number; y: number; halfW: number; halfH: number }> = [];
+
+        for (const item of activeLabels) {
+          const scr = projectMmToScreen(item.posMm);
+          if (!scr) continue;
+          if (scr.x < -40 || scr.x > w + 40 || scr.y < -30 || scr.y > h + 30) continue;
+
+          const estHalfW = Math.max(40, item.text.length * 4.4 + (item.clickableGuide ? 14 : 8));
+          const estHalfH = item.subText ? 20 : 14;
+          let cx = Math.min(Math.max(estHalfW + 8, scr.x), Math.max(estHalfW + 8, w - estHalfW - 8));
+          let cy = Math.min(Math.max(estHalfH + 10, scr.y), Math.max(estHalfH + 10, h - 98));
+
+          // De-collide vertically so two blueprint labels NEVER stack into an unreadable smudge
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const clash = placed.find(
+              (p) =>
+                Math.abs(p.x - cx) < p.halfW + estHalfW + 6 &&
+                Math.abs(p.y - cy) < p.halfH + estHalfH + 5
+            );
+            if (!clash) break;
+            const shiftDir = attempt % 2 === 0 ? -1 : 1;
+            const mult = Math.floor(attempt / 2) + 1;
+            cy = Math.min(
+              Math.max(estHalfH + 10, scr.y + shiftDir * mult * (estHalfH * 2 + 8)),
+              Math.max(estHalfH + 10, h - 98)
+            );
+          }
+          placed.push({ x: cx, y: cy, halfW: estHalfW, halfH: estHalfH });
+
+          const isClickable = Boolean(
+            item.clickableGuide &&
+              propsRef.current.onSetClearanceDistance &&
+              rt.liveBlueprintLabels.length === 0
+          );
+
+          const el = document.createElement(isClickable ? 'button' : 'div');
+          if (isClickable) {
+            (el as HTMLButtonElement).type = 'button';
+          }
+          el.style.position = 'absolute';
+          el.style.left = `${cx}px`;
+          el.style.top = `${cy}px`;
+          el.style.transform = 'translate(-50%, -50%)';
+          el.style.pointerEvents = isClickable ? 'auto' : 'none';
+
+          const variantClass =
+            item.variant === 'snap'
+              ? 'border-[1.5px] border-emerald-600 bg-emerald-50/96 text-emerald-900 shadow-[0_3px_12px_rgba(5,150,105,0.28)]'
+              : item.variant === 'elev'
+                ? 'border-[1.5px] border-amber-500 bg-amber-50/96 text-amber-950 shadow-[0_3px_10px_rgba(0,0,0,0.16)]'
+                : item.variant === 'gap'
+                  ? `border-[1.5px] border-sky-600 bg-white/96 text-slate-900 shadow-[0_3px_12px_rgba(2,132,199,0.22)] ${
+                      isClickable ? 'hover:bg-sky-50 hover:border-sky-500 cursor-pointer transition-colors' : ''
+                    }`
+                  : 'border border-slate-500/80 bg-white/94 text-slate-900 shadow-[0_2px_8px_rgba(15,23,42,0.16)]';
+
+          el.className = `rounded-md px-2 py-0.5 text-center leading-tight select-none ${variantClass}`;
+
+          const row = document.createElement('div');
+          row.className = 'flex items-center justify-center gap-1 whitespace-nowrap font-mono-num text-[13px] font-bold tracking-tight';
+          const textSpan = document.createElement('span');
+          textSpan.textContent = item.text;
+          row.appendChild(textSpan);
+
+          if (isClickable) {
+            const editIcon = document.createElement('span');
+            editIcon.className = 'text-[11px] font-semibold text-sky-600';
+            editIcon.textContent = '✎';
+            row.appendChild(editIcon);
+            const clickMeta = item.clickableGuide!;
+            el.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+            el.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              setActiveClearanceEdit({
+                x: cx,
+                y: cy,
+                partId: clickMeta.partId,
+                guide: clickMeta.guide,
+                value: String(clickMeta.guide.distanceMm),
+              });
+            });
+          }
+
+          el.appendChild(row);
+
+          if (item.subText) {
+            const sub = document.createElement('div');
+            sub.className = 'text-[10px] font-semibold text-slate-500 font-mono-num whitespace-nowrap';
+            sub.textContent = item.subText;
+            el.appendChild(sub);
+          }
+
+          layer.appendChild(el);
+        }
       };
 
       const pickMeasureSnap = (clientX: number, clientY: number): MeasureSnapPick | null => {
@@ -2781,6 +3040,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         sectionFrameRoot,
         autoConstructorRoot,
         liveDragGuidesRoot,
+        staticBlueprintLabels: [],
+        liveBlueprintLabels: [],
         clipPlane,
         partNodes,
         partBasePos,
@@ -2834,64 +3095,46 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         requestRender();
       });
 
-      // Gizmo dragging integration with live Magnetic Face-to-Face Snapping
+      // Gizmo dragging integration with 2-Pass Anti-Collision Magnetic Face-to-Face Snapping
       let applyingMagneticSnap = false;
 
-      const applySmartAxisAlignSnap = (
-        movingPart: FurniturePart,
-        posMm: [number, number, number],
-        excludeIds?: Set<string>,
-        toleranceMm = 14
-      ): [number, number, number] => {
-        const box = getPartWorldBox({ ...movingPart, position: posMm });
-        const boxCx = (box.minX + box.maxX) * 0.5;
-        const boxCz = (box.minZ + box.maxZ) * 0.5;
-        let bestDx: number | null = null;
-        let bestAbsDx = toleranceMm + 1;
-        let bestDz: number | null = null;
-        let bestAbsDz = toleranceMm + 1;
-
-        for (const other of propsRef.current.parts) {
-          if (other.id === movingPart.id || excludeIds?.has(other.id)) continue;
-          const ob = getPartWorldBox(other);
-          const obCx = (ob.minX + ob.maxX) * 0.5;
-          const obCz = (ob.minZ + ob.maxZ) * 0.5;
-          const xCandidates = [
-            ob.minX - box.minX,
-            obCx - boxCx,
-            ob.maxX - box.maxX,
-          ];
-          for (const dx of xCandidates) {
-            const adx = Math.abs(dx);
-            if (adx <= toleranceMm && adx < bestAbsDx) {
-              bestAbsDx = adx;
-              bestDx = dx;
-            }
-          }
-          const zCandidates = [
-            ob.minZ - box.minZ,
-            obCz - boxCz,
-            ob.maxZ - box.maxZ,
-          ];
-          for (const dz of zCandidates) {
-            const adz = Math.abs(dz);
-            if (adz <= toleranceMm && adz < bestAbsDz) {
-              bestAbsDz = adz;
-              bestDz = dz;
-            }
-          }
+      const computeCombinedWorldBox = (
+        parts: FurniturePart[],
+        posOverrides?: Map<string, [number, number, number]>
+      ): WorldBox | null => {
+        let minX = Infinity,
+          maxX = -Infinity,
+          minY = Infinity,
+          maxY = -Infinity,
+          minZ = Infinity,
+          maxZ = -Infinity;
+        for (const p of parts) {
+          const override = posOverrides?.get(p.id);
+          const b = override ? getPartWorldBox(p, override) : getPartWorldBox(p);
+          if (b.minX < minX) minX = b.minX;
+          if (b.maxX > maxX) maxX = b.maxX;
+          if (b.minY < minY) minY = b.minY;
+          if (b.maxY > maxY) maxY = b.maxY;
+          if (b.minZ < minZ) minZ = b.minZ;
+          if (b.maxZ > maxZ) maxZ = b.maxZ;
         }
-        return [
-          bestDx !== null ? Math.round((posMm[0] + bestDx) * 10) / 10 : posMm[0],
-          posMm[1],
-          bestDz !== null ? Math.round((posMm[2] + bestDz) * 10) / 10 : posMm[2],
-        ];
+        if (!Number.isFinite(minX)) return null;
+        return { minX, maxX, minY, maxY, minZ, maxZ };
       };
+
+      const shiftBoxMm = (b: WorldBox, dx: number, dy: number, dz: number): WorldBox => ({
+        minX: b.minX + dx,
+        maxX: b.maxX + dx,
+        minY: b.minY + dy,
+        maxY: b.maxY + dy,
+        minZ: b.minZ + dz,
+        maxZ: b.maxZ + dz,
+      });
 
       const computeSnappedTransformPos = (
         partId: string,
         rawPosMm: [number, number, number]
-      ): [number, number, number] => {
+      ): { pos: [number, number, number]; contactSeams: SnapContactSeam[] } => {
         const snap = propsRef.current.snapMm;
         const roundSnap = (valMm: number) =>
           snap > 0 ? Math.round(valMm / snap) * snap : Math.round(valMm);
@@ -2899,127 +3142,121 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         if (propsRef.current.magneticSnap) {
           const movingPart = propsRef.current.parts.find((p) => p.id === partId);
           if (movingPart) {
-            const mag = snapPartToNeighbors(
-              movingPart,
-              rawPosMm,
-              propsRef.current.parts,
-              26
-            );
-            let out: [number, number, number] = [
-              mag.snappedAxes.x ? mag.position[0] : roundSnap(mag.position[0]),
-              mag.snappedAxes.y ? mag.position[1] : Math.max(10, roundSnap(mag.position[1])),
-              mag.snappedAxes.z ? mag.position[2] : roundSnap(mag.position[2]),
-            ];
-            // Also apply long-range Smart Guide axis alignment snap (ideal for aligning 4 legs / posts squarely)
-            if (!mag.snappedAxes.x || !mag.snappedAxes.z) {
-              const aligned = applySmartAxisAlignSnap(movingPart, out, undefined, 14);
-              out = [
-                mag.snappedAxes.x ? out[0] : aligned[0],
-                out[1],
-                mag.snappedAxes.z ? out[2] : aligned[2],
-              ];
+            const box = getPartWorldBox(movingPart, rawPosMm);
+            const exclude = new Set<string>([movingPart.id]);
+            if (movingPart.groupId) {
+              for (const p of propsRef.current.parts) {
+                if (p.groupId === movingPart.groupId) exclude.add(p.id);
+              }
             }
-            return out;
+            const gSnap = snapGroupBoxToNeighbors(box, exclude, propsRef.current.parts, 40);
+            const snappedPos: [number, number, number] = [
+              gSnap.snappedAxes.x
+                ? Math.round((rawPosMm[0] + gSnap.deltaMm[0]) * 10) / 10
+                : roundSnap(rawPosMm[0]),
+              gSnap.snappedAxes.y
+                ? Math.round((rawPosMm[1] + gSnap.deltaMm[1]) * 10) / 10
+                : Math.max(10, roundSnap(rawPosMm[1])),
+              gSnap.snappedAxes.z
+                ? Math.round((rawPosMm[2] + gSnap.deltaMm[2]) * 10) / 10
+                : roundSnap(rawPosMm[2]),
+            ];
+            return { pos: snappedPos, contactSeams: gSnap.contactSeams };
           }
         }
-        return [
-          roundSnap(rawPosMm[0]),
-          Math.max(10, roundSnap(rawPosMm[1])),
-          roundSnap(rawPosMm[2]),
-        ];
+        return {
+          pos: [
+            roundSnap(rawPosMm[0]),
+            Math.max(10, roundSnap(rawPosMm[1])),
+            roundSnap(rawPosMm[2]),
+          ],
+          contactSeams: [],
+        };
       };
-
-      let lastLiveHudKey = '';
-      let singleGizmoDragStartPosMm: [number, number, number] | null = null;
 
       const clearLiveDragFeedback = () => {
         if (liveDragGuidesRoot.children.length > 0) {
           disposeObjectTree(liveDragGuidesRoot);
           liveDragGuidesRoot.clear();
         }
-        if (lastLiveHudKey !== '') {
-          lastLiveHudKey = '';
-          setLiveTransformHud(null);
+        if (runtimeRef.current) {
+          runtimeRef.current.liveBlueprintLabels = [];
         }
-      };
-
-      const addLiveDimLine = (
-        a: THREE.Vector3,
-        b: THREE.Vector3,
-        tickDir: THREE.Vector3,
-        label: string,
-        colorHex: number
-      ) => {
-        const len = a.distanceTo(b);
-        if (len < 0.008) return;
-        const mat = new THREE.LineBasicMaterial({
-          color: colorHex,
-          transparent: true,
-          opacity: 0.92,
-          depthTest: false,
-        });
-        const tick = tickDir.clone().normalize().multiplyScalar(0.032);
-        const pts = [
-          a.clone(),
-          b.clone(),
-          a.clone().sub(tick),
-          a.clone().add(tick),
-          b.clone().sub(tick),
-          b.clone().add(tick),
-        ];
-        const geo = new THREE.BufferGeometry().setFromPoints(pts);
-        const lines = new THREE.LineSegments(geo, mat);
-        lines.renderOrder = 999;
-        liveDragGuidesRoot.add(lines);
-
-        const mid = a.clone().add(b).multiplyScalar(0.5);
-        mid.y += 0.045;
-        const sprite = createClearanceSprite(label, false);
-        sprite.position.copy(mid);
-        sprite.renderOrder = 1000;
-        liveDragGuidesRoot.add(sprite);
+        guidesRoot.visible = true;
       };
 
       const addLiveAlignLaser = (a: THREE.Vector3, b: THREE.Vector3) => {
         const mat = new THREE.LineDashedMaterial({
-          color: 0x10b981,
-          dashSize: 0.045,
+          color: 0x059669,
+          dashSize: 0.05,
           gapSize: 0.025,
           transparent: true,
-          opacity: 0.95,
+          opacity: 0.92,
           depthTest: false,
         });
         const geo = new THREE.BufferGeometry().setFromPoints([a, b]);
         const line = new THREE.Line(geo, mat);
         line.computeLineDistances();
         line.renderOrder = 998;
+        line.userData.disposeMaterial = true;
         liveDragGuidesRoot.add(line);
       };
 
       const updateLiveDragFeedback = (
-        movingPart: FurniturePart,
-        posMm: [number, number, number],
-        rotDeg: [number, number, number],
-        excludeIds?: Set<string>,
-        startPosMm?: [number, number, number] | null,
-        customTitle?: string
+        mBox: WorldBox,
+        excludeIds: Set<string>,
+        contactSeams: SnapContactSeam[] = []
       ) => {
         disposeObjectTree(liveDragGuidesRoot);
         liveDragGuidesRoot.clear();
+        guidesRoot.visible = false;
 
-        const mBox = getPartWorldBox({
-          ...movingPart,
-          position: posMm,
-          rotation: rotDeg,
-        });
+        const labels: BlueprintDimLabel[] = [];
+        if (runtimeRef.current) {
+          runtimeRef.current.liveBlueprintLabels = labels;
+        }
+
+        // Always show crisp emerald 0 mm contact seams when magnet catches
+        for (const seam of contactSeams) {
+          addSnapSeamHighlight(liveDragGuidesRoot, labels, seam);
+        }
+
+        // Respect user's `showDimensions` ("Wymiary") toggle for drafting dimension lines
+        if (!propsRef.current.showDimensions) {
+          return;
+        }
+
         const mCx = (mBox.minX + mBox.maxX) * 0.5;
         const mCz = (mBox.minZ + mBox.maxZ) * 0.5;
 
+        // Gather neighbor boxes (individual parts + grouped structures so walls measure cleanly face-to-face)
+        const neighborBoxes: WorldBox[] = [];
+        const groupedOthers = new Map<string, WorldBox>();
+        for (const other of propsRef.current.parts) {
+          if (excludeIds.has(other.id)) continue;
+          const ob = getPartWorldBox(other);
+          if (other.groupId) {
+            const gb = groupedOthers.get(other.groupId);
+            if (!gb) {
+              groupedOthers.set(other.groupId, { ...ob });
+            } else {
+              if (ob.minX < gb.minX) gb.minX = ob.minX;
+              if (ob.maxX > gb.maxX) gb.maxX = ob.maxX;
+              if (ob.minY < gb.minY) gb.minY = ob.minY;
+              if (ob.maxY > gb.maxY) gb.maxY = ob.maxY;
+              if (ob.minZ < gb.minZ) gb.minZ = ob.minZ;
+              if (ob.maxZ > gb.maxZ) gb.maxZ = ob.maxZ;
+            }
+          } else {
+            neighborBoxes.push(ob);
+          }
+        }
+        groupedOthers.forEach((gb) => neighborBoxes.push(gb));
+
         type NeighborMeasure = {
-          otherBox: ReturnType<typeof getPartWorldBox>;
+          otherBox: WorldBox;
           gapMm: number;
           pitchMm: number;
-          outerMm: number;
           score: number;
         };
 
@@ -3028,20 +3265,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
         let alignLaserX: { xMm: number; minZMm: number; maxZMm: number; yMm: number } | null = null;
         let alignLaserZ: { zMm: number; minXMm: number; maxXMm: number; yMm: number } | null = null;
-        const alignedTags: string[] = [];
 
-        for (const other of propsRef.current.parts) {
-          if (other.id === movingPart.id || excludeIds?.has(other.id)) continue;
-          const ob = getPartWorldBox(other);
+        for (const ob of neighborBoxes) {
           const obCx = (ob.minX + ob.maxX) * 0.5;
           const obCz = (ob.minZ + ob.maxZ) * 0.5;
 
-          // Check X-axis separation (left / right neighbor)
           let gapX: number | null = null;
           if (mBox.minX >= ob.maxX - 1) gapX = Math.max(0, mBox.minX - ob.maxX);
           else if (ob.minX >= mBox.maxX - 1) gapX = Math.max(0, ob.minX - mBox.maxX);
 
-          if (gapX !== null && gapX <= 10000) {
+          if (gapX !== null && gapX <= 12000) {
             const zOverlap = Math.min(mBox.maxZ, ob.maxZ) - Math.max(mBox.minZ, ob.minZ);
             const zPenalty = zOverlap >= -10 ? 0 : Math.abs(zOverlap) * 0.65;
             const score = gapX + zPenalty;
@@ -3050,18 +3283,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 otherBox: ob,
                 gapMm: Math.round(gapX),
                 pitchMm: Math.round(Math.abs(mCx - obCx)),
-                outerMm: Math.round(Math.max(mBox.maxX, ob.maxX) - Math.min(mBox.minX, ob.minX)),
                 score,
               };
             }
           }
 
-          // Check Z-axis separation (front / back neighbor)
           let gapZ: number | null = null;
           if (mBox.minZ >= ob.maxZ - 1) gapZ = Math.max(0, mBox.minZ - ob.maxZ);
           else if (ob.minZ >= mBox.maxZ - 1) gapZ = Math.max(0, ob.minZ - mBox.maxZ);
 
-          if (gapZ !== null && gapZ <= 10000) {
+          if (gapZ !== null && gapZ <= 12000) {
             const xOverlap = Math.min(mBox.maxX, ob.maxX) - Math.max(mBox.minX, ob.minX);
             const xPenalty = xOverlap >= -10 ? 0 : Math.abs(xOverlap) * 0.65;
             const score = gapZ + xPenalty;
@@ -3070,46 +3301,44 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 otherBox: ob,
                 gapMm: Math.round(gapZ),
                 pitchMm: Math.round(Math.abs(mCz - obCz)),
-                outerMm: Math.round(Math.max(mBox.maxZ, ob.maxZ) - Math.min(mBox.minZ, ob.minZ)),
                 score,
               };
             }
           }
 
-          // Smart Alignment Laser Detection (within 3 mm along X or Z)
           if (!alignLaserX) {
             const matchX =
-              Math.abs(mCx - obCx) <= 3
+              Math.abs(mCx - obCx) <= 2.5
                 ? obCx
-                : Math.abs(mBox.minX - ob.minX) <= 3
+                : Math.abs(mBox.minX - ob.minX) <= 2.5
                   ? ob.minX
-                  : Math.abs(mBox.maxX - ob.maxX) <= 3
+                  : Math.abs(mBox.maxX - ob.maxX) <= 2.5
                     ? ob.maxX
                     : null;
             if (matchX !== null && Math.abs(mCz - obCz) > 5) {
               alignLaserX = {
                 xMm: matchX,
-                minZMm: Math.min(mBox.minZ, ob.minZ) - 80,
-                maxZMm: Math.max(mBox.maxZ, ob.maxZ) + 80,
-                yMm: Math.max(12, Math.min(mBox.minY, ob.minY) + 10),
+                minZMm: Math.min(mBox.minZ, ob.minZ) - 90,
+                maxZMm: Math.max(mBox.maxZ, ob.maxZ) + 90,
+                yMm: Math.max(10, Math.min(mBox.minY, ob.minY) + 8),
               };
             }
           }
           if (!alignLaserZ) {
             const matchZ =
-              Math.abs(mCz - obCz) <= 3
+              Math.abs(mCz - obCz) <= 2.5
                 ? obCz
-                : Math.abs(mBox.minZ - ob.minZ) <= 3
+                : Math.abs(mBox.minZ - ob.minZ) <= 2.5
                   ? ob.minZ
-                  : Math.abs(mBox.maxZ - ob.maxZ) <= 3
+                  : Math.abs(mBox.maxZ - ob.maxZ) <= 2.5
                     ? ob.maxZ
                     : null;
             if (matchZ !== null && Math.abs(mCx - obCx) > 5) {
               alignLaserZ = {
                 zMm: matchZ,
-                minXMm: Math.min(mBox.minX, ob.minX) - 80,
-                maxXMm: Math.max(mBox.maxX, ob.maxX) + 80,
-                yMm: Math.max(12, Math.min(mBox.minY, ob.minY) + 10),
+                minXMm: Math.min(mBox.minX, ob.minX) - 90,
+                maxXMm: Math.max(mBox.maxX, ob.maxX) + 90,
+                yMm: Math.max(10, Math.min(mBox.minY, ob.minY) + 8),
               };
             }
           }
@@ -3117,42 +3346,53 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
         const guideYMm = Math.max(24, (mBox.minY + mBox.maxY) * 0.5);
 
-        if (bestX && bestX.gapMm >= 4) {
+        if (bestX && bestX.gapMm >= 2) {
           const ob = bestX.otherBox;
           const x1 = mBox.minX >= ob.maxX - 1 ? ob.maxX : mBox.maxX;
           const x2 = mBox.minX >= ob.maxX - 1 ? mBox.minX : ob.minX;
-          const zLine = mCz;
-          addLiveDimLine(
-            new THREE.Vector3(x1 * MM_TO_M, guideYMm * MM_TO_M, zLine * MM_TO_M),
-            new THREE.Vector3(x2 * MM_TO_M, guideYMm * MM_TO_M, zLine * MM_TO_M),
-            new THREE.Vector3(0, 0, 1),
-            `↔ ${bestX.gapMm} mm (osie ${bestX.pitchMm})`,
-            0x38bdf8
+          const zRef = Math.max(mBox.maxZ, ob.maxZ);
+          addArchitecturalDimLine(
+            liveDragGuidesRoot,
+            labels,
+            [x1, guideYMm, mCz],
+            [x2, guideYMm, mCz],
+            [0, 0, Math.max(90, zRef - mCz + 90)],
+            `${bestX.gapMm} mm`,
+            0x0284c7,
+            'gap',
+            bestX.pitchMm !== bestX.gapMm ? `osie ${bestX.pitchMm} mm` : undefined
           );
         }
 
-        if (bestZ && bestZ.gapMm >= 4) {
+        if (bestZ && bestZ.gapMm >= 2) {
           const ob = bestZ.otherBox;
           const z1 = mBox.minZ >= ob.maxZ - 1 ? ob.maxZ : mBox.maxZ;
           const z2 = mBox.minZ >= ob.maxZ - 1 ? mBox.minZ : ob.minZ;
-          const xLine = mCx;
-          addLiveDimLine(
-            new THREE.Vector3(xLine * MM_TO_M, guideYMm * MM_TO_M, z1 * MM_TO_M),
-            new THREE.Vector3(xLine * MM_TO_M, guideYMm * MM_TO_M, z2 * MM_TO_M),
-            new THREE.Vector3(1, 0, 0),
-            `↕ ${bestZ.gapMm} mm (osie ${bestZ.pitchMm})`,
-            0x38bdf8
+          const xRef = Math.max(mBox.maxX, ob.maxX);
+          addArchitecturalDimLine(
+            liveDragGuidesRoot,
+            labels,
+            [mCx, guideYMm, z1],
+            [mCx, guideYMm, z2],
+            [Math.max(90, xRef - mCx + 90), 0, 0],
+            `${bestZ.gapMm} mm`,
+            0x0284c7,
+            'gap',
+            bestZ.pitchMm !== bestZ.gapMm ? `osie ${bestZ.pitchMm} mm` : undefined
           );
         }
 
         const minYRounded = Math.max(0, Math.round(mBox.minY));
-        if (minYRounded >= 6) {
-          addLiveDimLine(
-            new THREE.Vector3(mCx * MM_TO_M, 0, mCz * MM_TO_M),
-            new THREE.Vector3(mCx * MM_TO_M, mBox.minY * MM_TO_M, mCz * MM_TO_M),
-            new THREE.Vector3(1, 0, 0),
+        if (minYRounded >= 5) {
+          addArchitecturalDimLine(
+            liveDragGuidesRoot,
+            labels,
+            [mBox.maxX, 0, mBox.maxZ],
+            [mBox.maxX, mBox.minY, mBox.maxZ],
+            [80, 0, 0],
             `↑ ${minYRounded} mm`,
-            0xf59e0b
+            0xd97706,
+            'elev'
           );
         }
 
@@ -3161,50 +3401,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             new THREE.Vector3(alignLaserX.xMm * MM_TO_M, alignLaserX.yMm * MM_TO_M, alignLaserX.minZMm * MM_TO_M),
             new THREE.Vector3(alignLaserX.xMm * MM_TO_M, alignLaserX.yMm * MM_TO_M, alignLaserX.maxZMm * MM_TO_M)
           );
-          alignedTags.push('Wyrównano w osi X');
         }
         if (alignLaserZ) {
           addLiveAlignLaser(
             new THREE.Vector3(alignLaserZ.minXMm * MM_TO_M, alignLaserZ.yMm * MM_TO_M, alignLaserZ.zMm * MM_TO_M),
             new THREE.Vector3(alignLaserZ.maxXMm * MM_TO_M, alignLaserZ.yMm * MM_TO_M, alignLaserZ.zMm * MM_TO_M)
           );
-          alignedTags.push('Wyrównano w osi Z');
-        }
-
-        const rx = Math.round(rotDeg[0] * 10) / 10;
-        const ry = Math.round(rotDeg[1] * 10) / 10;
-        const rz = Math.round(rotDeg[2] * 10) / 10;
-        const xDist = bestX
-          ? `X: ${bestX.gapMm} mm (osie ${bestX.pitchMm} · zew. ${bestX.outerMm})`
-          : undefined;
-        const zDist = bestZ
-          ? `Z: ${bestZ.gapMm} mm (osie ${bestZ.pitchMm} · zew. ${bestZ.outerMm})`
-          : undefined;
-        const yElev = minYRounded > 0 ? `Wys. Y: ${minYRounded} mm` : 'Na podłodze (0 mm)';
-        let delta: string | undefined;
-        if (startPosMm) {
-          const dx = Math.round(posMm[0] - startPosMm[0]);
-          const dy = Math.round(posMm[1] - startPosMm[1]);
-          const dz = Math.round(posMm[2] - startPosMm[2]);
-          if (dx !== 0 || dy !== 0 || dz !== 0) {
-            const fmt = (v: number) => `${v > 0 ? '+' : ''}${v}`;
-            delta = `Δ ${fmt(dx)} / ${fmt(dy)} / ${fmt(dz)} mm`;
-          }
-        }
-        const angles = `∠ X: ${rx}° · Y: ${ry}° · Z: ${rz}°`;
-        const title = customTitle ?? movingPart.name;
-        const nextKey = `${title}|${xDist ?? ''}|${zDist ?? ''}|${yElev}|${delta ?? ''}|${angles}|${alignedTags.join(',')}`;
-        if (nextKey !== lastLiveHudKey) {
-          lastLiveHudKey = nextKey;
-          setLiveTransformHud({
-            title,
-            xDist,
-            zDist,
-            yElev,
-            delta,
-            angles,
-            aligned: alignedTags,
-          });
         }
       };
 
@@ -3224,6 +3426,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       let groupDragStart: {
         pivotStartPos: THREE.Vector3;
         pivotStartQuatInv: THREE.Quaternion;
+        startWorldBox: WorldBox;
+        memberIdSet: Set<string>;
+        lastSnapDeltaMm: [number, number, number] | null;
+        lastSnappedAxes: { x: boolean; y: boolean; z: boolean };
         members: Array<{
           id: string;
           node: THREE.Group;
@@ -3267,34 +3473,42 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             startPos: THREE.Vector3;
             startQuat: THREE.Quaternion;
           }> = [];
+          const memberParts: FurniturePart[] = [];
           for (const id of memberIds) {
             const node = partNodes.get(id);
-            if (node) {
+            const part = propsRef.current.parts.find((p) => p.id === id);
+            if (node && part) {
               members.push({
                 id,
                 node,
                 startPos: node.position.clone(),
                 startQuat: node.quaternion.clone(),
               });
+              memberParts.push(part);
             }
           }
+          const startWorldBox = computeCombinedWorldBox(memberParts) ?? {
+            minX: 0,
+            maxX: 0,
+            minY: 0,
+            maxY: 0,
+            minZ: 0,
+            maxZ: 0,
+          };
           groupDragStart = {
             pivotStartPos: groupPivotProxy.position.clone(),
             pivotStartQuatInv: groupPivotProxy.quaternion.clone().invert(),
+            startWorldBox,
+            memberIdSet: new Set(memberIds),
+            lastSnapDeltaMm: null,
+            lastSnappedAxes: { x: false, y: false, z: false },
             members,
           };
-        } else if (dragging && transform.object) {
-          singleGizmoDragStartPosMm = [
-            transform.object.position.x * M_TO_MM,
-            transform.object.position.y * M_TO_MM,
-            transform.object.position.z * M_TO_MM,
-          ];
         }
 
         if (!dragging) {
           setRotateHud(null);
           clearLiveDragFeedback();
-          singleGizmoDragStartPosMm = null;
           if (transform.object === groupPivotProxy && groupDragStart) {
             syncGroupMembersFromProxy();
             const isTranslate = transform.mode === 'translate';
@@ -3305,9 +3519,33 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             let snappedDyMm = _groupDeltaPos.y * M_TO_MM;
             let snappedDzMm = _groupDeltaPos.z * M_TO_MM;
             if (isTranslate) {
-              snappedDxMm = snapDelta(snappedDxMm);
-              snappedDyMm = snapDelta(snappedDyMm);
-              snappedDzMm = snapDelta(snappedDzMm);
+              if (propsRef.current.magneticSnap) {
+                const candidateBox = shiftBoxMm(
+                  groupDragStart.startWorldBox,
+                  snappedDxMm,
+                  snappedDyMm,
+                  snappedDzMm
+                );
+                const gSnap = snapGroupBoxToNeighbors(
+                  candidateBox,
+                  groupDragStart.memberIdSet,
+                  propsRef.current.parts,
+                  42
+                );
+                snappedDxMm = gSnap.snappedAxes.x
+                  ? Math.round((snappedDxMm + gSnap.deltaMm[0]) * 10) / 10
+                  : snapDelta(snappedDxMm);
+                snappedDyMm = gSnap.snappedAxes.y
+                  ? Math.round((snappedDyMm + gSnap.deltaMm[1]) * 10) / 10
+                  : snapDelta(snappedDyMm);
+                snappedDzMm = gSnap.snappedAxes.z
+                  ? Math.round((snappedDzMm + gSnap.deltaMm[2]) * 10) / 10
+                  : snapDelta(snappedDzMm);
+              } else {
+                snappedDxMm = snapDelta(snappedDxMm);
+                snappedDyMm = snapDelta(snappedDyMm);
+                snappedDzMm = snapDelta(snappedDzMm);
+              }
             }
 
             const rawUpdates = groupDragStart.members.map((m) => {
@@ -3379,7 +3617,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 normalizeCleanDeg(transform.object.rotation.y),
                 normalizeCleanDeg(transform.object.rotation.z),
               ];
-              let pos = computeSnappedTransformPos(partId, rawPosMm);
+              let { pos } = computeSnappedTransformPos(partId, rawPosMm);
               const orig = propsRef.current.parts.find((p) => p.id === partId);
               if (orig) {
                 const box = getPartWorldBox({ ...orig, position: pos, rotation: rot });
@@ -3395,9 +3633,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       });
 
       transform.addEventListener('change', () => {
-        if (runtimeRef.current?.isDraggingGizmo && transform.object === groupPivotProxy && groupDragStart) {
-          syncGroupMembersFromProxy();
+        if (
+          !applyingMagneticSnap &&
+          runtimeRef.current?.isDraggingGizmo &&
+          transform.object === groupPivotProxy &&
+          groupDragStart
+        ) {
           if (transform.mode === 'rotate') {
+            syncGroupMembersFromProxy();
             _groupTempEuler.setFromQuaternion(_groupDeltaQuat, 'XYZ');
             const dx = THREE.MathUtils.radToDeg(_groupTempEuler.x);
             const dy = THREE.MathUtils.radToDeg(_groupTempEuler.y);
@@ -3415,29 +3658,49 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
               angles: parts.join(' · '),
             });
           } else if (transform.mode === 'translate' && groupDragStart.members.length > 0) {
-            const firstMember = groupDragStart.members[0];
-            const firstPart = propsRef.current.parts.find((p) => p.id === firstMember.id);
-            if (firstPart) {
-              const memberIdSet = new Set(groupDragStart.members.map((m) => m.id));
-              const curPosMm: [number, number, number] = [
-                firstMember.node.position.x * M_TO_MM,
-                firstMember.node.position.y * M_TO_MM,
-                firstMember.node.position.z * M_TO_MM,
-              ];
-              const startPosMm: [number, number, number] = [
-                firstMember.startPos.x * M_TO_MM,
-                firstMember.startPos.y * M_TO_MM,
-                firstMember.startPos.z * M_TO_MM,
-              ];
-              updateLiveDragFeedback(
-                firstPart,
-                curPosMm,
-                firstPart.rotation,
-                memberIdSet,
-                startPosMm,
-                `Grupa (${groupDragStart.members.length} elem.)`
+            const rawDxMm = (groupPivotProxy.position.x - groupDragStart.pivotStartPos.x) * M_TO_MM;
+            const rawDyMm = (groupPivotProxy.position.y - groupDragStart.pivotStartPos.y) * M_TO_MM;
+            const rawDzMm = (groupPivotProxy.position.z - groupDragStart.pivotStartPos.z) * M_TO_MM;
+            let finalDxMm = rawDxMm;
+            let finalDyMm = rawDyMm;
+            let finalDzMm = rawDzMm;
+            let seams: SnapContactSeam[] = [];
+
+            if (propsRef.current.magneticSnap) {
+              const candidateBox = shiftBoxMm(
+                groupDragStart.startWorldBox,
+                rawDxMm,
+                rawDyMm,
+                rawDzMm
               );
+              const gSnap = snapGroupBoxToNeighbors(
+                candidateBox,
+                groupDragStart.memberIdSet,
+                propsRef.current.parts,
+                42
+              );
+              seams = gSnap.contactSeams;
+              if (gSnap.snappedAxes.x || gSnap.snappedAxes.y || gSnap.snappedAxes.z) {
+                finalDxMm = rawDxMm + gSnap.deltaMm[0];
+                finalDyMm = rawDyMm + gSnap.deltaMm[1];
+                finalDzMm = rawDzMm + gSnap.deltaMm[2];
+                applyingMagneticSnap = true;
+                groupPivotProxy.position.set(
+                  groupDragStart.pivotStartPos.x + finalDxMm * MM_TO_M,
+                  groupDragStart.pivotStartPos.y + finalDyMm * MM_TO_M,
+                  groupDragStart.pivotStartPos.z + finalDzMm * MM_TO_M
+                );
+                applyingMagneticSnap = false;
+              }
             }
+            syncGroupMembersFromProxy();
+            const liveGroupBox = shiftBoxMm(
+              groupDragStart.startWorldBox,
+              finalDxMm,
+              finalDyMm,
+              finalDzMm
+            );
+            updateLiveDragFeedback(liveGroupBox, groupDragStart.memberIdSet, seams);
           }
           requestRender();
           return;
@@ -3472,31 +3735,27 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 transform.object.position.y * M_TO_MM,
                 transform.object.position.z * M_TO_MM,
               ];
-              if (propsRef.current.magneticSnap) {
-                const mag = snapPartToNeighbors(
-                  movingPart,
-                  curPosMm,
-                  propsRef.current.parts,
-                  26
-                );
-                let targetX = mag.snappedAxes.x ? mag.position[0] : curPosMm[0];
-                const targetY = mag.snappedAxes.y ? mag.position[1] : curPosMm[1];
-                let targetZ = mag.snappedAxes.z ? mag.position[2] : curPosMm[2];
-                let didSnap = mag.snappedAxes.x || mag.snappedAxes.y || mag.snappedAxes.z;
-
-                if (!mag.snappedAxes.x || !mag.snappedAxes.z) {
-                  const aligned = applySmartAxisAlignSnap(movingPart, [targetX, targetY, targetZ], undefined, 14);
-                  if (!mag.snappedAxes.x && aligned[0] !== targetX) {
-                    targetX = aligned[0];
-                    didSnap = true;
-                  }
-                  if (!mag.snappedAxes.z && aligned[2] !== targetZ) {
-                    targetZ = aligned[2];
-                    didSnap = true;
-                  }
+              let seams: SnapContactSeam[] = [];
+              const exclude = new Set<string>([movingPart.id]);
+              if (movingPart.groupId) {
+                for (const p of propsRef.current.parts) {
+                  if (p.groupId === movingPart.groupId) exclude.add(p.id);
                 }
+              }
 
-                if (didSnap) {
+              if (propsRef.current.magneticSnap) {
+                const candidateBox = getPartWorldBox(movingPart, curPosMm);
+                const gSnap = snapGroupBoxToNeighbors(
+                  candidateBox,
+                  exclude,
+                  propsRef.current.parts,
+                  40
+                );
+                seams = gSnap.contactSeams;
+                if (gSnap.snappedAxes.x || gSnap.snappedAxes.y || gSnap.snappedAxes.z) {
+                  const targetX = curPosMm[0] + gSnap.deltaMm[0];
+                  const targetY = curPosMm[1] + gSnap.deltaMm[1];
+                  const targetZ = curPosMm[2] + gSnap.deltaMm[2];
                   applyingMagneticSnap = true;
                   transform.object.position.set(targetX * MM_TO_M, targetY * MM_TO_M, targetZ * MM_TO_M);
                   applyingMagneticSnap = false;
@@ -3509,13 +3768,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                 normalizeCleanDeg(transform.object.rotation.y),
                 normalizeCleanDeg(transform.object.rotation.z),
               ];
-              updateLiveDragFeedback(
-                movingPart,
-                curPosMm,
-                rotDeg,
-                undefined,
-                singleGizmoDragStartPosMm
-              );
+              const liveBox = getPartWorldBox({
+                ...movingPart,
+                position: curPosMm,
+                rotation: rotDeg,
+              });
+              updateLiveDragFeedback(liveBox, exclude, seams);
             }
           }
         }
@@ -3554,7 +3812,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       } | null = null;
       const _floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
-      // Direct mouse drag state for moving selected boards without hunting thin gizmo arrows
+      // Direct mouse drag state for moving selected boards/groups without hunting thin gizmo arrows
       let directDragCandidate: {
         partId: string;
         node: THREE.Group;
@@ -3566,6 +3824,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         offsetY: number;
         cloneOnDrop: boolean;
         active: boolean;
+        coMoveIds: Set<string>;
+        coMoveStartPos: Map<string, THREE.Vector3>;
+        startWorldBox: WorldBox;
+        lastFinalDeltaMm: [number, number, number];
       } | null = null;
       const _dragHit = new THREE.Vector3();
 
@@ -3736,6 +3998,36 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                     camDir,
                     hits[0].point
                   );
+                  const coMoveIds = new Set<string>([partId]);
+                  const coMoveStartPos = new Map<string, THREE.Vector3>([
+                    [partId, node.position.clone()],
+                  ]);
+                  const coMoveParts: FurniturePart[] = hitPart ? [hitPart] : [];
+                  if (!e.altKey && hitPart) {
+                    const selectedSet = new Set(propsRef.current.selectedPartIds);
+                    for (const other of propsRef.current.parts) {
+                      if (other.id === hitPart.id || other.locked) continue;
+                      const coMove =
+                        (hitPart.groupId && other.groupId === hitPart.groupId) ||
+                        (selectedSet.has(hitPart.id) && selectedSet.has(other.id));
+                      if (coMove) {
+                        const oNode = partNodes.get(other.id);
+                        if (oNode) {
+                          coMoveIds.add(other.id);
+                          coMoveStartPos.set(other.id, oNode.position.clone());
+                          coMoveParts.push(other);
+                        }
+                      }
+                    }
+                  }
+                  const startWorldBox = computeCombinedWorldBox(coMoveParts) ?? {
+                    minX: 0,
+                    maxX: 0,
+                    minY: 0,
+                    maxY: 0,
+                    minZ: 0,
+                    maxZ: 0,
+                  };
                   directDragCandidate = {
                     partId,
                     node,
@@ -3747,6 +4039,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
                     offsetY: node.position.y - hits[0].point.y,
                     cloneOnDrop: e.altKey,
                     active: false,
+                    coMoveIds,
+                    coMoveStartPos,
+                    startWorldBox,
+                    lastFinalDeltaMm: [0, 0, 0],
                   };
                   orbit.enabled = false;
                 }
@@ -3881,52 +4177,70 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
               }
             }
 
-            const snapped = computeSnappedTransformPos(directDragCandidate.partId, [
-              rawX,
-              rawY,
-              rawZ,
-            ]);
+            const rawDxMm = rawX - directDragCandidate.startWorldPos.x * M_TO_MM;
+            const rawDyMm = rawY - directDragCandidate.startWorldPos.y * M_TO_MM;
+            const rawDzMm = rawZ - directDragCandidate.startWorldPos.z * M_TO_MM;
+
+            const snap = propsRef.current.snapMm;
+            const roundGrid = (val: number) =>
+              snap > 0 ? Math.round(val / snap) * snap : Math.round(val);
+
+            let finalDxMm = roundGrid(rawDxMm);
+            let finalDyMm = roundGrid(rawDyMm);
+            let finalDzMm = roundGrid(rawDzMm);
+            let seams: SnapContactSeam[] = [];
+
+            if (propsRef.current.magneticSnap) {
+              const candidateBox = shiftBoxMm(
+                directDragCandidate.startWorldBox,
+                rawDxMm,
+                rawDyMm,
+                rawDzMm
+              );
+              const gSnap = snapGroupBoxToNeighbors(
+                candidateBox,
+                directDragCandidate.coMoveIds,
+                propsRef.current.parts,
+                40
+              );
+              seams = gSnap.contactSeams;
+              finalDxMm = gSnap.snappedAxes.x
+                ? Math.round((rawDxMm + gSnap.deltaMm[0]) * 10) / 10
+                : roundGrid(rawDxMm);
+              finalDyMm = gSnap.snappedAxes.y
+                ? Math.round((rawDyMm + gSnap.deltaMm[1]) * 10) / 10
+                : roundGrid(rawDyMm);
+              finalDzMm = gSnap.snappedAxes.z
+                ? Math.round((rawDzMm + gSnap.deltaMm[2]) * 10) / 10
+                : roundGrid(rawDzMm);
+            }
+
+            // Keep entire moving part/group above floor Y = 0
+            if (directDragCandidate.startWorldBox.minY + finalDyMm < 0) {
+              finalDyMm = Math.round(-directDragCandidate.startWorldBox.minY * 10) / 10;
+            }
+
+            directDragCandidate.lastFinalDeltaMm = [finalDxMm, finalDyMm, finalDzMm];
+
             if (movingPart) {
-              const dxM = snapped[0] * MM_TO_M - directDragCandidate.node.position.x;
-              const dyM = snapped[1] * MM_TO_M - directDragCandidate.node.position.y;
-              const dzM = snapped[2] * MM_TO_M - directDragCandidate.node.position.z;
-              directDragCandidate.node.position.set(
-                snapped[0] * MM_TO_M,
-                snapped[1] * MM_TO_M,
-                snapped[2] * MM_TO_M
-              );
-              const coMoveIds = new Set<string>([movingPart.id]);
-              if (!directDragCandidate.cloneOnDrop) {
-                const selectedSet = new Set(propsRef.current.selectedPartIds);
-                for (const other of propsRef.current.parts) {
-                  if (other.id === movingPart.id) continue;
-                  const coMove =
-                    (movingPart.groupId && other.groupId === movingPart.groupId) ||
-                    (selectedSet.has(movingPart.id) && selectedSet.has(other.id));
-                  if (coMove) {
-                    coMoveIds.add(other.id);
-                    const otherNode = partNodes.get(other.id);
-                    if (otherNode) {
-                      otherNode.position.x += dxM;
-                      otherNode.position.y += dyM;
-                      otherNode.position.z += dzM;
-                    }
-                  }
+              directDragCandidate.coMoveStartPos.forEach((sPos, memberId) => {
+                const mNode = partNodes.get(memberId);
+                if (mNode) {
+                  mNode.position.set(
+                    sPos.x + finalDxMm * MM_TO_M,
+                    sPos.y + finalDyMm * MM_TO_M,
+                    sPos.z + finalDzMm * MM_TO_M
+                  );
                 }
-              }
-              const startPosMm: [number, number, number] = [
-                directDragCandidate.startWorldPos.x * M_TO_MM,
-                directDragCandidate.startWorldPos.y * M_TO_MM,
-                directDragCandidate.startWorldPos.z * M_TO_MM,
-              ];
-              updateLiveDragFeedback(
-                movingPart,
-                snapped,
-                movingPart.rotation,
-                coMoveIds,
-                startPosMm,
-                directDragCandidate.cloneOnDrop ? `Kopia: ${movingPart.name}` : movingPart.name
+              });
+
+              const liveBox = shiftBoxMm(
+                directDragCandidate.startWorldBox,
+                finalDxMm,
+                finalDyMm,
+                finalDzMm
               );
+              updateLiveDragFeedback(liveBox, directDragCandidate.coMoveIds, seams);
             }
             requestRender();
             return;
@@ -4192,20 +4506,62 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           clearLiveDragFeedback();
           orbit.enabled = true;
           if (drag.active) {
-            const finalPos = computeSnappedTransformPos(drag.partId, [
-              drag.node.position.x * M_TO_MM,
-              drag.node.position.y * M_TO_MM,
-              drag.node.position.z * M_TO_MM,
-            ]);
+            const [dxMm, dyMm, dzMm] = drag.lastFinalDeltaMm;
             const finalRot: [number, number, number] = [
               Math.round(THREE.MathUtils.radToDeg(drag.node.rotation.x)),
               Math.round(THREE.MathUtils.radToDeg(drag.node.rotation.y)),
               Math.round(THREE.MathUtils.radToDeg(drag.node.rotation.z)),
             ];
             if (drag.cloneOnDrop) {
+              const orig = propsRef.current.parts.find((p) => p.id === drag.partId);
+              const finalPos: [number, number, number] = orig
+                ? [
+                    Math.round((orig.position[0] + dxMm) * 10) / 10,
+                    Math.round((orig.position[1] + dyMm) * 10) / 10,
+                    Math.round((orig.position[2] + dzMm) * 10) / 10,
+                  ]
+                : [
+                    Math.round(drag.node.position.x * M_TO_MM * 10) / 10,
+                    Math.round(drag.node.position.y * M_TO_MM * 10) / 10,
+                    Math.round(drag.node.position.z * M_TO_MM * 10) / 10,
+                  ];
               drag.node.position.copy(drag.startWorldPos);
               propsRef.current.onCloneTransformPart(drag.partId, finalPos, finalRot);
+            } else if (drag.coMoveIds.size > 1 && propsRef.current.onBatchTransformParts) {
+              const updates: Array<{
+                id: string;
+                position: [number, number, number];
+                rotation: [number, number, number];
+              }> = [];
+              drag.coMoveIds.forEach((memberId) => {
+                const orig = propsRef.current.parts.find((p) => p.id === memberId);
+                if (!orig || orig.locked) return;
+                updates.push({
+                  id: memberId,
+                  position: [
+                    Math.round((orig.position[0] + dxMm) * 10) / 10,
+                    Math.round((orig.position[1] + dyMm) * 10) / 10,
+                    Math.round((orig.position[2] + dzMm) * 10) / 10,
+                  ],
+                  rotation: orig.rotation,
+                });
+              });
+              if (updates.length > 0) {
+                propsRef.current.onBatchTransformParts(updates);
+              }
             } else {
+              const orig = propsRef.current.parts.find((p) => p.id === drag.partId);
+              const finalPos: [number, number, number] = orig
+                ? [
+                    Math.round((orig.position[0] + dxMm) * 10) / 10,
+                    Math.round((orig.position[1] + dyMm) * 10) / 10,
+                    Math.round((orig.position[2] + dzMm) * 10) / 10,
+                  ]
+                : [
+                    Math.round(drag.node.position.x * M_TO_MM * 10) / 10,
+                    Math.round(drag.node.position.y * M_TO_MM * 10) / 10,
+                    Math.round(drag.node.position.z * M_TO_MM * 10) / 10,
+                  ];
               propsRef.current.onTransformPart(drag.partId, finalPos, finalRot);
             }
             requestRender();
@@ -5578,67 +5934,112 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         Boolean(props.fitPickActive) ||
         Boolean(props.roofTrimPickActive) ||
         Boolean(props.regionSelectPhase && props.regionSelectPhase !== 'idle');
+
+      const staticLabels: BlueprintDimLabel[] = [];
+      rt.staticBlueprintLabels = staticLabels;
+
       if (
         !hideClearancesForPrecisionTool &&
         props.showDimensions &&
-        props.explodedAmount < 0.01 &&
-        props.clearances.length > 0
+        !props.presentationMode &&
+        props.explodedAmount < 0.01
       ) {
-        const lineMat = new THREE.LineBasicMaterial({
-          color: '#0EA5E9',
-          depthTest: false,
-          transparent: true,
-          opacity: 0.92,
-        });
-        const dirArrows: Record<ClearanceGuide['direction'], string> = {
-          up: '↑',
-          down: '↓',
-          left: '←',
-          right: '→',
-          back: '↖',
-        };
-        const editable = Boolean(props.onSetClearanceDistance);
-        for (const g of props.clearances) {
-          const s = new THREE.Vector3(
-            g.startWorld[0] * MM_TO_M,
-            g.startWorld[1] * MM_TO_M,
-            g.startWorld[2] * MM_TO_M
-          );
-          const e = new THREE.Vector3(
-            g.endWorld[0] * MM_TO_M,
-            g.endWorld[1] * MM_TO_M,
-            g.endWorld[2] * MM_TO_M
-          );
-          const tickSize = 0.018;
-          const tickOff =
-            g.direction === 'up' || g.direction === 'down' || g.direction === 'back'
-              ? new THREE.Vector3(tickSize, 0, 0)
-              : new THREE.Vector3(0, tickSize, 0);
-
-          const lineGeo = new THREE.BufferGeometry().setFromPoints([
-            s,
-            e,
-            s.clone().sub(tickOff),
-            s.clone().add(tickOff),
-            e.clone().sub(tickOff),
-            e.clone().add(tickOff),
-          ]);
-          const lineSeg = new THREE.LineSegments(lineGeo, lineMat.clone());
-          lineSeg.renderOrder = 997;
-          lineSeg.userData.disposeMaterial = true;
-          rt.guidesRoot.add(lineSeg);
-
-          const mid = s.clone().add(e).multiplyScalar(0.5);
-          const sprite = createClearanceSprite(
-            `${dirArrows[g.direction]} ${g.distanceMm} mm`,
-            editable
-          );
-          sprite.position.copy(mid);
-          sprite.userData.raycastKind = 'clearance';
-          sprite.userData.clearanceGuide = g;
-          rt.guidesRoot.add(sprite);
+        // 1. Selected part/group neighbor clearance lines ("Prześwity") with crisp clickable drafting labels
+        if (props.clearances.length > 0 && props.selectedPartId) {
+          const dirArrows: Record<ClearanceGuide['direction'], string> = {
+            up: '↑',
+            down: '↓',
+            left: '←',
+            right: '→',
+            back: '↖',
+          };
+          for (const g of props.clearances) {
+            const offsetMm: [number, number, number] =
+              g.direction === 'up' || g.direction === 'down'
+                ? [75, 0, 0]
+                : g.direction === 'back'
+                  ? [75, 0, 0]
+                  : [0, 0, 85];
+            addArchitecturalDimLine(
+              rt.guidesRoot,
+              staticLabels,
+              g.startWorld,
+              g.endWorld,
+              offsetMm,
+              `${dirArrows[g.direction]} ${g.distanceMm} mm`,
+              0x0284c7,
+              'gap',
+              undefined,
+              props.onSetClearanceDistance
+                ? { partId: props.selectedPartId, guide: g }
+                : undefined
+            );
+          }
         }
-        lineMat.dispose();
+
+        // 2. Overall architectural blueprint perimeter dimensions (W × D × H like drafting on paper)
+        if (props.parts.length > 0) {
+          let minX = Infinity,
+            maxX = -Infinity,
+            minY = Infinity,
+            maxY = -Infinity,
+            minZ = Infinity,
+            maxZ = -Infinity;
+          for (const p of props.parts) {
+            if (p.hidden) continue;
+            const wb = getPartWorldBox(p);
+            if (wb.minX < minX) minX = wb.minX;
+            if (wb.maxX > maxX) maxX = wb.maxX;
+            if (wb.minY < minY) minY = wb.minY;
+            if (wb.maxY > maxY) maxY = wb.maxY;
+            if (wb.minZ < minZ) minZ = wb.minZ;
+            if (wb.maxZ > maxZ) maxZ = wb.maxZ;
+          }
+          if (Number.isFinite(minX)) {
+            const totalW = Math.round(maxX - minX);
+            const totalH = Math.round(maxY - minY);
+            const totalD = Math.round(maxZ - minZ);
+            const floorY = Math.max(4, minY);
+            const margin = Math.max(140, Math.min(340, Math.max(totalW, totalD) * 0.08));
+
+            if (totalW >= 20) {
+              addArchitecturalDimLine(
+                rt.guidesRoot,
+                staticLabels,
+                [minX, floorY, maxZ],
+                [maxX, floorY, maxZ],
+                [0, 0, margin],
+                `${totalW} mm`,
+                0x334155,
+                'paper'
+              );
+            }
+            if (totalD >= 20) {
+              addArchitecturalDimLine(
+                rt.guidesRoot,
+                staticLabels,
+                [maxX, floorY, minZ],
+                [maxX, floorY, maxZ],
+                [margin, 0, 0],
+                `${totalD} mm`,
+                0x334155,
+                'paper'
+              );
+            }
+            if (totalH >= 20) {
+              addArchitecturalDimLine(
+                rt.guidesRoot,
+                staticLabels,
+                [maxX, minY, minZ],
+                [maxX, maxY, minZ],
+                [margin, 0, 0],
+                `${totalH} mm`,
+                0x334155,
+                'paper'
+              );
+            }
+          }
+        }
       }
 
       // Rebuild Live Emerald-Green "Joint X-Ray" Mounting Strips when Screw tool is active
@@ -6369,41 +6770,6 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-xl border border-amber-400/60 bg-[#101216]/95 px-3.5 py-1.5 text-xs shadow-2xl whitespace-nowrap">
             <span className="font-medium text-zinc-300">{rotateHud.title}</span>
             <span className="font-mono-num font-bold text-amber-300">{rotateHud.angles}</span>
-          </div>
-        )}
-        {/* Live 3D Distance, Alignment & Angle HUD during positioning */}
-        {!rotateHud && liveTransformHud && (
-          <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 max-w-[92vw] rounded-xl border border-sky-400/55 bg-[#101216]/95 px-3.5 py-2 text-[11px] shadow-2xl">
-            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
-              <span className="font-semibold text-zinc-100">{liveTransformHud.title}</span>
-              {liveTransformHud.xDist && (
-                <span className="font-mono-num font-bold text-sky-300">
-                  ↔ {liveTransformHud.xDist}
-                </span>
-              )}
-              {liveTransformHud.zDist && (
-                <span className="font-mono-num font-bold text-sky-300">
-                  ↕ {liveTransformHud.zDist}
-                </span>
-              )}
-              <span className="font-mono-num text-amber-300">{liveTransformHud.yElev}</span>
-              <span className="font-mono-num text-zinc-300">{liveTransformHud.angles}</span>
-              {liveTransformHud.delta && (
-                <span className="font-mono-num text-zinc-400">{liveTransformHud.delta}</span>
-              )}
-            </div>
-            {liveTransformHud.aligned.length > 0 && (
-              <div className="mt-1 flex items-center justify-center gap-2 border-t border-zinc-800 pt-1">
-                {liveTransformHud.aligned.map((tag) => (
-                  <span
-                    key={tag}
-                    className="rounded-md bg-emerald-500/20 border border-emerald-500/45 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300"
-                  >
-                    ✓ {tag}
-                  </span>
-                ))}
-              </div>
-            )}
           </div>
         )}
         {/* Live 3D Face Resize HUD near cursor */}

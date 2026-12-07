@@ -10,6 +10,7 @@ import {
   analyzeTimberMemberDeflection,
   detectPartCollisions,
   getPartWorldBox,
+  snapGroupBoxToNeighbors,
 } from '../carpentry';
 import {
   buildStandaloneRoof,
@@ -583,3 +584,132 @@ describe('7. Multi-Layer AutoCAD DXF 2D Export & VCB Parser', () => {
     expect(parseVcbInput('abc')).toBeNull();
   });
 });
+
+describe('8. Anti-Collision 2-Pass Magnetic Snapping (Groups & Thin Boards)', () => {
+  it('snaps two grouped wall frames to exact 0.0 mm L-corner flush contact at odd coordinates with 0 collisions', () => {
+    // Wall 1 (stationary, grouped): spans X=[-1245..+1245], Y=[0..2200], Z=[0..100]
+    const wall1Top = makePart({
+      id: 'w1_top',
+      name: 'Oczep ściany 1',
+      width: 2490,
+      height: 100,
+      depth: 100,
+      position: [0, 2150, 50],
+      groupId: 'wall_1',
+    });
+    const wall1Bottom = makePart({
+      id: 'w1_bot',
+      name: 'Podwalina ściany 1',
+      width: 2490,
+      height: 100,
+      depth: 100,
+      position: [0, 50, 50],
+      groupId: 'wall_1',
+    });
+
+    // Wall 2 (moving as a group): spans width=100, height=2200, depth=1800
+    // Positioned 14 mm away from Wall 1's right face (X=1245) and 12 mm off in Z from Z=0
+    const wall2StudA = makePart({
+      id: 'w2_a',
+      name: 'Słup A ściany 2',
+      width: 100,
+      height: 2200,
+      depth: 100,
+      position: [1309, 1100, 62], // minX = 1259 (14 mm gap to 1245), minZ = 12 (12 mm offset to 0)
+      groupId: 'wall_2',
+    });
+    const wall2StudB = makePart({
+      id: 'w2_b',
+      name: 'Słup B ściany 2',
+      width: 100,
+      height: 2200,
+      depth: 100,
+      position: [1309, 1100, 1762], // maxZ = 1812
+      groupId: 'wall_2',
+    });
+
+    const allParts = [wall1Top, wall1Bottom, wall2StudA, wall2StudB];
+    const movingGroupBox = {
+      minX: 1259,
+      maxX: 1359,
+      minY: 0,
+      maxY: 2200,
+      minZ: 12,
+      maxZ: 1812,
+    };
+
+    const snap = snapGroupBoxToNeighbors(
+      movingGroupBox,
+      new Set(['w2_a', 'w2_b']),
+      allParts,
+      38
+    );
+
+    // Must close the 14 mm X gap to exact 0.0 mm face-to-face contact at X=1245
+    expect(snap.snappedAxes.x).toBe(true);
+    expect(snap.deltaMm[0]).toBeCloseTo(-14, 3);
+    // Must flush-align outer Z corner from Z=12 to Z=0 without penetrating Wall 1
+    expect(snap.snappedAxes.z).toBe(true);
+    expect(snap.deltaMm[2]).toBeCloseTo(-12, 3);
+    // Must report at least 1 flush contact seam
+    expect(snap.contactSeams.length).toBeGreaterThanOrEqual(1);
+
+    // Apply snapped delta to Wall 2 and verify ZERO 3D collisions
+    const movedParts = allParts.map((p) =>
+      p.groupId === 'wall_2'
+        ? {
+            ...p,
+            position: [
+              p.position[0] + snap.deltaMm[0],
+              p.position[1] + snap.deltaMm[1],
+              p.position[2] + snap.deltaMm[2],
+            ] as [number, number, number],
+          }
+        : p
+    );
+    expect(detectPartCollisions(movedParts).pairs.length).toBe(0);
+    expect(getPartWorldBox(movedParts.find((p) => p.id === 'w2_a')!).minX).toBeCloseTo(1245, 3);
+    expect(getPartWorldBox(movedParts.find((p) => p.id === 'w2_a')!).minZ).toBeCloseTo(0, 3);
+  });
+
+  it('prefers face-to-face flush contact over overlapping flush-edge alignment for thin 18 mm boards', () => {
+    const boardA = makePart({
+      id: 'board_a',
+      width: 18,
+      height: 700,
+      depth: 400,
+      position: [0, 350, 0], // X = [-9..+9]
+    });
+    // Board B slightly penetrates Board A on X by 4 mm: X = [+5..+23]
+    // Distance to flush-edge (minX=-9) is 14 mm, distance to face-to-face contact (maxX=+9) is 4 mm.
+    // Even if minX were closer, face-to-face contact MUST win and prevent overlap!
+    const boardB = makePart({
+      id: 'board_b',
+      width: 18,
+      height: 700,
+      depth: 400,
+      position: [14, 350, 0], // X = [+5..+23]
+    });
+
+    const snap = snapGroupBoxToNeighbors(
+      getPartWorldBox(boardB),
+      new Set(['board_b']),
+      [boardA, boardB],
+      38
+    );
+
+    expect(snap.snappedAxes.x).toBe(true);
+    expect(snap.deltaMm[0]).toBeCloseTo(4, 3); // pushes out to minX = +9 (exact 0 mm flush!)
+    const finalB: FurniturePart = {
+      ...boardB,
+      position: [
+        boardB.position[0] + snap.deltaMm[0],
+        boardB.position[1] + snap.deltaMm[1],
+        boardB.position[2] + snap.deltaMm[2],
+      ],
+    };
+    expect(detectPartCollisions([boardA, finalB]).pairs.length).toBe(0);
+    expect(getPartWorldBox(finalB).minX).toBeCloseTo(9, 3);
+  });
+});
+
