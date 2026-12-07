@@ -918,12 +918,49 @@ export interface StandaloneRoofConfig {
   rotationYDeg?: number;
 }
 
+export type PartConstraintKind =
+  | 'rest_on_top'
+  | 'face_offset'
+  | 'align_center'
+  | 'span_between';
+
+export type PartConstraintEdge =
+  | 'minX'
+  | 'maxX'
+  | 'minY'
+  | 'maxY'
+  | 'minZ'
+  | 'maxZ';
+
+export interface PartConstraint {
+  id: string;
+  kind: PartConstraintKind;
+  /** The driven/dependent part that automatically follows anchor changes */
+  targetPartId: string;
+  /** The driving/anchor part */
+  anchorPartId: string;
+  /** Optional second anchor part (used by span_between) */
+  secondaryAnchorPartId?: string;
+  /** Axis used by align_center or span_between */
+  axis?: 'x' | 'y' | 'z';
+  /** Face/edge on anchor used by face_offset */
+  anchorEdge?: PartConstraintEdge;
+  /** Face/edge on target used by face_offset */
+  targetEdge?: PartConstraintEdge;
+  /** Signed millimeter offset (targetEdge - anchorEdge = offsetMm) */
+  offsetMm?: number;
+  enabled?: boolean;
+  label?: string;
+}
+
 export interface FurnitureProject {
   id: string;
   name: string;
   parts: FurniturePart[];
   fasteners: Fastener[];
   room?: RoomConfig;
+  /** Parametric geometric constraints / mates between parts */
+  constraints?: PartConstraint[];
   /** Saved parametric generator configurations keyed by groupId so cabinets can be re-edited later */
   cabinetConfigs?: Record<string, ParametricCabinetConfig>;
   /** Saved parametric timber structure configurations keyed by groupId for live re-editing */

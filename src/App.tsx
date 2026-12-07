@@ -70,6 +70,7 @@ import {
   MaterialsCatalogConfig,
   MeasureSegment,
   ParametricCabinetConfig,
+  PartConstraint,
   QuoteSettings,
   Region3DPlacement,
   Region3DSelection,
@@ -119,7 +120,6 @@ import {
   createEvenShelfArray,
   createPartForRegion3D,
   detectInnerCavityOfParts,
-  detectPartCollisions,
   detectWallArchOpeningForBoard,
   distributeSelectedParts,
   fitExistingPartToRegion3D,
@@ -217,7 +217,6 @@ import {
   type DiagnosticCategory,
 } from './components/DiagnosticsModal';
 import {
-  runAutoConstructorAudit,
   type StructuralAuditIssue,
   type StructureProfile,
 } from './engine/autoConstructor';
@@ -231,82 +230,25 @@ import {
   SpacingLayoutModal,
   type SpacingLayoutConfig,
 } from './components/SpacingLayoutModal';
+import {
+  CadVcbOverlay,
+  parseVcbInput,
+  type VcbLastAction,
+} from './components/CadVcbOverlay';
+import {
+  applyProjectDelta,
+  computeProjectDelta,
+  describeProjectDelta,
+  type ProjectDeltaEntry,
+} from './engine/historyDelta';
+import {
+  pruneOrphanConstraints,
+  solvePartConstraints,
+} from './engine/constraints';
+import { useCadWorkerAnalysis } from './hooks/useCadWorker';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 
 const SNAP_STEPS = [10, 5, 25, 0];
-
-function describeHistoryDiff(
-  before: FurnitureProject,
-  after: FurnitureProject
-): string {
-  const partDelta = after.parts.length - before.parts.length;
-  if (partDelta > 0) {
-    const beforeIds = new Set(before.parts.map((p) => p.id));
-    const added = after.parts.filter((p) => !beforeIds.has(p.id));
-    if (added.length === 1) return `Dodanie: ${added[0].name}`;
-    return `Dodanie ${added.length} elem.`;
-  }
-  if (partDelta < 0) {
-    const afterIds = new Set(after.parts.map((p) => p.id));
-    const removed = before.parts.filter((p) => !afterIds.has(p.id));
-    if (removed.length === 1) return `Usunięcie: ${removed[0].name}`;
-    return `Usunięcie ${removed.length} elem.`;
-  }
-  const fastenerDelta = after.fasteners.length - before.fasteners.length;
-  if (fastenerDelta > 0) {
-    return fastenerDelta === 1 ? 'Dodanie wkrętu' : `Dodanie ${fastenerDelta} wkrętów`;
-  }
-  if (fastenerDelta < 0) {
-    return fastenerDelta === -1
-      ? 'Usunięcie wkrętu'
-      : `Usunięcie ${Math.abs(fastenerDelta)} wkrętów`;
-  }
-  if (before.name !== after.name) {
-    return `Nazwa: ${after.name}`;
-  }
-  if (before.room !== after.room) {
-    return 'Zmiana pomieszczenia';
-  }
-  const beforeMap = new Map(before.parts.map((p) => [p.id, p]));
-  const changedParts: FurniturePart[] = [];
-  for (const p of after.parts) {
-    const prev = beforeMap.get(p.id);
-    if (!prev || prev !== p) changedParts.push(p);
-  }
-  if (changedParts.length === 1) {
-    const prev = beforeMap.get(changedParts[0].id);
-    const curr = changedParts[0];
-    if (prev) {
-      if (prev.materialId !== curr.materialId) return `Materiał: ${curr.name}`;
-      if (
-        prev.width !== curr.width ||
-        prev.height !== curr.height ||
-        prev.depth !== curr.depth
-      ) {
-        return `Wymiary: ${curr.name}`;
-      }
-      if (
-        prev.rotation[0] !== curr.rotation[0] ||
-        prev.rotation[1] !== curr.rotation[1] ||
-        prev.rotation[2] !== curr.rotation[2]
-      ) {
-        return `Obrót: ${curr.name}`;
-      }
-      if (
-        prev.position[0] !== curr.position[0] ||
-        prev.position[1] !== curr.position[1] ||
-        prev.position[2] !== curr.position[2]
-      ) {
-        return `Przesunięcie: ${curr.name}`;
-      }
-    }
-    return `Edycja: ${curr.name}`;
-  }
-  if (changedParts.length > 1) {
-    return `Edycja ${changedParts.length} elem.`;
-  }
-  return 'Zmiana projektu';
-}
 
 function pruneOrphanedParametricConfigs(
   parts: FurniturePart[],
@@ -388,8 +330,10 @@ export default function App() {
       projects: [freshBlank, ...loaded.projects],
     };
   });
-  const [historyPast, setHistoryPast] = useState<FurnitureProject[]>([]);
-  const [historyFuture, setHistoryFuture] = useState<FurnitureProject[]>([]);
+  const [historyPast, setHistoryPast] = useState<ProjectDeltaEntry[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<ProjectDeltaEntry[]>([]);
+  const [vcbBuffer, setVcbBuffer] = useState<string>('');
+  const [vcbLastAction, setVcbLastAction] = useState<VcbLastAction | null>(null);
 
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [selectedPartIds, setSelectedPartIds] = useState<string[]>([]);
@@ -1271,43 +1215,80 @@ export default function App() {
     }));
   }, []);
 
-  const commitProject = useCallback((updater: (prev: FurnitureProject) => FurnitureProject) => {
+  const commitProject = useCallback(
+    (updater: (prev: FurnitureProject) => FurnitureProject, label?: string) => {
+      setProjectStore((store) => {
+        const current =
+          store.projects.find((p) => p.id === store.activeProjectId) ?? store.projects[0];
+        const rawNext = updater(current);
+        const prunedConstraints = pruneOrphanConstraints(rawNext.parts, rawNext.constraints);
+        let solvedParts = rawNext.parts;
+        let solvedFasteners = rawNext.fasteners;
+        if (prunedConstraints && prunedConstraints.length > 0) {
+          const solved = solvePartConstraints(rawNext.parts, prunedConstraints);
+          if (solved.changedPartIds.size > 0) {
+            solvedParts = solved.parts;
+            const synced = syncFastenersWithParts(
+              rawNext.parts,
+              solvedParts,
+              rawNext.fasteners,
+              solved.changedPartIds
+            );
+            solvedFasteners = synced.fasteners;
+          }
+        }
+        const next: FurnitureProject = {
+          ...rawNext,
+          parts: solvedParts,
+          fasteners: solvedFasteners,
+          constraints: prunedConstraints,
+          id: current.id,
+          updatedAt: Date.now(),
+        };
+        const delta = computeProjectDelta(current, next, label);
+        if (!delta) return store;
+        setHistoryPast((past) => [...past.slice(-59), delta]);
+        setHistoryFuture([]);
+        return {
+          ...store,
+          projects: store.projects.map((p) => (p.id === current.id ? next : p)),
+        };
+      });
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    if (historyPast.length === 0) return;
+    const delta = historyPast[historyPast.length - 1];
+    setHistoryPast((past) => past.slice(0, -1));
+    setHistoryFuture((fut) => [delta, ...fut.slice(0, 59)]);
     setProjectStore((store) => {
       const current =
         store.projects.find((p) => p.id === store.activeProjectId) ?? store.projects[0];
-      const next = {
-        ...updater(current),
-        id: current.id,
-        updatedAt: Date.now(),
-      };
-      setHistoryPast((past) => [...past.slice(-29), current]);
-      setHistoryFuture([]);
+      const restored = applyProjectDelta(current, delta, 'undo');
       return {
         ...store,
-        projects: store.projects.map((p) => (p.id === current.id ? next : p)),
+        projects: store.projects.map((p) => (p.id === current.id ? restored : p)),
       };
     });
-  }, []);
-
-  const handleUndo = useCallback(() => {
-    setHistoryPast((past) => {
-      if (past.length === 0) return past;
-      const previous = past[past.length - 1];
-      setHistoryFuture((fut) => [project, ...fut.slice(0, 29)]);
-      setActiveProjectDirect(previous);
-      return past.slice(0, -1);
-    });
-  }, [project, setActiveProjectDirect]);
+  }, [historyPast]);
 
   const handleRedo = useCallback(() => {
-    setHistoryFuture((fut) => {
-      if (fut.length === 0) return fut;
-      const next = fut[0];
-      setHistoryPast((past) => [...past.slice(-29), project]);
-      setActiveProjectDirect(next);
-      return fut.slice(1);
+    if (historyFuture.length === 0) return;
+    const delta = historyFuture[0];
+    setHistoryFuture((fut) => fut.slice(1));
+    setHistoryPast((past) => [...past.slice(-59), delta]);
+    setProjectStore((store) => {
+      const current =
+        store.projects.find((p) => p.id === store.activeProjectId) ?? store.projects[0];
+      const reapplied = applyProjectDelta(current, delta, 'redo');
+      return {
+        ...store,
+        projects: store.projects.map((p) => (p.id === current.id ? reapplied : p)),
+      };
     });
-  }, [project, setActiveProjectDirect]);
+  }, [historyFuture]);
 
   // Multi-project management handlers
   const handleSwitchProject = useCallback(
@@ -1913,6 +1894,82 @@ export default function App() {
       position: [number, number, number],
       rotation: [number, number, number]
     ) => {
+      // Record SketchUp-style VCB baseline so the user can type an exact distance/angle + Enter immediately after drag
+      const prevTarget = project.parts.find((p) => p.id === id);
+      if (prevTarget && !prevTarget.locked) {
+        const dx = position[0] - prevTarget.position[0];
+        const dy = position[1] - prevTarget.position[1];
+        const dz = position[2] - prevTarget.position[2];
+        const dist = Math.hypot(dx, dy, dz);
+        const drx = rotation[0] - prevTarget.rotation[0];
+        const dry = rotation[1] - prevTarget.rotation[1];
+        const drz = rotation[2] - prevTarget.rotation[2];
+        const rotMag = Math.max(Math.abs(drx), Math.abs(dry), Math.abs(drz));
+
+        const multiIds = selectedPartIds.includes(id) ? selectedPartIds : [id];
+        const affectedParts = project.parts.filter(
+          (p) => multiIds.includes(p.id) && !p.locked
+        );
+        const startPositions: Record<string, [number, number, number]> = {};
+        const startRotations: Record<string, [number, number, number]> = {};
+        for (const p of affectedParts) {
+          startPositions[p.id] = [...p.position];
+          startRotations[p.id] = [...p.rotation];
+        }
+
+        if (rotMag > 0.1 && dist < 1) {
+          const rotAxis =
+            Math.abs(dry) >= Math.abs(drx) && Math.abs(dry) >= Math.abs(drz)
+              ? 'Oś Y'
+              : Math.abs(drx) >= Math.abs(drz)
+                ? 'Oś X'
+                : 'Oś Z';
+          setVcbLastAction({
+            kind: 'rotate',
+            partIds: affectedParts.map((p) => p.id),
+            startPositions,
+            startRotations,
+            unitDir: [0, 1, 0],
+            axisLabel: rotAxis,
+            lastValue: Math.round(
+              (rotAxis === 'Oś Y' ? dry : rotAxis === 'Oś X' ? drx : drz) * 10
+            ) / 10,
+            timestamp: Date.now(),
+          });
+        } else if (dist > 0.2) {
+          const ux = dx / dist;
+          const uy = dy / dist;
+          const uz = dz / dist;
+          const ax = Math.abs(ux);
+          const ay = Math.abs(uy);
+          const az = Math.abs(uz);
+          const axisLabel =
+            ax > 0.94
+              ? ux >= 0
+                ? 'Oś +X'
+                : 'Oś -X'
+              : ay > 0.94
+                ? uy >= 0
+                  ? 'Oś +Y'
+                  : 'Oś -Y'
+                : az > 0.94
+                  ? uz >= 0
+                    ? 'Oś +Z'
+                    : 'Oś -Z'
+                  : 'Wektor XYZ';
+          setVcbLastAction({
+            kind: 'move',
+            partIds: affectedParts.map((p) => p.id),
+            startPositions,
+            startRotations,
+            unitDir: [ux, uy, uz],
+            axisLabel,
+            lastValue: Math.round(dist * 10) / 10,
+            timestamp: Date.now(),
+          });
+        }
+      }
+
       commitProject((prev) => {
         const target = prev.parts.find((p) => p.id === id);
         if (!target || target.locked) return prev;
@@ -1955,7 +2012,7 @@ export default function App() {
         };
       });
     },
-    [commitProject, selectedPartIds]
+    [commitProject, project.parts, selectedPartIds]
   );
 
   // Atomic batch 3D transform (whole cabinet / multi-selection rigid-body rotation & translation)
@@ -1969,6 +2026,66 @@ export default function App() {
       parametricYawUpdate?: { groupId: string; deltaDeg: number }
     ) => {
       if (updates.length === 0) return;
+      const firstUpdate = updates[0];
+      const firstPrev = project.parts.find((p) => p.id === firstUpdate.id);
+      if (firstPrev && !firstPrev.locked) {
+        const dx = firstUpdate.position[0] - firstPrev.position[0];
+        const dy = firstUpdate.position[1] - firstPrev.position[1];
+        const dz = firstUpdate.position[2] - firstPrev.position[2];
+        const dist = Math.hypot(dx, dy, dz);
+        const startPositions: Record<string, [number, number, number]> = {};
+        const startRotations: Record<string, [number, number, number]> = {};
+        const affectedIds: string[] = [];
+        const updateSet = new Set(updates.map((u) => u.id));
+        for (const p of project.parts) {
+          if (updateSet.has(p.id) && !p.locked) {
+            affectedIds.push(p.id);
+            startPositions[p.id] = [...p.position];
+            startRotations[p.id] = [...p.rotation];
+          }
+        }
+        if (parametricYawUpdate && Math.abs(parametricYawUpdate.deltaDeg) > 0.1) {
+          setVcbLastAction({
+            kind: 'rotate',
+            partIds: affectedIds,
+            startPositions,
+            startRotations,
+            unitDir: [0, 1, 0],
+            axisLabel: 'Oś Y',
+            lastValue: Math.round(parametricYawUpdate.deltaDeg * 10) / 10,
+            timestamp: Date.now(),
+          });
+        } else if (dist > 0.2) {
+          const ux = dx / dist;
+          const uy = dy / dist;
+          const uz = dz / dist;
+          const axisLabel =
+            Math.abs(ux) > 0.94
+              ? ux >= 0
+                ? 'Oś +X'
+                : 'Oś -X'
+              : Math.abs(uy) > 0.94
+                ? uy >= 0
+                  ? 'Oś +Y'
+                  : 'Oś -Y'
+                : Math.abs(uz) > 0.94
+                  ? uz >= 0
+                    ? 'Oś +Z'
+                    : 'Oś -Z'
+                  : 'Wektor XYZ';
+          setVcbLastAction({
+            kind: 'move',
+            partIds: affectedIds,
+            startPositions,
+            startRotations,
+            unitDir: [ux, uy, uz],
+            axisLabel,
+            lastValue: Math.round(dist * 10) / 10,
+            timestamp: Date.now(),
+          });
+        }
+      }
+
       commitProject((prev) => {
         const updateMap = new Map(updates.map((u) => [u.id, u]));
         const changedIds = new Set<string>();
@@ -2036,8 +2153,168 @@ export default function App() {
         };
       });
     },
-    [commitProject]
+    [commitProject, project.parts]
   );
+
+  // Parametric Constraints (Mates) handlers
+  const handleAddConstraints = useCallback(
+    (newConstraints: PartConstraint[]) => {
+      if (newConstraints.length === 0) return;
+      commitProject(
+        (prev) => ({
+          ...prev,
+          constraints: [...(prev.constraints ?? []), ...newConstraints],
+        }),
+        `Dodano więzy (${newConstraints.length})`
+      );
+      showToast(
+        newConstraints.length === 1
+          ? 'Dodano więz parametryczny i dopasowano element.'
+          : `Dodano ${newConstraints.length} więzy parametryczne.`
+      );
+    },
+    [commitProject, showToast]
+  );
+
+  const handleDeleteConstraint = useCallback(
+    (constraintId: string) => {
+      commitProject(
+        (prev) => ({
+          ...prev,
+          constraints: (prev.constraints ?? []).filter((c) => c.id !== constraintId),
+        }),
+        'Usunięto więz'
+      );
+      showToast('Usunięto więz parametryczny.');
+    },
+    [commitProject, showToast]
+  );
+
+  // SketchUp/AutoCAD-style live VCB (Value Control Box) submit handler
+  const handleSubmitVcb = useCallback(() => {
+    const parsed = parseVcbInput(vcbBuffer);
+    if (!parsed) {
+      showToast('Nieprawidłowy wpis VCB (np. 1400, y200 lub 1400;0;800)');
+      setVcbBuffer('');
+      return;
+    }
+
+    const activeIds =
+      selectedPartIds.length > 0
+        ? selectedPartIds
+        : selectedPartId
+          ? [selectedPartId]
+          : [];
+    if (activeIds.length === 0) {
+      setVcbBuffer('');
+      return;
+    }
+
+    const useBaseline =
+      vcbLastAction !== null &&
+      Date.now() - vcbLastAction.timestamp < 120_000 &&
+      activeIds.every((id) => Boolean(vcbLastAction.startPositions[id]));
+
+    const isRotateMode =
+      parsed.kind !== 'vector' &&
+      ((useBaseline && vcbLastAction?.kind === 'rotate' && tool !== 'move') ||
+        (tool === 'rotate' && (!useBaseline || vcbLastAction?.kind !== 'move')));
+
+    let toastMsg = '';
+
+    commitProject((prev) => {
+      const activeSet = new Set(activeIds);
+      const changedIds = new Set<string>();
+
+      const nextParts = prev.parts.map((p) => {
+        if (!activeSet.has(p.id) || p.locked) return p;
+        changedIds.add(p.id);
+
+        if (isRotateMode) {
+          const baseRot: [number, number, number] =
+            useBaseline && vcbLastAction?.startRotations[p.id]
+              ? vcbLastAction.startRotations[p.id]
+              : p.rotation;
+          const nextRot: [number, number, number] = [...baseRot];
+          if (parsed.kind === 'axis') {
+            const idx = parsed.axis === 'x' ? 0 : parsed.axis === 'y' ? 1 : 2;
+            nextRot[idx] = Math.round((baseRot[idx] + parsed.value) * 10) / 10;
+            toastMsg = `VCB: obrót ${parsed.value}° (Oś ${parsed.axis.toUpperCase()})`;
+          } else if (parsed.kind === 'scalar') {
+            const idx =
+              useBaseline && vcbLastAction?.axisLabel === 'Oś X'
+                ? 0
+                : useBaseline && vcbLastAction?.axisLabel === 'Oś Z'
+                  ? 2
+                  : 1;
+            nextRot[idx] = Math.round((baseRot[idx] + parsed.value) * 10) / 10;
+            toastMsg = `VCB: obrót ${parsed.value}° (${idx === 0 ? 'Oś X' : idx === 2 ? 'Oś Z' : 'Oś Y'})`;
+          }
+          return { ...p, rotation: nextRot };
+        }
+
+        const basePos: [number, number, number] =
+          useBaseline && vcbLastAction?.startPositions[p.id]
+            ? vcbLastAction.startPositions[p.id]
+            : p.position;
+
+        let dx = 0;
+        let dy = 0;
+        let dz = 0;
+        if (parsed.kind === 'vector') {
+          dx = parsed.dx;
+          dy = parsed.dy;
+          dz = parsed.dz;
+          toastMsg = `VCB: przesunięto o (${dx}; ${dy}; ${dz}) mm`;
+        } else if (parsed.kind === 'axis') {
+          if (parsed.axis === 'x') dx = parsed.value;
+          else if (parsed.axis === 'y') dy = parsed.value;
+          else dz = parsed.value;
+          toastMsg = `VCB: przesunięto o ${parsed.value} mm (Oś ${parsed.axis.toUpperCase()})`;
+        } else {
+          const dir: [number, number, number] =
+            useBaseline && vcbLastAction ? vcbLastAction.unitDir : [1, 0, 0];
+          dx = dir[0] * parsed.value;
+          dy = dir[1] * parsed.value;
+          dz = dir[2] * parsed.value;
+          toastMsg = `VCB: przesunięto o ${parsed.value} mm (${useBaseline && vcbLastAction ? vcbLastAction.axisLabel : 'Oś +X'})`;
+        }
+
+        return {
+          ...p,
+          position: [
+            Math.round((basePos[0] + dx) * 10) / 10,
+            Math.max(10, Math.round((basePos[1] + dy) * 10) / 10),
+            Math.round((basePos[2] + dz) * 10) / 10,
+          ] as [number, number, number],
+        };
+      });
+
+      if (changedIds.size === 0) return prev;
+      const synced = syncFastenersWithParts(
+        prev.parts,
+        nextParts,
+        prev.fasteners,
+        changedIds
+      );
+      return {
+        ...prev,
+        parts: nextParts,
+        fasteners: synced.fasteners,
+      };
+    }, toastMsg || 'Wpis VCB');
+
+    setVcbBuffer('');
+    if (toastMsg) showToast(toastMsg);
+  }, [
+    vcbBuffer,
+    selectedPartIds,
+    selectedPartId,
+    vcbLastAction,
+    tool,
+    commitProject,
+    showToast,
+  ]);
 
   // Alt + Drag instant clone-and-place
   const handleCloneTransformPart = useCallback(
@@ -4841,6 +5118,10 @@ export default function App() {
           setSelectedLegacySlope(false);
           return;
         }
+        if (vcbBuffer.length > 0) {
+          setVcbBuffer('');
+          return;
+        }
         setSelectedPartId(null);
         setSelectedPartIds([]);
         setSelectedFastenerId(null);
@@ -4853,6 +5134,58 @@ export default function App() {
 
       // Block 3D scene shortcuts & destructive Delete while any modal is open
       if (anyModalOpen) return;
+
+      // SketchUp/AutoCAD-style live VCB keyboard capture when a part is selected in 3D view
+      if (
+        viewMode === '3d' &&
+        !presentationMode &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        regionState.phase === 'idle'
+      ) {
+        if (vcbBuffer.length > 0) {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            handleSubmitVcb();
+            return;
+          }
+          if (e.key === 'Backspace') {
+            e.preventDefault();
+            setVcbBuffer((b) => b.slice(0, -1));
+            return;
+          }
+          if (/^[0-9.,;\-\sxyzXYZ]$/.test(e.key)) {
+            e.preventDefault();
+            setVcbBuffer((b) => (b.length < 28 ? b + e.key : b));
+            return;
+          }
+        } else if (selectedPartId) {
+          if (/^[0-9]$/.test(e.key)) {
+            e.preventDefault();
+            setVcbBuffer(e.key);
+            return;
+          }
+          if (e.key === 'y' || e.key === 'Y' || e.key === 'z' || e.key === 'Z') {
+            e.preventDefault();
+            setVcbBuffer(e.key.toLowerCase());
+            return;
+          }
+          if (e.shiftKey && (e.key === 'X' || e.key === 'x')) {
+            e.preventDefault();
+            setVcbBuffer('x');
+            return;
+          }
+          if (
+            e.key === '-' &&
+            (tool === 'move' || tool === 'rotate' || vcbLastAction !== null)
+          ) {
+            e.preventDefault();
+            setVcbBuffer('-');
+            return;
+          }
+        }
+      }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -5039,7 +5372,18 @@ export default function App() {
     clientSharePayload,
     isClientPreviewFromEditor,
     showToast,
+    vcbBuffer,
+    vcbLastAction,
+    handleSubmitVcb,
+    tool,
   ]);
+
+  useEffect(() => {
+    if (!selectedPartId) {
+      setVcbBuffer('');
+      setVcbLastAction(null);
+    }
+  }, [selectedPartId]);
 
   useEffect(() => {
     if (fitPickState && !project.parts.some((p) => p.id === fitPickState.sourcePartId)) {
@@ -5226,11 +5570,16 @@ export default function App() {
     [project.parts]
   );
 
-  // Real-time carpentry diagnostics: collisions, fastener physics audit, and clearances
-  const collisionReport = useMemo(
-    () => detectPartCollisions(project.parts),
-    [project.parts]
-  );
+  // Real-time carpentry diagnostics offloaded to dedicated CAD Web Worker (15-axis SAT + Spatial Hash + Auto-Konstruktor)
+  const { collisionReport, autoConstructorAudit } = useCadWorkerAnalysis({
+    parts: project.parts,
+    fastenersCount: project.fasteners.length,
+    requestedProfile: structureProfile,
+    snowZone,
+    cabinetConfigs: project.cabinetConfigs,
+    timberConfigs: project.timberConfigs,
+    roofConfigs: project.roofConfigs,
+  });
 
   const fastenerAuditMap = useMemo(
     () => analyzeFasteners(project.parts, project.fasteners),
@@ -5295,28 +5644,6 @@ export default function App() {
   const countertopBridgeIssues = useMemo(
     () => analyzeCountertopCutouts(project.parts),
     [project.parts]
-  );
-
-  const autoConstructorAudit = useMemo(
-    () =>
-      runAutoConstructorAudit({
-        parts: project.parts,
-        fastenersCount: project.fasteners.length,
-        requestedProfile: structureProfile,
-        snowZone,
-        cabinetConfigs: project.cabinetConfigs,
-        timberConfigs: project.timberConfigs,
-        roofConfigs: project.roofConfigs,
-      }),
-    [
-      project.parts,
-      project.fasteners.length,
-      structureProfile,
-      snowZone,
-      project.cabinetConfigs,
-      project.timberConfigs,
-      project.roofConfigs,
-    ]
   );
 
   const autoConstructorIssueCount =
@@ -5479,13 +5806,13 @@ export default function App() {
 
   const undoActionLabel = useMemo(() => {
     if (historyPast.length === 0) return null;
-    return describeHistoryDiff(historyPast[historyPast.length - 1], project);
-  }, [historyPast, project]);
+    return describeProjectDelta(historyPast[historyPast.length - 1]);
+  }, [historyPast]);
 
   const redoActionLabel = useMemo(() => {
     if (historyFuture.length === 0) return null;
-    return describeHistoryDiff(project, historyFuture[0]);
-  }, [historyFuture, project]);
+    return describeProjectDelta(historyFuture[0]);
+  }, [historyFuture]);
 
   const countertopCount = useMemo(
     () => project.parts.filter((p) => p.kind === 'countertop').length,
@@ -7172,6 +7499,18 @@ export default function App() {
         onClose={() => setNudgePadOpen(false)}
       />
 
+      {/* SketchUp/AutoCAD-style live VCB (Value Control Box) overlay */}
+      {!presentationMode && viewMode === '3d' && !anyModalOpen && (
+        <CadVcbOverlay
+          buffer={vcbBuffer}
+          lastAction={vcbLastAction}
+          activeTool={tool}
+          hasSelection={Boolean(selectedPartId)}
+          onSubmit={handleSubmitVcb}
+          onCancel={() => setVcbBuffer('')}
+        />
+      )}
+
       {/* Right-Click Commercial CAD Context Menu */}
       <ContextMenu
         menu={contextMenu}
@@ -7601,6 +7940,9 @@ export default function App() {
         onStartRoofTrimPick={handleStartRoofTrimPick}
         onStartRegionSelect={handleStartRegionSelect}
         onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
+        constraints={project.constraints}
+        onAddConstraints={handleAddConstraints}
+        onDeleteConstraint={handleDeleteConstraint}
       />
 
       <AddPartDrawer

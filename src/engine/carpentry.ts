@@ -36,6 +36,7 @@ import {
   getPanelOuterPolygonWithCutoutsMm,
   sampleArchCurve2D,
 } from './geometry';
+import { collectBroadPhasePairs } from './spatialHash';
 
 export interface WorldBox {
   minX: number;
@@ -670,104 +671,106 @@ export function detectPartCollisions(
   const pairs: CollisionPair[] = [];
   const samplePt = new THREE.Vector3();
 
-  for (let i = 0; i < parts.length; i++) {
+  // O(N) Spatial Hash Grid broad-phase replaces naive O(N^2) scanning on large assemblies
+  const candidatePairs = collectBroadPhasePairs(
+    boxes,
+    toleranceMm,
+    (idx) => parts[idx].kind === 'appliance'
+  );
+
+  for (const [i, j] of candidatePairs) {
     const a = parts[i];
-    if (a.kind === 'appliance') continue;
+    const b = parts[j];
     const ba = boxes[i];
+    const bb = boxes[j];
 
-    for (let j = i + 1; j < parts.length; j++) {
-      const b = parts[j];
-      if (b.kind === 'appliance') continue;
-      const bb = boxes[j];
+    const oxMin = Math.max(ba.minX, bb.minX);
+    const oxMax = Math.min(ba.maxX, bb.maxX);
+    const oyMin = Math.max(ba.minY, bb.minY);
+    const oyMax = Math.min(ba.maxY, bb.maxY);
+    const ozMin = Math.max(ba.minZ, bb.minZ);
+    const ozMax = Math.min(ba.maxZ, bb.maxZ);
 
-      const oxMin = Math.max(ba.minX, bb.minX);
-      const oxMax = Math.min(ba.maxX, bb.maxX);
-      const oyMin = Math.max(ba.minY, bb.minY);
-      const oyMax = Math.min(ba.maxY, bb.maxY);
-      const ozMin = Math.max(ba.minZ, bb.minZ);
-      const ozMax = Math.min(ba.maxZ, bb.maxZ);
+    const dx = oxMax - oxMin;
+    const dy = oyMax - oyMin;
+    const dz = ozMax - ozMin;
 
-      const dx = oxMax - oxMin;
-      const dy = oyMax - oyMin;
-      const dz = ozMax - ozMin;
+    if (dx <= toleranceMm || dy <= toleranceMm || dz <= toleranceMm) {
+      continue;
+    }
 
-      if (dx <= toleranceMm || dy <= toleranceMm || dz <= toleranceMm) {
-        continue;
-      }
+    // Allow legitimate dado-groove joints (e.g. 3-4mm HDF back or recessed Blum drawer bottom inside a grooved board)
+    const isThinHdf = (p: FurniturePart) =>
+      Math.min(p.width, p.height, p.depth) <= 4.5 &&
+      (p.materialId === 'hdf_white' || p.materialId === 'hdf_black' || /hdf|plecy|dno/i.test(p.name));
+    if (
+      (isThinHdf(a) && b.dadoGroove?.enabled && Math.min(dx, dy, dz) <= (b.dadoGroove.widthMm ?? 4) + 1) ||
+      (isThinHdf(b) && a.dadoGroove?.enabled && Math.min(dx, dy, dz) <= (a.dadoGroove.widthMm ?? 4) + 1)
+    ) {
+      continue;
+    }
 
-      // Allow legitimate dado-groove joints (e.g. 3-4mm HDF back or recessed Blum drawer bottom inside a grooved board)
-      const isThinHdf = (p: FurniturePart) =>
-        Math.min(p.width, p.height, p.depth) <= 4.5 &&
-        (p.materialId === 'hdf_white' || p.materialId === 'hdf_black' || /hdf|plecy|dno/i.test(p.name));
-      if (
-        (isThinHdf(a) && b.dadoGroove?.enabled && Math.min(dx, dy, dz) <= (b.dadoGroove.widthMm ?? 4) + 1) ||
-        (isThinHdf(b) && a.dadoGroove?.enabled && Math.min(dx, dy, dz) <= (a.dadoGroove.widthMm ?? 4) + 1)
-      ) {
-        continue;
-      }
+    // Exact 15-axis 3D SAT check for oriented bounding boxes (eliminates false positives & false negatives on angled beams!)
+    const satOverlap = obbOverlapSatMm(obbs[i], obbs[j], toleranceMm);
+    if (satOverlap <= toleranceMm) {
+      continue;
+    }
 
-      // Exact 15-axis 3D SAT check for oriented bounding boxes (eliminates false positives & false negatives on angled beams!)
-      const satOverlap = obbOverlapSatMm(obbs[i], obbs[j], toleranceMm);
-      if (satOverlap <= toleranceMm) {
-        continue;
-      }
+    // Refine narrow-phase when either part has non-box geometry (custom polygon, sloped panel, miter cuts, or cutouts/arches)
+    const hasCutoutsA = Boolean(a.cutouts && a.cutouts.length > 0);
+    const hasCutoutsB = Boolean(b.cutouts && b.cutouts.length > 0);
+    const hasMiterA =
+      (a.kind === 'profile' || a.kind === 'panel') &&
+      (Math.abs(a.beamCutStartDeg ?? 0) > 0.2 || Math.abs(a.beamCutEndDeg ?? 0) > 0.2);
+    const hasMiterB =
+      (b.kind === 'profile' || b.kind === 'panel') &&
+      (Math.abs(b.beamCutStartDeg ?? 0) > 0.2 || Math.abs(b.beamCutEndDeg ?? 0) > 0.2);
+    const needsShapeNarrowPhase =
+      a.kind === 'custom' ||
+      b.kind === 'custom' ||
+      a.kind === 'sloped' ||
+      b.kind === 'sloped' ||
+      hasCutoutsA ||
+      hasCutoutsB ||
+      hasMiterA ||
+      hasMiterB;
 
-      // Refine narrow-phase when either part has non-box geometry (custom polygon, sloped panel, miter cuts, or cutouts/arches)
-      const hasCutoutsA = Boolean(a.cutouts && a.cutouts.length > 0);
-      const hasCutoutsB = Boolean(b.cutouts && b.cutouts.length > 0);
-      const hasMiterA =
-        (a.kind === 'profile' || a.kind === 'panel') &&
-        (Math.abs(a.beamCutStartDeg ?? 0) > 0.2 || Math.abs(a.beamCutEndDeg ?? 0) > 0.2);
-      const hasMiterB =
-        (b.kind === 'profile' || b.kind === 'panel') &&
-        (Math.abs(b.beamCutStartDeg ?? 0) > 0.2 || Math.abs(b.beamCutEndDeg ?? 0) > 0.2);
-      const needsShapeNarrowPhase =
-        a.kind === 'custom' ||
-        b.kind === 'custom' ||
-        a.kind === 'sloped' ||
-        b.kind === 'sloped' ||
-        hasCutoutsA ||
-        hasCutoutsB ||
-        hasMiterA ||
-        hasMiterB;
-
-      if (needsShapeNarrowPhase) {
-        let hit = false;
-        // Symmetric 5x5x5 interior + near-rim grid inside overlap AABB (catches thin rim, miter & cutout overlaps)
-        const steps = [0.08, 0.28, 0.5, 0.72, 0.92];
-        for (const fx of steps) {
+    if (needsShapeNarrowPhase) {
+      let hit = false;
+      // Symmetric 5x5x5 interior + near-rim grid inside overlap AABB (catches thin rim, miter & cutout overlaps)
+      const steps = [0.08, 0.28, 0.5, 0.72, 0.92];
+      for (const fx of steps) {
+        if (hit) break;
+        for (const fy of steps) {
           if (hit) break;
-          for (const fy of steps) {
-            if (hit) break;
-            for (const fz of steps) {
-              samplePt.set(
-                oxMin + dx * fx,
-                oyMin + dy * fy,
-                ozMin + dz * fz
-              );
-              if (
-                isWorldPointInsidePart(samplePt, a, -0.5) &&
-                isWorldPointInsidePart(samplePt, b, -0.5)
-              ) {
-                hit = true;
-                break;
-              }
+          for (const fz of steps) {
+            samplePt.set(
+              oxMin + dx * fx,
+              oyMin + dy * fy,
+              ozMin + dz * fz
+            );
+            if (
+              isWorldPointInsidePart(samplePt, a, -0.5) &&
+              isWorldPointInsidePart(samplePt, b, -0.5)
+            ) {
+              hit = true;
+              break;
             }
           }
         }
-        if (!hit) continue;
       }
-
-      collidingIds.add(a.id);
-      collidingIds.add(b.id);
-      pairs.push({
-        aId: a.id,
-        bId: b.id,
-        aName: a.name,
-        bName: b.name,
-        overlapMm: Math.round(Math.min(dx, dy, dz, satOverlap)),
-      });
+      if (!hit) continue;
     }
+
+    collidingIds.add(a.id);
+    collidingIds.add(b.id);
+    pairs.push({
+      aId: a.id,
+      bId: b.id,
+      aName: a.name,
+      bName: b.name,
+      overlapMm: Math.round(Math.min(dx, dy, dz, satOverlap)),
+    });
   }
 
   return { collidingIds, pairs };

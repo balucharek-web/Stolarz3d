@@ -87,6 +87,10 @@ import {
   saveOffcuts,
 } from '../engine/storage';
 import { exportProjectTo3D, type Export3DFormat } from '../engine/export3D';
+import {
+  downloadOrthographicViewsDxf2D,
+  downloadPartsDxf2D,
+} from '../engine/dxfExport';
 
 interface CutListModalProps {
   open: boolean;
@@ -530,14 +534,11 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   };
 
   const exportDxf = () => {
-    const dxf = generateProjectDxf(project.parts, project.fasteners);
-    const blob = new Blob([dxf], { type: 'application/dxf;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${project.name.toLowerCase().replace(/\s+/g, '_')}_cnc.dxf`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadPartsDxf2D(project);
+  };
+
+  const exportOrthographicDxf = () => {
+    downloadOrthographicViewsDxf2D(project);
   };
 
   const handlePrintPdf = () => {
@@ -2646,10 +2647,19 @@ export const CutListModal: React.FC<CutListModalProps> = ({
               type="button"
               onClick={exportDxf}
               className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-sky-500/45 bg-sky-500/12 px-3 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 transition-colors whitespace-nowrap cursor-pointer"
-              title="Eksportuj wszystkie formatki, wycięcia i wiercenia w formacie AutoCAD DXF R12 (CNC)"
+              title="Eksportuj wielowarstwowy plik AutoCAD DXF 2D: obrysy, wycięcia, wiercenia CNC, wręby i wymiary (1:1 mm)"
             >
               <FileCode2 className="h-4 w-4" />
-              <span>Eksport DXF</span>
+              <span>DXF Formatki</span>
+            </button>
+            <button
+              type="button"
+              onClick={exportOrthographicDxf}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/12 px-3 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 transition-colors whitespace-nowrap cursor-pointer"
+              title="Eksportuj rzuty techniczne 2D (elewacja przód, bok i rzut z góry) w formacie AutoCAD DXF (1:1 mm)"
+            >
+              <FileCode2 className="h-4 w-4" />
+              <span>DXF Rzuty 2D</span>
             </button>
             <button
               type="button"

@@ -15,6 +15,7 @@ import {
   ImagePlus,
   Layers,
   LayoutPanelTop,
+  Link2,
   Lock,
   Minus,
   PenTool,
@@ -77,7 +78,15 @@ import {
   type ShelfDeflectionAudit,
   type TimberDeflectionAudit,
 } from '../engine/carpentry';
-import type { CarpentryJoineryKind, CarpentryJoineryOp } from '../types/furniture';
+import type {
+  CarpentryJoineryKind,
+  CarpentryJoineryOp,
+  PartConstraint,
+} from '../types/furniture';
+import {
+  buildInsetEdgeConstraints,
+  formatConstraintSummary,
+} from '../engine/constraints';
 
 type InspectorTab = 'dimensions' | 'material' | 'machining' | 'hardware';
 
@@ -182,6 +191,9 @@ interface InspectorDrawerProps {
   onStartRoofTrimPick?: () => void;
   onApplyCarpentryJoinery?: (mode: CarpentryJoineryActionMode) => void;
   onStartRegionSelect?: () => void;
+  constraints?: PartConstraint[];
+  onAddConstraints?: (items: PartConstraint[]) => void;
+  onDeleteConstraint?: (id: string) => void;
 }
 
 const THICKNESS_PRESETS = [6, 12, 16, 18, 22, 38];
@@ -323,6 +335,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onStartRoofTrimPick,
   onApplyCarpentryJoinery,
   onStartRegionSelect,
+  constraints = [],
+  onAddConstraints,
+  onDeleteConstraint,
 }) => {
   const textureFileRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>('dimensions');
@@ -334,6 +349,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     ClearanceGuide['direction'] | null
   >(null);
   const [clearanceDraft, setClearanceDraft] = useState<string>('');
+  const [mateAnchorId, setMateAnchorId] = useState<string>('');
 
   const [shelfCopies, setShelfCopies] = useState(3);
   const [shelfSpanMm, setShelfSpanMm] = useState(1100);
@@ -2667,6 +2683,157 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     )}
                   </div>
                 )}
+
+                {/* Parametric Geometric Constraints (Mates) */}
+                {onAddConstraints && onDeleteConstraint && allParts.length > 1 && (() => {
+                  const otherParts = allParts.filter((p) => p.id !== part.id);
+                  const resolvedAnchorId =
+                    mateAnchorId && otherParts.some((p) => p.id === mateAnchorId)
+                      ? mateAnchorId
+                      : (otherParts[0]?.id ?? '');
+                  const anchorPart = otherParts.find((p) => p.id === resolvedAnchorId) ?? null;
+                  const partNameMap = new Map(allParts.map((p) => [p.id, p.name]));
+                  const partConstraints = constraints.filter(
+                    (c) => c.targetPartId === part.id || c.anchorPartId === part.id
+                  );
+
+                  return (
+                    <div className="rounded-xl border border-white/[0.08] bg-zinc-900/70 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
+                          <Link2 className="h-3.5 w-3.5 text-amber-400" />
+                          <span>Więzy parametryczne (Mates)</span>
+                        </span>
+                        {partConstraints.length > 0 && (
+                          <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono-num font-semibold text-amber-300">
+                            {partConstraints.length}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <select
+                          aria-label="Element odniesienia dla więzu"
+                          value={resolvedAnchorId}
+                          onChange={(e) => setMateAnchorId(e.target.value)}
+                          className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-[11px] text-zinc-200 focus:border-amber-500 focus:outline-none"
+                        >
+                          {otherParts.map((op) => (
+                            <option key={op.id} value={op.id}>
+                              Względem: {op.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        {anchorPart && (
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAddConstraints([
+                                  {
+                                    id: `cstr_top_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                                    kind: 'rest_on_top',
+                                    targetPartId: part.id,
+                                    anchorPartId: anchorPart.id,
+                                    offsetMm: 0,
+                                    enabled: true,
+                                  },
+                                ])
+                              }
+                              className="min-h-[32px] rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/22 cursor-pointer"
+                              title="Ten element zawsze leży na górnej powierzchni wybranego elementu"
+                            >
+                              Na wierzchu
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAddConstraints(buildInsetEdgeConstraints(part, anchorPart))
+                              }
+                              className="min-h-[32px] rounded-lg border border-amber-500/35 bg-amber-500/12 px-2 text-[11px] font-medium text-amber-200 hover:bg-amber-500/22 cursor-pointer"
+                              title="Zachowaj obecne odsunięcie krawędzi X i Z nawet przy zmianie rozmiaru blatu / ramy"
+                            >
+                              Odstęp krawędzi
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAddConstraints([
+                                  {
+                                    id: `cstr_ax_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                                    kind: 'align_center',
+                                    targetPartId: part.id,
+                                    anchorPartId: anchorPart.id,
+                                    axis: 'x',
+                                    offsetMm: 0,
+                                    enabled: true,
+                                  },
+                                ])
+                              }
+                              className="min-h-[30px] rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 text-[11px] text-zinc-200 hover:bg-white/[0.1] cursor-pointer"
+                            >
+                              Wspólna oś X
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAddConstraints([
+                                  {
+                                    id: `cstr_az_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                                    kind: 'align_center',
+                                    targetPartId: part.id,
+                                    anchorPartId: anchorPart.id,
+                                    axis: 'z',
+                                    offsetMm: 0,
+                                    enabled: true,
+                                  },
+                                ])
+                              }
+                              className="min-h-[30px] rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 text-[11px] text-zinc-200 hover:bg-white/[0.1] cursor-pointer"
+                            >
+                              Wspólna oś Z
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {partConstraints.length > 0 && (
+                        <div className="space-y-1 pt-1 border-t border-white/[0.07]">
+                          {partConstraints.map((c) => {
+                            const isTarget = c.targetPartId === part.id;
+                            const desc = isTarget
+                              ? formatConstraintSummary(c, partNameMap)
+                              : `Steruje: ${partNameMap.get(c.targetPartId) ?? 'Element'}`;
+                            return (
+                              <div
+                                key={c.id}
+                                className="flex items-center justify-between gap-1.5 rounded-lg bg-zinc-950/90 px-2 py-1 text-[10px]"
+                              >
+                                <span
+                                  className={`truncate ${
+                                    isTarget ? 'text-zinc-200' : 'text-sky-300'
+                                  }`}
+                                  title={desc}
+                                >
+                                  {desc}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteConstraint(c.id)}
+                                  className="text-zinc-500 hover:text-red-400 p-0.5 cursor-pointer shrink-0"
+                                  aria-label="Usuń więz"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
