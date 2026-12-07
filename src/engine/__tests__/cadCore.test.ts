@@ -711,5 +711,82 @@ describe('8. Anti-Collision 2-Pass Magnetic Snapping (Groups & Thin Boards)', ()
     expect(detectPartCollisions([boardA, finalB]).pairs.length).toBe(0);
     expect(getPartWorldBox(finalB).minX).toBeCloseTo(9, 3);
   });
+
+  it('does not jerk thin 18 mm side-by-side boards out of Z alignment when snapping along X', () => {
+    const panelLeft = makePart({
+      id: 'panel_l',
+      width: 600,
+      height: 700,
+      depth: 18,
+      position: [300, 350, 9], // X=[0..600], Z=[0..18]
+    });
+    const panelRight = makePart({
+      id: 'panel_r',
+      width: 600,
+      height: 700,
+      depth: 18,
+      position: [905, 350, 9], // X=[605..1205] (5 mm gap), Z=[0..18] (already aligned!)
+    });
+
+    const snap = snapGroupBoxToNeighbors(
+      getPartWorldBox(panelRight),
+      new Set(['panel_r']),
+      [panelLeft, panelRight],
+      38,
+      { lockY: true }
+    );
+
+    expect(snap.snappedAxes.x).toBe(true);
+    expect(snap.deltaMm[0]).toBeCloseTo(-5, 3);
+    // Z must stay at 0 delta (NOT teleported -18 mm!)
+    expect(snap.deltaMm[2]).toBeCloseTo(0, 3);
+    expect(snap.deltaMm[1]).toBe(0);
+  });
+
+  it('resolves exact 5 mm X overlap + 5 mm Z misalignment on 60x60 mm L-corner posts in Plan 2D (lockY)', () => {
+    const postLeft = makePart({
+      id: 'post_left',
+      width: 60,
+      height: 2200,
+      depth: 60,
+      position: [-30, 1100, 30], // X=[-60..0], Z=[0..60]
+    });
+    // Approaching corner post overlapping by 5 mm in X and shifted 5 mm up in Z (exact 10mm-grid trap!)
+    const postRight = makePart({
+      id: 'post_right',
+      width: 60,
+      height: 2200,
+      depth: 60,
+      position: [25, 1100, 25], // X=[-5..55], Z=[-5..55]
+    });
+
+    const snap = snapGroupBoxToNeighbors(
+      getPartWorldBox(postRight),
+      new Set(['post_right']),
+      [postLeft, postRight],
+      32,
+      { lockY: true }
+    );
+
+    expect(snap.snappedAxes.x).toBe(true);
+    expect(snap.snappedAxes.z).toBe(true);
+    expect(snap.deltaMm[0]).toBeCloseTo(5, 3); // pushes out of 5 mm overlap -> minX = 0
+    expect(snap.deltaMm[1]).toBe(0);
+    expect(snap.deltaMm[2]).toBeCloseTo(5, 3); // flushes Z=[0..60] exactly!
+    expect(snap.contactSeams.length).toBeGreaterThanOrEqual(1);
+    expect(snap.alignGuides.length).toBeGreaterThanOrEqual(1);
+
+    const placedRight: FurniturePart = {
+      ...postRight,
+      position: [
+        postRight.position[0] + snap.deltaMm[0],
+        postRight.position[1],
+        postRight.position[2] + snap.deltaMm[2],
+      ],
+    };
+    expect(detectPartCollisions([postLeft, placedRight]).pairs.length).toBe(0);
+    expect(getPartWorldBox(placedRight).minX).toBeCloseTo(0, 3);
+    expect(getPartWorldBox(placedRight).maxZ).toBeCloseTo(60, 3);
+  });
 });
 

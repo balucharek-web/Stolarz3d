@@ -488,10 +488,18 @@ export interface SnapContactSeam {
   maxB: number;
 }
 
+export interface SnapAlignGuide2D {
+  axis: 'x' | 'z';
+  coordMm: number;
+  fromMm: number;
+  toMm: number;
+}
+
 export interface GroupSnapResult {
   deltaMm: [number, number, number];
   snappedAxes: { x: boolean; y: boolean; z: boolean };
   contactSeams: SnapContactSeam[];
+  alignGuides: SnapAlignGuide2D[];
 }
 
 function boxesStrictlyOverlap3D(a: WorldBox, b: WorldBox, eps = 1.0): boolean {
@@ -514,6 +522,40 @@ function shiftWorldBox(b: WorldBox, dx: number, dy: number, dz: number): WorldBo
 }
 
 /**
+ * Validates whether a face-to-face snap candidate (`d`) along one axis is geometrically valid:
+ * - Separated boxes (approaching contact) are always valid within `thresholdMm`.
+ * - Slightly penetrating boxes are valid ONLY if the moving box is on the matching side of `ob`
+ *   and penetration does not exceed ~49% of the thinner member (prevents thin 18 mm side-by-side
+ *   boards from being jerked sideways out of flush alignment).
+ */
+function isValidFaceContactCandidate(
+  d: number,
+  side: 'positive' | 'negative',
+  movingMin: number,
+  movingMax: number,
+  obMin: number,
+  obMax: number,
+  thresholdMm: number
+): boolean {
+  if (Math.abs(d) > thresholdMm) return false;
+  const movingSize = Math.max(1, movingMax - movingMin);
+  const obSize = Math.max(1, obMax - obMin);
+  const maxPenetration = Math.min(thresholdMm, Math.min(movingSize, obSize) * 0.49 + 1.5);
+  const movingCenter = (movingMin + movingMax) * 0.5;
+  const obCenter = (obMin + obMax) * 0.5;
+
+  if (side === 'positive') {
+    // movingMin -> obMax (moving box sits on +side of ob)
+    if (d <= 0.001) return true; // separated or already touching
+    return movingCenter >= obCenter - 0.5 && d <= maxPenetration;
+  } else {
+    // movingMax -> obMin (moving box sits on -side of ob)
+    if (d >= -0.001) return true; // separated or already touching
+    return movingCenter <= obCenter + 0.5 && -d <= maxPenetration;
+  }
+}
+
+/**
  * 2-Pass Anti-Collision Magnetic Snap Solver for any moving world AABB (single part OR whole group/wall frame):
  *  - Pass 1 (Face-to-Face Flush Contact): Locks exact 0.0 mm touching faces (`ob.max ↔ my.min` / `ob.min ↔ my.max`)
  *    and floor (`Y = 0`) FIRST, preventing moving boards/walls from ever being pulled into interior collisions.
@@ -524,15 +566,19 @@ export function snapGroupBoxToNeighbors(
   movingBox: WorldBox,
   excludePartIds: Set<string>,
   allParts: FurniturePart[],
-  thresholdMm = 38
+  thresholdMm = 38,
+  options?: { lockY?: boolean }
 ): GroupSnapResult {
+  const lockY = Boolean(options?.lockY);
   // Collect neighbor target boxes: individual non-excluded parts PLUS combined AABBs of non-excluded groups
+  const partBoxes: WorldBox[] = [];
   const targetBoxes: WorldBox[] = [];
   const groupBoxes = new Map<string, WorldBox>();
 
   for (const other of allParts) {
-    if (excludePartIds.has(other.id)) continue;
+    if (excludePartIds.has(other.id) || other.hidden) continue;
     const ob = getPartWorldBox(other);
+    partBoxes.push(ob);
     targetBoxes.push(ob);
     if (other.groupId) {
       const gb = groupBoxes.get(other.groupId);
@@ -558,11 +604,11 @@ export function snapGroupBoxToNeighbors(
   let seamZ: SnapContactSeam | null = null;
 
   // Floor contact snap (Y = 0)
-  if (Math.abs(-movingBox.minY) <= thresholdMm) {
+  if (!lockY && Math.abs(-movingBox.minY) <= thresholdMm) {
     dy1 = -movingBox.minY;
   }
 
-  const faceProximity = 280; // mm tolerance on perpendicular axes for relevant face-to-face contact
+  const faceProximity = Math.max(thresholdMm + 12, 48);
 
   // PASS 1: Tier-1 Face-to-Face Flush Contact (0.0 mm gap, 0.0 mm collision)
   for (const ob of targetBoxes) {
@@ -574,12 +620,23 @@ export function snapGroupBoxToNeighbors(
       movingBox.maxZ >= ob.minZ - faceProximity && movingBox.minZ <= ob.maxZ + faceProximity;
 
     if (nearY && nearZ) {
-      const cands: Array<{ d: number; coord: number }> = [
-        { d: ob.maxX - movingBox.minX, coord: ob.maxX },
-        { d: ob.minX - movingBox.maxX, coord: ob.minX },
+      const cands: Array<{ d: number; coord: number; side: 'positive' | 'negative' }> = [
+        { d: ob.maxX - movingBox.minX, coord: ob.maxX, side: 'positive' },
+        { d: ob.minX - movingBox.maxX, coord: ob.minX, side: 'negative' },
       ];
       for (const c of cands) {
-        if (Math.abs(c.d) <= thresholdMm && (dx1 === null || Math.abs(c.d) < Math.abs(dx1))) {
+        if (
+          isValidFaceContactCandidate(
+            c.d,
+            c.side,
+            movingBox.minX,
+            movingBox.maxX,
+            ob.minX,
+            ob.maxX,
+            thresholdMm
+          ) &&
+          (dx1 === null || Math.abs(c.d) < Math.abs(dx1))
+        ) {
           dx1 = c.d;
           seamX = {
             axis: 'x',
@@ -593,13 +650,24 @@ export function snapGroupBoxToNeighbors(
       }
     }
 
-    if (nearX && nearZ) {
-      const cands: Array<{ d: number; coord: number }> = [
-        { d: ob.maxY - movingBox.minY, coord: ob.maxY },
-        { d: ob.minY - movingBox.maxY, coord: ob.minY },
+    if (!lockY && nearX && nearZ) {
+      const cands: Array<{ d: number; coord: number; side: 'positive' | 'negative' }> = [
+        { d: ob.maxY - movingBox.minY, coord: ob.maxY, side: 'positive' },
+        { d: ob.minY - movingBox.maxY, coord: ob.minY, side: 'negative' },
       ];
       for (const c of cands) {
-        if (Math.abs(c.d) <= thresholdMm && (dy1 === null || Math.abs(c.d) < Math.abs(dy1))) {
+        if (
+          isValidFaceContactCandidate(
+            c.d,
+            c.side,
+            movingBox.minY,
+            movingBox.maxY,
+            ob.minY,
+            ob.maxY,
+            thresholdMm
+          ) &&
+          (dy1 === null || Math.abs(c.d) < Math.abs(dy1))
+        ) {
           dy1 = c.d;
           seamY = {
             axis: 'y',
@@ -614,12 +682,23 @@ export function snapGroupBoxToNeighbors(
     }
 
     if (nearX && nearY) {
-      const cands: Array<{ d: number; coord: number }> = [
-        { d: ob.maxZ - movingBox.minZ, coord: ob.maxZ },
-        { d: ob.minZ - movingBox.maxZ, coord: ob.minZ },
+      const cands: Array<{ d: number; coord: number; side: 'positive' | 'negative' }> = [
+        { d: ob.maxZ - movingBox.minZ, coord: ob.maxZ, side: 'positive' },
+        { d: ob.minZ - movingBox.maxZ, coord: ob.minZ, side: 'negative' },
       ];
       for (const c of cands) {
-        if (Math.abs(c.d) <= thresholdMm && (dz1 === null || Math.abs(c.d) < Math.abs(dz1))) {
+        if (
+          isValidFaceContactCandidate(
+            c.d,
+            c.side,
+            movingBox.minZ,
+            movingBox.maxZ,
+            ob.minZ,
+            ob.maxZ,
+            thresholdMm
+          ) &&
+          (dz1 === null || Math.abs(c.d) < Math.abs(dz1))
+        ) {
           dz1 = c.d;
           seamZ = {
             axis: 'z',
@@ -636,14 +715,19 @@ export function snapGroupBoxToNeighbors(
 
   // Apply Pass 1 face-to-face snaps before evaluating Pass 2 flush corner/edge alignments
   const afterPass1 = shiftWorldBox(movingBox, dx1 ?? 0, dy1 ?? 0, dz1 ?? 0);
-  const edgeThreshold = Math.min(thresholdMm, 26);
+  const edgeThreshold = Math.min(thresholdMm, 28);
 
   let dx2: number | null = null;
   let dy2: number | null = null;
   let dz2: number | null = null;
+  let alignX: SnapAlignGuide2D | null = null;
+  let alignZ: SnapAlignGuide2D | null = null;
 
   const afterCx = (afterPass1.minX + afterPass1.maxX) * 0.5;
   const afterCz = (afterPass1.minZ + afterPass1.maxZ) * 0.5;
+
+  const collidesAnyPart = (box: WorldBox) =>
+    partBoxes.some((pb) => boxesStrictlyOverlap3D(box, pb, 1.0));
 
   // PASS 2: Tier-2 Flush Edge & Center Alignment (only when non-colliding!)
   for (const ob of targetBoxes) {
@@ -651,22 +735,28 @@ export function snapGroupBoxToNeighbors(
     const obCz = (ob.minZ + ob.maxZ) * 0.5;
 
     if (dx1 === null) {
-      const xAligns = [
-        ob.minX - afterPass1.minX,
-        ob.maxX - afterPass1.maxX,
-        obCx - afterCx,
+      const xAligns: Array<{ d: number; coord: number }> = [
+        { d: ob.minX - afterPass1.minX, coord: ob.minX },
+        { d: ob.maxX - afterPass1.maxX, coord: ob.maxX },
+        { d: obCx - afterCx, coord: obCx },
       ];
-      for (const d of xAligns) {
-        if (Math.abs(d) <= edgeThreshold && (dx2 === null || Math.abs(d) < Math.abs(dx2))) {
-          const testBox = shiftWorldBox(afterPass1, d, 0, 0);
-          if (!boxesStrictlyOverlap3D(testBox, ob, 1.0)) {
-            dx2 = d;
+      for (const a of xAligns) {
+        if (Math.abs(a.d) <= edgeThreshold && (dx2 === null || Math.abs(a.d) < Math.abs(dx2))) {
+          const testBox = shiftWorldBox(afterPass1, a.d, 0, 0);
+          if (!collidesAnyPart(testBox)) {
+            dx2 = a.d;
+            alignX = {
+              axis: 'x',
+              coordMm: a.coord,
+              fromMm: Math.min(testBox.minZ, ob.minZ),
+              toMm: Math.max(testBox.maxZ, ob.maxZ),
+            };
           }
         }
       }
     }
 
-    if (dy1 === null) {
+    if (!lockY && dy1 === null) {
       const nearXZ =
         afterPass1.maxX >= ob.minX - 600 &&
         afterPass1.minX <= ob.maxX + 600 &&
@@ -677,7 +767,7 @@ export function snapGroupBoxToNeighbors(
         for (const d of yAligns) {
           if (Math.abs(d) <= edgeThreshold && (dy2 === null || Math.abs(d) < Math.abs(dy2))) {
             const testBox = shiftWorldBox(afterPass1, dx2 ?? 0, d, 0);
-            if (!boxesStrictlyOverlap3D(testBox, ob, 1.0)) {
+            if (!collidesAnyPart(testBox)) {
               dy2 = d;
             }
           }
@@ -686,16 +776,22 @@ export function snapGroupBoxToNeighbors(
     }
 
     if (dz1 === null) {
-      const zAligns = [
-        ob.minZ - afterPass1.minZ,
-        ob.maxZ - afterPass1.maxZ,
-        obCz - afterCz,
+      const zAligns: Array<{ d: number; coord: number }> = [
+        { d: ob.minZ - afterPass1.minZ, coord: ob.minZ },
+        { d: ob.maxZ - afterPass1.maxZ, coord: ob.maxZ },
+        { d: obCz - afterCz, coord: obCz },
       ];
-      for (const d of zAligns) {
-        if (Math.abs(d) <= edgeThreshold && (dz2 === null || Math.abs(d) < Math.abs(dz2))) {
-          const testBox = shiftWorldBox(afterPass1, dx2 ?? 0, dy2 ?? 0, d);
-          if (!boxesStrictlyOverlap3D(testBox, ob, 1.0)) {
-            dz2 = d;
+      for (const a of zAligns) {
+        if (Math.abs(a.d) <= edgeThreshold && (dz2 === null || Math.abs(a.d) < Math.abs(dz2))) {
+          const testBox = shiftWorldBox(afterPass1, dx2 ?? 0, dy2 ?? 0, a.d);
+          if (!collidesAnyPart(testBox)) {
+            dz2 = a.d;
+            alignZ = {
+              axis: 'z',
+              coordMm: a.coord,
+              fromMm: Math.min(testBox.minX, ob.minX),
+              toMm: Math.max(testBox.maxX, ob.maxX),
+            };
           }
         }
       }
@@ -703,19 +799,36 @@ export function snapGroupBoxToNeighbors(
   }
 
   const finalDx = (dx1 ?? 0) + (dx2 ?? 0);
-  let finalDy = (dy1 ?? 0) + (dy2 ?? 0);
+  let finalDy = lockY ? 0 : (dy1 ?? 0) + (dy2 ?? 0);
   const finalDz = (dz1 ?? 0) + (dz2 ?? 0);
 
   // Never sink below floor
-  if (movingBox.minY + finalDy < 0) {
+  if (!lockY && movingBox.minY + finalDy < 0) {
     finalDy = -movingBox.minY;
     dy1 = finalDy;
   }
 
   const contactSeams: SnapContactSeam[] = [];
-  if (seamX) contactSeams.push(seamX);
+  if (seamX) {
+    // Recompute seam Z bounds after finalDz so visual seam tracks the aligned corner accurately
+    contactSeams.push({
+      ...seamX,
+      minB: seamX.minB + (dz2 ?? 0),
+      maxB: seamX.maxB + (dz2 ?? 0),
+    });
+  }
   if (seamY) contactSeams.push(seamY);
-  if (seamZ) contactSeams.push(seamZ);
+  if (seamZ) {
+    contactSeams.push({
+      ...seamZ,
+      minA: seamZ.minA + (dx2 ?? 0),
+      maxA: seamZ.maxA + (dx2 ?? 0),
+    });
+  }
+
+  const alignGuides: SnapAlignGuide2D[] = [];
+  if (alignX) alignGuides.push(alignX);
+  if (alignZ) alignGuides.push(alignZ);
 
   return {
     deltaMm: [
@@ -725,10 +838,11 @@ export function snapGroupBoxToNeighbors(
     ],
     snappedAxes: {
       x: dx1 !== null || dx2 !== null,
-      y: dy1 !== null || dy2 !== null,
+      y: !lockY && (dy1 !== null || dy2 !== null),
       z: dz1 !== null || dz2 !== null,
     },
     contactSeams,
+    alignGuides,
   };
 }
 

@@ -7354,6 +7354,8 @@ export default function App() {
               selectedPartId={selectedPartId}
               selectedPartIds={selectedPartIds}
               snapMm={snapMm}
+              magneticSnap={magneticSnap}
+              showDimensions={showDimensions}
               onSelectPart={handleSelectPart}
               onMoveParts2D={handleBatchTransformParts}
               onSwitchTo3D={() => setViewMode('3d')}

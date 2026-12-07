@@ -12,7 +12,14 @@ import {
   getMaterialMeta,
   RoomConfig,
 } from '../types/furniture';
-import { getPartWorldBox } from '../engine/carpentry';
+import {
+  detectPartCollisions,
+  getPartWorldBox,
+  snapGroupBoxToNeighbors,
+  type SnapAlignGuide2D,
+  type SnapContactSeam,
+  type WorldBox,
+} from '../engine/carpentry';
 
 interface Plan2DOverlayProps {
   projectName: string;
@@ -21,6 +28,8 @@ interface Plan2DOverlayProps {
   selectedPartId: string | null;
   selectedPartIds: string[];
   snapMm: number;
+  magneticSnap?: boolean;
+  showDimensions?: boolean;
   onSelectPart: (id: string | null, additive?: boolean) => void;
   onMoveParts2D: (
     updates: Array<{ id: string; position: [number, number, number]; rotation: [number, number, number] }>
@@ -54,6 +63,8 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
   selectedPartId,
   selectedPartIds,
   snapMm,
+  magneticSnap = true,
+  showDimensions = true,
   onSelectPart,
   onMoveParts2D,
   onSwitchTo3D,
@@ -75,12 +86,37 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
         startWorldX: number;
         startWorldZ: number;
         movingParts: FurniturePart[];
+        excludeIds: Set<string>;
+        startWorldBox: WorldBox;
         currentDx: number;
         currentDz: number;
+        contactSeams: SnapContactSeam[];
+        alignGuides: SnapAlignGuide2D[];
       }
   >(null);
 
   const visibleParts = useMemo(() => parts.filter((p) => !p.hidden), [parts]);
+
+  // Live 3D collision check (also accounts for in-progress 2D drag so user sees red warning immediately)
+  const collidingIdSet = useMemo(() => {
+    const testParts =
+      dragState?.mode === 'move' &&
+      (Math.abs(dragState.currentDx) > 0.01 || Math.abs(dragState.currentDz) > 0.01)
+        ? visibleParts.map((p) =>
+            dragState.excludeIds.has(p.id)
+              ? {
+                  ...p,
+                  position: [
+                    p.position[0] + dragState.currentDx,
+                    p.position[1],
+                    p.position[2] + dragState.currentDz,
+                  ] as [number, number, number],
+                }
+              : p
+          )
+        : visibleParts;
+    return detectPartCollisions(testParts).collidingIds;
+  }, [visibleParts, dragState]);
 
   // Compute exact 2D top-down world bounding footprints (X, Z)
   const footprints = useMemo<TopFootprint[]>(() => {
@@ -374,14 +410,37 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
 
     if (movingParts.length === 0) return;
 
+    // Capture exact combined 3D WorldBox of the moving selection/group for 2-pass magnetic snapping
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const excludeIds = new Set<string>();
+    for (const mp of movingParts) {
+      excludeIds.add(mp.id);
+      const b = getPartWorldBox(mp);
+      if (b.minX < minX) minX = b.minX;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxY > maxY) maxY = b.maxY;
+      if (b.minZ < minZ) minZ = b.minZ;
+      if (b.maxZ > maxZ) maxZ = b.maxZ;
+    }
+
     const world = clientToWorldMm(e.clientX, e.clientY);
     setDragState({
       mode: 'move',
       startWorldX: world.x,
       startWorldZ: world.z,
       movingParts,
+      excludeIds,
+      startWorldBox: { minX, maxX, minY, maxY, minZ, maxZ },
       currentDx: 0,
       currentDz: 0,
+      contactSeams: [],
+      alignGuides: [],
     });
     svgRef.current?.setPointerCapture(e.pointerId);
   };
@@ -401,10 +460,124 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
       const rawDx = world.x - dragState.startWorldX;
       const rawDz = world.z - dragState.startWorldZ;
       const step = e.shiftKey ? 1 : Math.max(1, snapMm);
+
+      // Run 2-pass anti-collision magnetic snapping FIRST (unless Alt held or Magnes disabled)
+      const useMagnet = magneticSnap && !e.altKey;
+      let finalDx = roundSnap(rawDx, step);
+      let finalDz = roundSnap(rawDz, step);
+      let contactSeams: SnapContactSeam[] = [];
+      let alignGuides: SnapAlignGuide2D[] = [];
+
+      if (useMagnet) {
+        // Zoom-adaptive magnetic capture radius (feels crisp both zoomed out on whole house and zoomed in on 50 mm posts)
+        const snapThresholdMm = Math.max(18, Math.min(55, Math.round(24 * mmPerUnit)));
+        const candidateBox: WorldBox = {
+          minX: dragState.startWorldBox.minX + rawDx,
+          maxX: dragState.startWorldBox.maxX + rawDx,
+          minY: dragState.startWorldBox.minY,
+          maxY: dragState.startWorldBox.maxY,
+          minZ: dragState.startWorldBox.minZ + rawDz,
+          maxZ: dragState.startWorldBox.maxZ + rawDz,
+        };
+
+        const mag = snapGroupBoxToNeighbors(
+          candidateBox,
+          dragState.excludeIds,
+          visibleParts,
+          snapThresholdMm,
+          { lockY: true }
+        );
+
+        let snappedX = mag.snappedAxes.x;
+        let snappedZ = mag.snappedAxes.z;
+        let magDx = rawDx + mag.deltaMm[0];
+        let magDz = rawDz + mag.deltaMm[2];
+        contactSeams = [...mag.contactSeams];
+        alignGuides = [...mag.alignGuides];
+
+        // Also magnetically snap outer faces flush to room walls on unsnapped axes
+        if (room?.enabled) {
+          const rMinX = room.floorPoints?.length
+            ? Math.min(...room.floorPoints.map((p) => p.xMm))
+            : -room.widthMm / 2;
+          const rMaxX = room.floorPoints?.length
+            ? Math.max(...room.floorPoints.map((p) => p.xMm))
+            : room.widthMm / 2;
+          const rMinZ = room.floorPoints?.length
+            ? Math.min(...room.floorPoints.map((p) => p.zMm))
+            : room.backWallZMm;
+          const rMaxZ = room.floorPoints?.length
+            ? Math.max(...room.floorPoints.map((p) => p.zMm))
+            : room.backWallZMm + room.depthMm;
+
+          if (!snappedX) {
+            const dMin = rMinX - candidateBox.minX;
+            const dMax = rMaxX - candidateBox.maxX;
+            if (Math.abs(dMin) <= snapThresholdMm && Math.abs(dMin) <= Math.abs(dMax)) {
+              magDx = rawDx + dMin;
+              snappedX = true;
+              contactSeams.push({
+                axis: 'x',
+                coordMm: rMinX,
+                minA: candidateBox.minY,
+                maxA: candidateBox.maxY,
+                minB: dragState.startWorldBox.minZ + (snappedZ ? magDz : rawDz),
+                maxB: dragState.startWorldBox.maxZ + (snappedZ ? magDz : rawDz),
+              });
+            } else if (Math.abs(dMax) <= snapThresholdMm) {
+              magDx = rawDx + dMax;
+              snappedX = true;
+              contactSeams.push({
+                axis: 'x',
+                coordMm: rMaxX,
+                minA: candidateBox.minY,
+                maxA: candidateBox.maxY,
+                minB: dragState.startWorldBox.minZ + (snappedZ ? magDz : rawDz),
+                maxB: dragState.startWorldBox.maxZ + (snappedZ ? magDz : rawDz),
+              });
+            }
+          }
+
+          if (!snappedZ) {
+            const dMin = rMinZ - candidateBox.minZ;
+            const dMax = rMaxZ - candidateBox.maxZ;
+            if (Math.abs(dMin) <= snapThresholdMm && Math.abs(dMin) <= Math.abs(dMax)) {
+              magDz = rawDz + dMin;
+              snappedZ = true;
+              contactSeams.push({
+                axis: 'z',
+                coordMm: rMinZ,
+                minA: dragState.startWorldBox.minX + (snappedX ? magDx : rawDx),
+                maxA: dragState.startWorldBox.maxX + (snappedX ? magDx : rawDx),
+                minB: candidateBox.minY,
+                maxB: candidateBox.maxY,
+              });
+            } else if (Math.abs(dMax) <= snapThresholdMm) {
+              magDz = rawDz + dMax;
+              snappedZ = true;
+              contactSeams.push({
+                axis: 'z',
+                coordMm: rMaxZ,
+                minA: dragState.startWorldBox.minX + (snappedX ? magDx : rawDx),
+                maxA: dragState.startWorldBox.maxX + (snappedX ? magDx : rawDx),
+                minB: candidateBox.minY,
+                maxB: candidateBox.maxY,
+              });
+            }
+          }
+        }
+
+        // CRITICAL: Never override magnetically snapped axes with the coarse 10 mm grid step!
+        finalDx = snappedX ? Math.round(magDx * 10) / 10 : roundSnap(rawDx, step);
+        finalDz = snappedZ ? Math.round(magDz * 10) / 10 : roundSnap(rawDz, step);
+      }
+
       setDragState({
         ...dragState,
-        currentDx: roundSnap(rawDx, step),
-        currentDz: roundSnap(rawDz, step),
+        currentDx: finalDx,
+        currentDz: finalDz,
+        contactSeams,
+        alignGuides,
       });
     }
   };
@@ -413,15 +586,15 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
     if (!dragState) return;
     if (
       dragState.mode === 'move' &&
-      (Math.abs(dragState.currentDx) > 0 || Math.abs(dragState.currentDz) > 0)
+      (Math.abs(dragState.currentDx) > 0.01 || Math.abs(dragState.currentDz) > 0.01)
     ) {
       onMoveParts2D(
         dragState.movingParts.map((p) => ({
           id: p.id,
           position: [
-            Math.round(p.position[0] + dragState.currentDx),
+            Math.round((p.position[0] + dragState.currentDx) * 10) / 10,
             p.position[1],
-            Math.round(p.position[2] + dragState.currentDz),
+            Math.round((p.position[2] + dragState.currentDz) * 10) / 10,
           ],
           rotation: p.rotation,
         }))
@@ -432,8 +605,8 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
 
   const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
     e.preventDefault();
-    const factor = e.deltaY > 0 ? 0.9 : 1.12;
-    setZoom((z) => Math.max(0.35, Math.min(6, z * factor)));
+    const factor = e.deltaY > 0 ? 0.88 : 1.14;
+    setZoom((z) => Math.max(0.35, Math.min(20, z * factor)));
   };
 
   const handleExportSvg = () => {
@@ -548,14 +721,16 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
             ·
           </span>
           <span className="hidden md:inline text-xs text-slate-500">
-            Przeciągnij element, aby przesunąć w osi X/Z (skok {snapMm} mm)
+            {magneticSnap
+              ? 'Magnes na styk 0 mm (Shift = 1 mm · Alt = bez magnesu)'
+              : `Przeciągnij w osi X/Z (skok ${snapMm} mm)`}
           </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(6, z * 1.25))}
+            onClick={() => setZoom((z) => Math.min(20, z * 1.25))}
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
             title="Przybliż rzut 2D"
           >
@@ -696,13 +871,14 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
           {/* Furniture & Construction Part Footprints */}
           {footprints.map((fp) => {
             const isSel = selectedPartIds.includes(fp.id) || selectedPartId === fp.id;
+            const isColliding = collidingIdSet.has(fp.id);
             const isMoving = movingIdSet.has(fp.id);
             const tx = isMoving && dragState?.mode === 'move' ? dragState.currentDx : 0;
             const tz = isMoving && dragState?.mode === 'move' ? dragState.currentDz : 0;
             const x = fp.minX + tx;
             const z = fp.minZ + tz;
-            const w = Math.max(8, fp.maxX - fp.minX);
-            const d = Math.max(8, fp.maxZ - fp.minZ);
+            const w = Math.max(4, fp.maxX - fp.minX);
+            const d = Math.max(4, fp.maxZ - fp.minZ);
             return (
               <g
                 key={fp.id}
@@ -716,11 +892,11 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
                   y={z}
                   width={w}
                   height={d}
-                  fill={fp.materialHex}
-                  fillOpacity={isSel ? 0.92 : 0.72}
-                  stroke={isSel ? '#D97706' : '#334155'}
-                  strokeWidth={(isSel ? 3.2 : 1.4) * mmPerUnit}
-                  rx={Math.min(4, w * 0.08, d * 0.08)}
+                  fill={isColliding ? '#FCA5A5' : fp.materialHex}
+                  fillOpacity={isColliding ? 0.85 : isSel ? 0.92 : 0.72}
+                  stroke={isColliding ? '#DC2626' : isSel ? '#D97706' : '#334155'}
+                  strokeWidth={(isColliding ? 2.6 : isSel ? 2.6 : 1.2) * mmPerUnit}
+                  rx={Math.min(1.5 * mmPerUnit, w * 0.04, d * 0.04)}
                 />
                 {w > 90 * mmPerUnit && d > 55 * mmPerUnit && (
                   <text
@@ -740,8 +916,126 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
             );
           })}
 
+          {/* Live 2D Magnetic Alignment Guidelines (Pass 2 Flush Edges/Corners) */}
+          {dragState?.mode === 'move' &&
+            dragState.alignGuides.map((g, idx) =>
+              g.axis === 'x' ? (
+                <line
+                  key={`align_x_${idx}`}
+                  x1={g.coordMm}
+                  y1={g.fromMm - 40 * mmPerUnit}
+                  x2={g.coordMm}
+                  y2={g.toMm + 40 * mmPerUnit}
+                  stroke="#0284C7"
+                  strokeWidth={1.6 * mmPerUnit}
+                  strokeDasharray={`${6 * mmPerUnit} ${4 * mmPerUnit}`}
+                  style={{ pointerEvents: 'none' }}
+                />
+              ) : (
+                <line
+                  key={`align_z_${idx}`}
+                  x1={g.fromMm - 40 * mmPerUnit}
+                  y1={g.coordMm}
+                  x2={g.toMm + 40 * mmPerUnit}
+                  y2={g.coordMm}
+                  stroke="#0284C7"
+                  strokeWidth={1.6 * mmPerUnit}
+                  strokeDasharray={`${6 * mmPerUnit} ${4 * mmPerUnit}`}
+                  style={{ pointerEvents: 'none' }}
+                />
+              )
+            )}
+
+          {/* Live 2D Magnetic Flush Contact Seams (Pass 1: Exact 0 mm · STYK) */}
+          {dragState?.mode === 'move' &&
+            dragState.contactSeams.map((s, idx) => {
+              if (s.axis === 'x') {
+                const z1 = Math.min(s.minB, s.maxB);
+                const z2 = Math.max(s.minB, s.maxB);
+                const span = Math.max(30 * mmPerUnit, z2 - z1);
+                const midZ = (z1 + z2) * 0.5;
+                return (
+                  <g key={`seam_x_${idx}`} style={{ pointerEvents: 'none' }}>
+                    <line
+                      x1={s.coordMm}
+                      y1={midZ - span * 0.55}
+                      x2={s.coordMm}
+                      y2={midZ + span * 0.55}
+                      stroke="#059669"
+                      strokeWidth={3.2 * mmPerUnit}
+                      strokeLinecap="round"
+                    />
+                    <rect
+                      x={s.coordMm - 44 * mmPerUnit}
+                      y={midZ - 11 * mmPerUnit}
+                      width={88 * mmPerUnit}
+                      height={22 * mmPerUnit}
+                      rx={4 * mmPerUnit}
+                      fill="#ECFDF5"
+                      stroke="#059669"
+                      strokeWidth={1.4 * mmPerUnit}
+                    />
+                    <text
+                      x={s.coordMm}
+                      y={midZ}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={11 * mmPerUnit}
+                      fontWeight={700}
+                      fill="#065F46"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      0 mm · STYK
+                    </text>
+                  </g>
+                );
+              }
+              if (s.axis === 'z') {
+                const x1 = Math.min(s.minA, s.maxA);
+                const x2 = Math.max(s.minA, s.maxA);
+                const span = Math.max(30 * mmPerUnit, x2 - x1);
+                const midX = (x1 + x2) * 0.5;
+                return (
+                  <g key={`seam_z_${idx}`} style={{ pointerEvents: 'none' }}>
+                    <line
+                      x1={midX - span * 0.55}
+                      y1={s.coordMm}
+                      x2={midX + span * 0.55}
+                      y2={s.coordMm}
+                      stroke="#059669"
+                      strokeWidth={3.2 * mmPerUnit}
+                      strokeLinecap="round"
+                    />
+                    <rect
+                      x={midX - 44 * mmPerUnit}
+                      y={s.coordMm - 11 * mmPerUnit}
+                      width={88 * mmPerUnit}
+                      height={22 * mmPerUnit}
+                      rx={4 * mmPerUnit}
+                      fill="#ECFDF5"
+                      stroke="#059669"
+                      strokeWidth={1.4 * mmPerUnit}
+                    />
+                    <text
+                      x={midX}
+                      y={s.coordMm}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={11 * mmPerUnit}
+                      fontWeight={700}
+                      fill="#065F46"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      0 mm · STYK
+                    </text>
+                  </g>
+                );
+              }
+              return null;
+            })}
+
           {/* Architectural Chain Dimensions (Top X) */}
-          {bounds.hasAny && xChainSegments.length > 0 && (
+          {showDimensions && bounds.hasAny && xChainSegments.length > 0 && (
             <g style={{ pointerEvents: 'none' }}>
               {/* Overall width dimension */}
               <line
@@ -882,7 +1176,7 @@ export const Plan2DOverlay: React.FC<Plan2DOverlayProps> = ({
           )}
 
           {/* Live Distance Callouts from Selected Element to Walls & Neighbors */}
-          {liveDistanceGuides.map((g) => {
+          {showDimensions && liveDistanceGuides.map((g) => {
             const mx = (g.x1 + g.x2) / 2;
             const mz = (g.z1 + g.z2) / 2;
             return (
