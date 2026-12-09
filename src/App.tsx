@@ -132,6 +132,7 @@ import {
   mergeCountertopsForRow,
   mergePlinthsForRow,
   mirrorPartX,
+  resolveDuplicatedGroupIdMap,
   mirrorPartsGroup,
   punchCutoutFromRegion3D,
   syncApplianceCutoutsOnCountertops,
@@ -3215,7 +3216,13 @@ export default function App() {
           .filter((p): p is FurniturePart => Boolean(p));
         if (srcParts.length === 0) return prev;
 
-        // Detect if user is duplicating an entire parametric group (cabinet / timber / roof)
+        // Detect if user is duplicating whole group(s) (parametric OR regular custom/wall groups)
+        const parametricGroupIds = new Set<string>([
+          ...Object.keys(prev.cabinetConfigs ?? {}),
+          ...Object.keys(prev.timberConfigs ?? {}),
+          ...Object.keys(prev.roofConfigs ?? {}),
+        ]);
+
         const srcGroupId = srcParts[0]?.groupId;
         const allSameGroup =
           Boolean(srcGroupId) && srcParts.every((p) => p.groupId === srcGroupId);
@@ -3233,8 +3240,13 @@ export default function App() {
         const isWholeParametricGroup = Boolean(srcCabinetCfg || srcTimberCfg || srcRoofCfg);
 
         const suffix = Math.random().toString(36).slice(2, 5);
-        const newGroupId =
-          isWholeParametricGroup && srcGroupId ? `${srcGroupId} #${suffix}` : undefined;
+        const groupIdRemap = resolveDuplicatedGroupIdMap(
+          srcParts,
+          prev.parts,
+          parametricGroupIds,
+          suffix
+        );
+        const newGroupId = srcGroupId ? groupIdRemap.get(srcGroupId) : undefined;
         const oldHash = srcGroupId ? hashGroupId(srcGroupId) : '';
         const newHash = newGroupId ? hashGroupId(newGroupId) : '';
 
@@ -3245,8 +3257,9 @@ export default function App() {
 
         for (let i = 0; i < srcParts.length; i++) {
           const src = srcParts[i];
+          const remappedGroupId = src.groupId ? groupIdRemap.get(src.groupId) : undefined;
           let newId = `part_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`;
-          if (newGroupId && oldHash && newHash) {
+          if (isWholeParametricGroup && newGroupId && oldHash && newHash) {
             for (const prefix of ['p_', 't_', 'r_'] as const) {
               const oldPref = `${prefix}${oldHash}__`;
               if (src.id.startsWith(oldPref)) {
@@ -3257,29 +3270,20 @@ export default function App() {
           }
           idMap.set(src.id, newId);
 
-          const srcBelongsToParametric = Boolean(
-            src.groupId &&
-              (prev.cabinetConfigs?.[src.groupId] ||
-                prev.timberConfigs?.[src.groupId] ||
-                prev.roofConfigs?.[src.groupId])
-          );
-
           copies.push({
             ...structuredClone(src),
             id: newId,
-            groupId: newGroupId
-              ? newGroupId
-              : srcBelongsToParametric
-                ? undefined
-                : src.groupId,
-            name: isWholeParametricGroup ? src.name : `${src.name} (kopia)`,
+            // CRITICAL: Never reuse the original src.groupId — whole groups get a brand-new unique groupId,
+            // and single/partial copies become independent ungrouped elements!
+            groupId: remappedGroupId,
+            name: remappedGroupId ? src.name : `${src.name} (kopia)`,
             position: [src.position[0] + offsetX, src.position[1], src.position[2] + offsetZ],
           });
         }
 
-        // Duplicate internal fasteners when copying a whole parametric group
+        // Duplicate internal fasteners whenever duplicating whole groups or multi-part assemblies
         const copiedFasteners: Fastener[] = [];
-        if (isWholeParametricGroup) {
+        if (copies.length > 1 || isWholeParametricGroup) {
           for (let i = 0; i < prev.fasteners.length; i++) {
             const f = prev.fasteners[i];
             const mappedPartId = idMap.get(f.partId);
@@ -3335,9 +3339,11 @@ export default function App() {
             ? `Zduplikowano konstrukcję: ${srcTimberCfg.name}`
             : srcRoofCfg
               ? 'Zduplikowano dach parametryczny'
-              : copies.length > 1
-                ? `Zduplikowano ${copies.length} elementów`
-                : 'Zduplikowano element';
+              : isWholeGroup && newGroupId
+                ? `Zduplikowano grupę jako osobną kopię (${copies.length} elem.)`
+                : copies.length > 1
+                  ? `Zduplikowano ${copies.length} elementów`
+                  : 'Zduplikowano element';
 
         queueMicrotask(() => {
           setSelectedPartIds(newIds);

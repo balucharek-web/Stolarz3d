@@ -2403,6 +2403,7 @@ export function mirrorPartX(
   return {
     ...part,
     id: asDuplicate ? `part-${Date.now()}-${Math.floor(Math.random() * 10000)}` : part.id,
+    groupId: asDuplicate ? undefined : part.groupId,
     name: asDuplicate ? `${part.name} (lustro)` : part.name,
     position: [
       Math.round((2 * pivotX - part.position[0]) * 10) / 10,
@@ -2418,6 +2419,55 @@ export function mirrorPartX(
     edgeBanding: mirroredEdge,
     customPolygon: mirroredPoly,
   };
+}
+
+/**
+ * Computes fresh, non-colliding `groupId` assignments when duplicating parts or whole groups:
+ * - If an ENTIRE group is being duplicated (all members selected, or a parametric group),
+ *   assigns a brand-new unique `groupId` so the duplicate is its own independent group.
+ * - If only a single part or partial subset of a group is duplicated, omits it from the map
+ *   so callers assign `groupId: undefined` (never re-attaching copies to the original group!).
+ */
+export function resolveDuplicatedGroupIdMap(
+  srcParts: FurniturePart[],
+  allParts: FurniturePart[],
+  parametricGroupIds: Set<string>,
+  suffix: string
+): Map<string, string> {
+  const existingGroupIds = new Set<string>();
+  const totalByGroup = new Map<string, number>();
+  for (const p of allParts) {
+    if (!p.groupId) continue;
+    existingGroupIds.add(p.groupId);
+    totalByGroup.set(p.groupId, (totalByGroup.get(p.groupId) ?? 0) + 1);
+  }
+
+  const copiedByGroup = new Map<string, number>();
+  for (const p of srcParts) {
+    if (!p.groupId) continue;
+    copiedByGroup.set(p.groupId, (copiedByGroup.get(p.groupId) ?? 0) + 1);
+  }
+
+  const remap = new Map<string, string>();
+  copiedByGroup.forEach((copiedCount, gid) => {
+    const totalCount = totalByGroup.get(gid) ?? 0;
+    const isCompleteGroup = copiedCount > 0 && copiedCount === totalCount;
+    const shouldKeepAsNewGroup =
+      isCompleteGroup && (copiedCount >= 2 || parametricGroupIds.has(gid));
+    if (!shouldKeepAsNewGroup) return;
+
+    // Strip any previous trailing copy hash ` #xyz` to avoid `#abc #def #ghi` chains
+    const baseName = gid.replace(/\s+#[a-z0-9]{3,6}$/i, '');
+    let candidate = `${baseName} #${suffix}`;
+    let attempt = 2;
+    while (existingGroupIds.has(candidate) || Array.from(remap.values()).includes(candidate)) {
+      candidate = `${baseName} #${suffix}${attempt}`;
+      attempt++;
+    }
+    remap.set(gid, candidate);
+  });
+
+  return remap;
 }
 
 /**
@@ -8003,7 +8053,7 @@ export function mirrorPartsGroup(
       name: asDuplicate ? `${p.name} (lustro)` : p.name,
       position: pos,
       rotation: rot,
-      groupId: asDuplicate ? newGroupId ?? p.groupId : p.groupId,
+      groupId: asDuplicate ? newGroupId : p.groupId,
       handleSide: axis === 'x' ? flipSide(p.handleSide) : p.handleSide,
       hingeSide: axis === 'x' ? flipSide(p.hingeSide) : p.hingeSide,
       slidingDirection:

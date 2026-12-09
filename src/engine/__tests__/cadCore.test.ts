@@ -10,6 +10,8 @@ import {
   analyzeTimberMemberDeflection,
   detectPartCollisions,
   getPartWorldBox,
+  mirrorPartX,
+  resolveDuplicatedGroupIdMap,
   snapGroupBoxToNeighbors,
 } from '../carpentry';
 import {
@@ -787,6 +789,32 @@ describe('8. Anti-Collision 2-Pass Magnetic Snapping (Groups & Thin Boards)', ()
     expect(detectPartCollisions([postLeft, placedRight]).pairs.length).toBe(0);
     expect(getPartWorldBox(placedRight).minX).toBeCloseTo(0, 3);
     expect(getPartWorldBox(placedRight).maxZ).toBeCloseTo(60, 3);
+  });
+});
+
+describe('9. Independent Group & Part Duplication Isolation', () => {
+  it('assigns a brand-new groupId when duplicating a whole non-parametric wall group and detaches single-part copies', () => {
+    const stud1 = makePart({ id: 's1', groupId: 'Ściana 1', position: [0, 1100, 0] });
+    const stud2 = makePart({ id: 's2', groupId: 'Ściana 1', position: [600, 1100, 0] });
+    const plate = makePart({ id: 'p1', groupId: 'Ściana 1', position: [300, 50, 0] });
+    const all = [stud1, stud2, plate];
+
+    // Whole custom wall group duplicated -> MUST get a brand-new unique groupId (never 'Ściana 1')
+    const wholeMap = resolveDuplicatedGroupIdMap(all, all, new Set(), 'abc');
+    const newGid = wholeMap.get('Ściana 1');
+    expect(newGid).toBeDefined();
+    expect(newGid).not.toBe('Ściana 1');
+    expect(newGid).toBe('Ściana 1 #abc');
+
+    // Single stud duplicated out of the wall group -> MUST NOT keep 'Ściana 1' (returns undefined)
+    const singleMap = resolveDuplicatedGroupIdMap([stud1], all, new Set(), 'xyz');
+    expect(singleMap.get('Ściana 1')).toBeUndefined();
+
+    // Mirrored duplicate of a grouped stud -> MUST clear groupId
+    const mirroredCopy = mirrorPartX(stud1, 0, true);
+    expect(mirroredCopy.groupId).toBeUndefined();
+    const mirroredInPlace = mirrorPartX(stud1, 0, false);
+    expect(mirroredInPlace.groupId).toBe('Ściana 1');
   });
 });
 
