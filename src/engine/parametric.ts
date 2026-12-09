@@ -1078,8 +1078,8 @@ export function buildParametricCabinet(
     const ventGapMm = 50; // Mandatory 50 mm rear air chimney behind built-in oven
     const shelfDepth = Math.max(420, D - ventGapMm);
     const shelfZ = Math.round(offsetZmm + ventGapMm / 2);
-    const frontEdge2 = { thicknessMm: 2 as const, top: true };
-    const allEdge08Oven = { thicknessMm: 0.8 as const, top: true, bottom: true, left: true, right: true };
+    const frontEdge2 = { thicknessMm: 0.8 as const, top: true };
+    const allEdge08Oven = { thicknessMm: 2 as const, top: true, bottom: true, left: true, right: true };
 
     // Sides, Bottom, Top (top also recessed 35 mm at rear or full depth with vent clearance behind oven)
     parts.push(
@@ -1372,8 +1372,17 @@ export function buildParametricCabinet(
   if (cfg.preset === 'sink_cabinet') {
     const bodyBottomY = baseY + plinthH;
     const bodyCenterY = bodyBottomY + bodyH / 2;
-    const frontEdge2 = { thicknessMm: 2 as const, top: true };
-    const allEdge08Sink = { thicknessMm: 0.8 as const, top: true, bottom: true, left: true, right: true };
+    const sinkCorpusConstruction = cfg.corpusConstruction ?? 'bottom_through';
+    const sinkBottomThrough =
+      sinkCorpusConstruction === 'bottom_through' || sinkCorpusConstruction === 'decks_through';
+    const sinkSideH = sinkBottomThrough ? Math.max(120, bodyH - t) : bodyH;
+    const sinkSideCenterY = sinkBottomThrough ? bodyBottomY + t + sinkSideH / 2 : bodyCenterY;
+    const sinkBottomW = sinkBottomThrough ? W : innerW;
+    // Wet-zone moisture seal: ABS 0.8 mm on front, back, and bottom edges of sink cabinet corpus
+    const sinkSideEdge08 = { thicknessMm: 0.8 as const, top: true, bottom: true, left: true };
+    const sinkBottomEdge08 = { thicknessMm: 0.8 as const, top: true, bottom: true, left: true, right: true };
+    const frontEdge2 = { thicknessMm: 0.8 as const, top: true };
+    const allEdge08Sink = { thicknessMm: 2 as const, top: true, bottom: true, left: true, right: true };
 
     parts.push(
       {
@@ -1382,12 +1391,12 @@ export function buildParametricCabinet(
         kind: 'panel',
         materialId: cfg.corpusMaterialId,
         width: t,
-        height: bodyH,
+        height: sinkSideH,
         depth: D,
-        position: [offsetXmm - W / 2 + t / 2, bodyCenterY, offsetZmm],
+        position: [offsetXmm - W / 2 + t / 2, sinkSideCenterY, offsetZmm],
         rotation: [0, 0, 0],
         grainRotated: true,
-        edgeBanding: frontEdge2,
+        edgeBanding: sinkSideEdge08,
         groupId,
       },
       {
@@ -1396,12 +1405,12 @@ export function buildParametricCabinet(
         kind: 'panel',
         materialId: cfg.corpusMaterialId,
         width: t,
-        height: bodyH,
+        height: sinkSideH,
         depth: D,
-        position: [offsetXmm + W / 2 - t / 2, bodyCenterY, offsetZmm],
+        position: [offsetXmm + W / 2 - t / 2, sinkSideCenterY, offsetZmm],
         rotation: [0, 0, 0],
         grainRotated: true,
-        edgeBanding: frontEdge2,
+        edgeBanding: sinkSideEdge08,
         groupId,
       },
       {
@@ -1409,12 +1418,12 @@ export function buildParametricCabinet(
         name: `${cfg.name} — Wieniec dolny`,
         kind: 'panel',
         materialId: cfg.corpusMaterialId,
-        width: innerW,
+        width: sinkBottomW,
         height: t,
         depth: D,
         position: [offsetXmm, bodyBottomY + t / 2, offsetZmm],
         rotation: [0, 0, 0],
-        edgeBanding: frontEdge2,
+        edgeBanding: sinkBottomEdge08,
         groupId,
       },
       // Front vertical/horizontal narrow stretcher (keeps sink bowl clear!)
@@ -1487,7 +1496,15 @@ export function buildParametricCabinet(
       const isTandembox = sinkSlideType === 'tandembox_metabox';
       const isUndermount = sinkSlideType === 'undermount_blum';
       const boxThickness = isTandembox ? 14 : 16;
-      const boxSideMat = isTandembox ? 'steel_black' : 'birch_plywood';
+      const resolvedSinkWoodMat: MaterialId =
+        cfg.drawerBoxMaterial === 'birch_plywood_16'
+          ? 'birch_plywood'
+          : cfg.drawerBoxMaterial === 'corpus_16'
+            ? cfg.corpusMaterialId
+            : 'white_16_drawer';
+      const boxSideMat = isTandembox ? 'steel_black' : resolvedSinkWoodMat;
+      const drawerSideTopEdge08 = { thicknessMm: 0.8 as const, right: true };
+      const drawerBackTopEdge08 = { thicknessMm: 0.8 as const, top: true };
       const nominalSlideLen = Math.min(450, Math.max(300, Math.floor((D - 60) / 50) * 50));
       const boxDepth = isUndermount ? nominalSlideLen - 10 : nominalSlideLen;
       const boxOuterW = isTandembox
@@ -1534,6 +1551,8 @@ export function buildParametricCabinet(
           drawerSlideType: sinkSlideType,
           drawerNominalLengthMm: nominalSlideLen,
           hardwareTag: 'drawer_front',
+          grainMatchGroupId: cfg.continuousFrontGrain ? `${groupId}__front_col_1` : undefined,
+          grainMatchOrder: cfg.continuousFrontGrain ? i : undefined,
           groupId,
         });
 
@@ -1549,6 +1568,7 @@ export function buildParametricCabinet(
             depth: boxDepth,
             position: [offsetXmm - boxOuterW / 2 + boxThickness / 2, boxCy, boxCenterZ],
             rotation: [0, 0, 0],
+            edgeBanding: isTandembox ? undefined : drawerSideTopEdge08,
             drawerNominalLengthMm: nominalSlideLen,
             hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
             groupId,
@@ -1563,6 +1583,7 @@ export function buildParametricCabinet(
             depth: boxDepth,
             position: [offsetXmm + boxOuterW / 2 - boxThickness / 2, boxCy, boxCenterZ],
             rotation: [0, 0, 0],
+            edgeBanding: isTandembox ? undefined : drawerSideTopEdge08,
             drawerNominalLengthMm: nominalSlideLen,
             hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
             groupId,
@@ -1580,7 +1601,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_bk_l_${i + 1}`),
               name: `${cfg.name} — Szuflada U (tył lewy obok syfonu)`,
               kind: 'panel',
-              materialId: 'birch_plywood',
+              materialId: resolvedSinkWoodMat,
               width: wingW,
               height: boxH,
               depth: boxThickness,
@@ -1590,6 +1611,9 @@ export function buildParametricCabinet(
                 boxCenterZ - boxDepth / 2 + boxThickness / 2,
               ],
               rotation: [0, 0, 0],
+              edgeBanding: drawerBackTopEdge08,
+              drawerSlideType: sinkSlideType,
+              drawerNominalLengthMm: nominalSlideLen,
               hardwareTag: 'drawer_box',
               groupId,
             },
@@ -1597,7 +1621,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_bk_r_${i + 1}`),
               name: `${cfg.name} — Szuflada U (tył prawy obok syfonu)`,
               kind: 'panel',
-              materialId: 'birch_plywood',
+              materialId: resolvedSinkWoodMat,
               width: wingW,
               height: boxH,
               depth: boxThickness,
@@ -1607,6 +1631,9 @@ export function buildParametricCabinet(
                 boxCenterZ - boxDepth / 2 + boxThickness / 2,
               ],
               rotation: [0, 0, 0],
+              edgeBanding: drawerBackTopEdge08,
+              drawerSlideType: sinkSlideType,
+              drawerNominalLengthMm: nominalSlideLen,
               hardwareTag: 'drawer_box',
               groupId,
             },
@@ -1615,7 +1642,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_u_l_${i + 1}`),
               name: `${cfg.name} — Ścianka wycięcia U (lewa)`,
               kind: 'panel',
-              materialId: 'birch_plywood',
+              materialId: resolvedSinkWoodMat,
               width: boxThickness,
               height: boxH,
               depth: uCutD,
@@ -1625,6 +1652,7 @@ export function buildParametricCabinet(
                 boxCenterZ - boxDepth / 2 + uCutD / 2,
               ],
               rotation: [0, 0, 0],
+              edgeBanding: drawerSideTopEdge08,
               hardwareTag: 'drawer_box',
               groupId,
             },
@@ -1632,7 +1660,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_u_r_${i + 1}`),
               name: `${cfg.name} — Ścianka wycięcia U (prawa)`,
               kind: 'panel',
-              materialId: 'birch_plywood',
+              materialId: resolvedSinkWoodMat,
               width: boxThickness,
               height: boxH,
               depth: uCutD,
@@ -1642,6 +1670,7 @@ export function buildParametricCabinet(
                 boxCenterZ - boxDepth / 2 + uCutD / 2,
               ],
               rotation: [0, 0, 0],
+              edgeBanding: drawerSideTopEdge08,
               hardwareTag: 'drawer_box',
               groupId,
             },
@@ -1649,7 +1678,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_u_f_${i + 1}`),
               name: `${cfg.name} — Przegroda przednia syfonu U`,
               kind: 'panel',
-              materialId: 'birch_plywood',
+              materialId: resolvedSinkWoodMat,
               width: uCutW + boxThickness * 2,
               height: boxH,
               depth: boxThickness,
@@ -1659,6 +1688,7 @@ export function buildParametricCabinet(
                 boxCenterZ - boxDepth / 2 + uCutD + boxThickness / 2,
               ],
               rotation: [0, 0, 0],
+              edgeBanding: drawerBackTopEdge08,
               hardwareTag: 'drawer_box',
               groupId,
             },
@@ -1667,7 +1697,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_btm_${i + 1}`),
               name: `${cfg.name} — Dno szuflady z wycięciem U pod syfon`,
               kind: 'panel',
-              materialId: cfg.corpusMaterialId,
+              materialId: resolvedSinkWoodMat,
               width: boxInnerW,
               height: 16,
               depth: boxDepth - boxThickness,
@@ -1696,12 +1726,15 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_bk_${i + 1}`),
               name: `${cfg.name} — Szuflada ${i + 1} (tył)`,
               kind: 'panel',
-              materialId: 'birch_plywood',
+              materialId: resolvedSinkWoodMat,
               width: boxInnerW,
               height: boxH,
               depth: boxThickness,
               position: [offsetXmm, boxCy, boxCenterZ - boxDepth / 2 + boxThickness / 2],
               rotation: [0, 0, 0],
+              edgeBanding: drawerBackTopEdge08,
+              drawerSlideType: sinkSlideType,
+              drawerNominalLengthMm: nominalSlideLen,
               hardwareTag: 'drawer_box',
               groupId,
             },
@@ -1709,7 +1742,7 @@ export function buildParametricCabinet(
               id: uid(`sink_drw_btm_${i + 1}`),
               name: `${cfg.name} — Szuflada ${i + 1} (dno 16 mm pod kosze)`,
               kind: 'panel',
-              materialId: cfg.corpusMaterialId,
+              materialId: resolvedSinkWoodMat,
               width: boxInnerW,
               height: 16,
               depth: boxDepth - boxThickness,
@@ -1860,8 +1893,8 @@ export function buildParametricCabinet(
   if (cfg.preset === 'dishwasher_bay') {
     const bodyBottomY = baseY + plinthH;
     const bodyCenterY = bodyBottomY + bodyH / 2;
-    const allEdge08Dw = { thicknessMm: 0.8 as const, top: true, bottom: true, left: true, right: true };
-    const frontEdge2 = { thicknessMm: 2 as const, top: true };
+    const allEdge08Dw = { thicknessMm: 2 as const, top: true, bottom: true, left: true, right: true };
+    const frontEdge2 = { thicknessMm: 0.8 as const, top: true };
     const dwFrontW = W - gap;
     const dwFrontH = bodyH - gap;
     const doorZ = offsetZmm + D / 2 + t / 2 + 1;
@@ -1955,9 +1988,9 @@ export function buildParametricCabinet(
   if (cfg.preset === 'fridge_tower') {
     const bodyBottomY = baseY + plinthH;
     const bodyCenterY = bodyBottomY + bodyH / 2;
-    const frontEdge2mm = { thicknessMm: 2 as const, top: true };
+    const frontEdge2mm = { thicknessMm: 0.8 as const, top: true };
     const allEdge08 = {
-      thicknessMm: 0.8 as const,
+      thicknessMm: 2 as const,
       top: true,
       bottom: true,
       left: true,
@@ -2203,9 +2236,10 @@ export function buildParametricCabinet(
     ? { enabled: true, edge: 'front' as const, insetMm: 45, widthMm: 10, depthMm: 8 }
     : undefined;
 
-  const frontEdge2mm = { thicknessMm: 2 as const, top: true };
+  // Polish workshop ABS standard: corpus & shelves 0.8 mm front edge, doors & drawer fronts 2.0 mm on 4 sides
+  const frontEdge2mm = { thicknessMm: 0.8 as const, top: true };
   const allEdge08 = {
-    thicknessMm: 0.8 as const,
+    thicknessMm: 2 as const,
     top: true,
     bottom: true,
     left: true,
@@ -2218,22 +2252,49 @@ export function buildParametricCabinet(
   // Real recessed Gola L-profile channel under countertop on lower base cabinets
   const isWallMountedCab =
     cfg.preset === 'wall_cabinet' || cfg.preset === 'wall_corner_l' || baseY >= 900;
+  // Internal drawers behind hinged doors: tall_pantry (Space Tower) or any non-hybrid cabinet combining doors + drawers
+  const hasInternalDrawersBehindDoors =
+    effectiveDrawerCount > 0 &&
+    !isSliding &&
+    !isCorner &&
+    (cfg.doorMode === 'single_left' || cfg.doorMode === 'single_right' || cfg.doorMode === 'double') &&
+    (cfg.preset === 'tall_pantry' || !isHybridCabinet);
   const useGolaTopProfile =
     handleStyle === 'gola_j' &&
     !isSliding &&
     !isWallMountedCab &&
     !isHybridCabinet &&
+    !hasInternalDrawersBehindDoors &&
     cfg.frontType === 'overlay' &&
     bodyH <= 1050 &&
     (effectiveDrawerCount > 0 || cfg.doorMode !== 'none');
   const golaTopDropMm = useGolaTopProfile ? 30 : 0;
+
+  // Corpus joinery assembly: bottom_through (dno pod bokami — standard kuchenny na nóżkach), decks_through, or sides_through
+  const corpusConstruction =
+    cfg.corpusConstruction ??
+    (cfg.plinthStyle === 'kitchen_legs' ||
+    cfg.preset === 'base_kitchen' ||
+    cfg.preset === 'kitchen_island'
+      ? 'bottom_through'
+      : 'sides_through');
+  const isBottomThrough =
+    corpusConstruction === 'bottom_through' || corpusConstruction === 'decks_through';
+  const isTopThrough = corpusConstruction === 'decks_through' && (topType !== 'stretchers' || isSliding);
+  const sideBottomY = isBottomThrough ? bodyBottomY + t : bodyBottomY;
+  const sideTopY = isTopThrough ? bodyBottomY + bodyH - topDeckT : bodyBottomY + bodyH;
+  const sideH = Math.max(120, sideTopY - sideBottomY);
+  const sideCenterY = sideBottomY + sideH / 2;
+  const bottomDeckW = isBottomThrough ? W : innerW;
+  const topDeckW = isTopThrough ? W : innerW;
+
   const golaNotchCutouts = useGolaTopProfile
     ? [
         {
           id: uid('gola_notch'),
           shape: 'rect' as const,
           xMm: Math.round(D / 2 - 13),
-          yMm: Math.round(bodyH / 2 - 16),
+          yMm: Math.round(sideH / 2 - 16),
           widthMm: 26,
           heightMm: 32,
           openEdge: 'top' as const,
@@ -2242,16 +2303,16 @@ export function buildParametricCabinet(
       ]
     : undefined;
 
-  // 1. Left & Right side walls (full body height, with optional Gola L-profile top-front notch)
-  parts.push({
+  // 1. Left & Right side walls (respecting corpusConstruction, with optional Gola L/C notches)
+  const leftSidePart: FurniturePart = {
     id: uid('cab_side_l'),
     name: `${cfg.name} — Bok lewy`,
     kind: 'panel',
     materialId: cfg.corpusMaterialId,
     width: t,
-    height: bodyH,
+    height: sideH,
     depth: D,
-    position: [offsetXmm - W / 2 + t / 2, bodyCenterY, offsetZmm],
+    position: [offsetXmm - W / 2 + t / 2, sideCenterY, offsetZmm],
     rotation: [0, 0, 0],
     grainRotated: true,
     edgeBanding: frontEdge2mm,
@@ -2259,17 +2320,16 @@ export function buildParametricCabinet(
     cutouts: golaNotchCutouts ? golaNotchCutouts.map((c) => ({ ...c, id: uid('gola_notch_l') })) : undefined,
     system32ShelfHoles: Boolean(cfg.system32Holes),
     groupId,
-  });
-
-  parts.push({
+  };
+  const rightSidePart: FurniturePart = {
     id: uid('cab_side_r'),
     name: `${cfg.name} — Bok prawy`,
     kind: 'panel',
     materialId: cfg.corpusMaterialId,
     width: t,
-    height: bodyH,
+    height: sideH,
     depth: D,
-    position: [offsetXmm + W / 2 - t / 2, bodyCenterY, offsetZmm],
+    position: [offsetXmm + W / 2 - t / 2, sideCenterY, offsetZmm],
     rotation: [0, 0, 0],
     grainRotated: true,
     edgeBanding: frontEdge2mm,
@@ -2277,7 +2337,8 @@ export function buildParametricCabinet(
     cutouts: golaNotchCutouts ? golaNotchCutouts.map((c) => ({ ...c, id: uid('gola_notch_r') })) : undefined,
     system32ShelfHoles: Boolean(cfg.system32Holes),
     groupId,
-  });
+  };
+  parts.push(leftSidePart, rightSidePart);
 
   // Recessed aluminum Gola L-profile bar (catalog hardware — excluded from sheet/steel stock nesting)
   if (useGolaTopProfile) {
@@ -2302,12 +2363,14 @@ export function buildParametricCabinet(
     name: `${cfg.name} — Wieniec dolny`,
     kind: 'panel',
     materialId: cfg.corpusMaterialId,
-    width: innerW,
+    width: bottomDeckW,
     height: t,
     depth: D,
     position: [offsetXmm, bodyBottomY + t / 2, offsetZmm],
     rotation: [0, 0, 0],
-    edgeBanding: frontEdge2mm,
+    edgeBanding: isBottomThrough
+      ? { thicknessMm: 0.8, top: true, left: true, right: true }
+      : frontEdge2mm,
     dadoGroove: backGroove,
     ledGroove: bottomLedGroove,
     groupId,
@@ -2349,12 +2412,14 @@ export function buildParametricCabinet(
       name: `${cfg.name} — Wieniec górny`,
       kind: 'panel',
       materialId: cfg.corpusMaterialId,
-      width: innerW,
+      width: topDeckW,
       height: topDeckT,
       depth: D,
       position: [offsetXmm, bodyBottomY + bodyH - topDeckT / 2, offsetZmm],
       rotation: [0, 0, 0],
-      edgeBanding: frontEdge2mm,
+      edgeBanding: isTopThrough
+        ? { thicknessMm: 0.8, top: true, left: true, right: true }
+        : frontEdge2mm,
       dadoGroove: backGroove,
       groupId,
     });
@@ -2375,7 +2440,24 @@ export function buildParametricCabinet(
         ? dividersForBack + 1
         : 1;
 
+    const makeWallHangerCutout = (panelW: number, panelH: number, side: 'left' | 'right') => ({
+      id: uid(`hdf_hanger_${side}`),
+      shape: 'rect' as const,
+      xMm: Math.round((side === 'left' ? -1 : 1) * (panelW / 2 - 16)),
+      yMm: Math.round(panelH / 2 - 24),
+      widthMm: 32,
+      heightMm: 48,
+      openEdge: 'top' as const,
+      label: 'Wycięcie HDF pod zawieszkę Camar/Libra (32×48 mm)',
+    });
+
     if (splitBays === 1) {
+      const hangerCutouts = isWallMountedCab
+        ? [
+            makeWallHangerCutout(totalHdfW, totalHdfH, 'left'),
+            makeWallHangerCutout(totalHdfW, totalHdfH, 'right'),
+          ]
+        : undefined;
       parts.push({
         id: uid('cab_back'),
         name: isGrooved ? `${cfg.name} — Plecy HDF 3mm (w nut)` : `${cfg.name} — Plecy HDF 3mm`,
@@ -2386,6 +2468,7 @@ export function buildParametricCabinet(
         depth: 3,
         position: [offsetXmm, hdfCenterY, hdfZ],
         rotation: [0, 0, 0],
+        cutouts: hangerCutouts,
         groupId,
       });
     } else {
@@ -2394,6 +2477,13 @@ export function buildParametricCabinet(
       const startLeftX = offsetXmm - (segW * splitBays + (splitBays - 1) * hProfileGap) / 2;
       for (let b = 0; b < splitBays; b++) {
         const segCx = Math.round(startLeftX + b * (segW + hProfileGap) + segW / 2);
+        const segCutouts =
+          isWallMountedCab && (b === 0 || b === splitBays - 1)
+            ? [
+                ...(b === 0 ? [makeWallHangerCutout(segW, totalHdfH, 'left')] : []),
+                ...(b === splitBays - 1 ? [makeWallHangerCutout(segW, totalHdfH, 'right')] : []),
+              ]
+            : undefined;
         parts.push({
           id: uid(`cab_back_${b + 1}`),
           name: isGrooved
@@ -2406,8 +2496,26 @@ export function buildParametricCabinet(
           depth: 3,
           position: [segCx, hdfCenterY, hdfZ],
           rotation: [0, 0, 0],
+          cutouts: segCutouts,
           groupId,
         });
+        // Emit H-profile PVC/ALU connector strip between adjacent HDF back panels
+        if (b < splitBays - 1) {
+          const joinX = Math.round(startLeftX + (b + 1) * segW + b * hProfileGap + hProfileGap / 2);
+          parts.push({
+            id: uid(`cab_hdf_h_profile_${b + 1}`),
+            name: `${cfg.name} — Listwa łącząca H do pleców HDF`,
+            kind: 'profile',
+            materialId: 'hdf_white',
+            width: 14,
+            height: totalHdfH,
+            depth: 6,
+            position: [joinX, hdfCenterY, hdfZ],
+            rotation: [0, 0, 0],
+            hardwareTag: 'h_profile_hdf',
+            groupId,
+          });
+        }
       }
     }
   }
@@ -2790,10 +2898,42 @@ export function buildParametricCabinet(
         ? 26
         : 37.5 * 2; // Blum Tandembox inner steel carrier + rail space -> bottom = LW - 75 mm
     const boxThickness = isTandembox ? 14 : 16;
-    const boxSideMat = isTandembox ? 'steel_black' : 'birch_plywood';
-    const boxBackMat = isTandembox ? cfg.corpusMaterialId : 'birch_plywood';
-    const frontZ =
-      cfg.frontType === 'overlay'
+    const resolvedWoodDrawerMat: MaterialId =
+      cfg.drawerBoxMaterial === 'birch_plywood_16'
+        ? 'birch_plywood'
+        : cfg.drawerBoxMaterial === 'corpus_16'
+          ? cfg.corpusMaterialId
+          : 'white_16_drawer';
+    const boxSideMat = isTandembox ? 'steel_black' : resolvedWoodDrawerMat;
+    const boxBackMat = isTandembox ? cfg.corpusMaterialId : resolvedWoodDrawerMat;
+    const drawerSideTopEdge08 = { thicknessMm: 0.8 as const, right: true };
+    const drawerBackTopEdge08 = { thicknessMm: 0.8 as const, top: true };
+
+    // Middle Gola C-profile channel (30 mm gap + CNC side notches 26×56 mm) between stacked drawer rows
+    const useGolaMiddleProfile =
+      Boolean(cfg.golaMiddleProfile) &&
+      handleStyle === 'gola_j' &&
+      !isSliding &&
+      !isWallMountedCab &&
+      !hasInternalDrawersBehindDoors &&
+      cfg.frontType === 'overlay' &&
+      rowsPerCol >= 2;
+    const rowGapMm = useGolaMiddleProfile ? 30 : gap;
+
+    // Internal drawers behind hinged doors require 30 mm hinge-side spacer strip(s) to clear open 110° hinges
+    const hingeSpacerMm = 30;
+    const hingeSpacerLeft =
+      hasInternalDrawersBehindDoors && (cfg.doorMode === 'single_left' || cfg.doorMode === 'double')
+        ? hingeSpacerMm
+        : 0;
+    const hingeSpacerRight =
+      hasInternalDrawersBehindDoors && (cfg.doorMode === 'single_right' || cfg.doorMode === 'double')
+        ? hingeSpacerMm
+        : 0;
+
+    const frontZ = hasInternalDrawersBehindDoors
+      ? offsetZmm + D / 2 - t / 2 - 4
+      : cfg.frontType === 'overlay'
         ? offsetZmm + D / 2 + t / 2 + 1
         : offsetZmm + D / 2 - t / 2 - 1;
     // Drawer box front sits flush 1 mm behind the inner face of the drawer front
@@ -2812,16 +2952,18 @@ export function buildParametricCabinet(
       : Math.min(nominalSlideLengthMm, maxAvailDepth);
     const boxCenterZ = Math.round((frontInnerFaceZ - 1 - boxDepth / 2) * 10) / 10;
 
-    const drawerZoneExternalH = isHybridCabinet
-      ? cfg.frontType === 'overlay'
-        ? drawerInteriorZoneH + t + separatorT / 2 - gap
-        : drawerInteriorZoneH - gap
-      : cfg.frontType === 'overlay'
-        ? bodyH - golaTopDropMm - gap
-        : innerH - gap;
+    const drawerZoneExternalH = hasInternalDrawersBehindDoors
+      ? (isHybridCabinet ? drawerInteriorZoneH : innerH) - gap * 2
+      : isHybridCabinet
+        ? cfg.frontType === 'overlay'
+          ? drawerInteriorZoneH + t + separatorT / 2 - gap
+          : drawerInteriorZoneH - gap
+        : cfg.frontType === 'overlay'
+          ? bodyH - golaTopDropMm - gap
+          : innerH - gap;
     const totalDrawerFrontSpanH = Math.max(
-      80 * rowsPerCol,
-      Math.round(drawerZoneExternalH - (rowsPerCol - 1) * gap)
+      70 * rowsPerCol,
+      Math.round(drawerZoneExternalH - (rowsPerCol - 1) * rowGapMm)
     );
     const rowFrontHeights = computeDrawerRowHeights(
       totalDrawerFrontSpanH,
@@ -2834,20 +2976,65 @@ export function buildParametricCabinet(
         : bodyBottomY + bodyH - topDeckT - (useGolaTopProfile ? 14 : 0);
     const drawerZoneFloorY = bodyBottomY + t;
 
+    // Emit 30 mm hinge-side spacer strip(s) when internal drawers sit behind hinged doors
+    if (hingeSpacerLeft > 0 || hingeSpacerRight > 0) {
+      const spacerH = Math.max(120, Math.round(drawerZoneCeilingY - drawerZoneFloorY));
+      const spacerCy = Math.round(drawerZoneFloorY + spacerH / 2);
+      const spacerDepth = Math.min(interiorDepth, boxDepth + 20);
+      const spacerZ = Math.round(frontInnerFaceZ - spacerDepth / 2);
+      if (hingeSpacerLeft > 0) {
+        parts.push({
+          id: uid('cab_hinge_spacer_l'),
+          name: `${cfg.name} — Listwa dystansowa pod zawias 30 mm (L)`,
+          kind: 'panel',
+          materialId: cfg.corpusMaterialId,
+          width: hingeSpacerLeft,
+          height: spacerH,
+          depth: spacerDepth,
+          position: [offsetXmm - innerW / 2 + hingeSpacerLeft / 2, spacerCy, spacerZ],
+          rotation: [0, 0, 0],
+          grainRotated: true,
+          edgeBanding: frontEdge2mm,
+          groupId,
+        });
+      }
+      if (hingeSpacerRight > 0) {
+        parts.push({
+          id: uid('cab_hinge_spacer_r'),
+          name: `${cfg.name} — Listwa dystansowa pod zawias 30 mm (P)`,
+          kind: 'panel',
+          materialId: cfg.corpusMaterialId,
+          width: hingeSpacerRight,
+          height: spacerH,
+          depth: spacerDepth,
+          position: [offsetXmm + innerW / 2 - hingeSpacerRight / 2, spacerCy, spacerZ],
+          rotation: [0, 0, 0],
+          grainRotated: true,
+          edgeBanding: frontEdge2mm,
+          groupId,
+        });
+      }
+    }
+
     const undermountGroove = isUndermount
       ? { enabled: true, edge: 'bottom' as const, insetMm: 13, widthMm: 4, depthMm: 7 }
       : undefined;
 
     const overlayColWidths =
-      drawerCols > 1 && cfg.frontType === 'overlay'
+      drawerCols > 1 && cfg.frontType === 'overlay' && !hasInternalDrawersBehindDoors
         ? distributeIntegerSpan(W - drawerCols * gap, drawerCols)
         : null;
 
+    const emittedMidGolaRows = new Set<number>();
     let drawerIdx = 0;
     let colCursorX = offsetXmm - W / 2 + gap / 2;
     for (let col = 0; col < drawerCols; col++) {
-      const bayCenterX = drawerCols > 1 ? bayCentersX[col] : offsetXmm;
-      const bayClearW = drawerCols > 1 ? bayW : innerW;
+      const colSpacerLeft = col === 0 ? hingeSpacerLeft : 0;
+      const colSpacerRight = col === drawerCols - 1 ? hingeSpacerRight : 0;
+      const rawBayCenterX = drawerCols > 1 ? bayCentersX[col] : offsetXmm;
+      const rawBayClearW = drawerCols > 1 ? bayW : innerW;
+      const bayClearW = Math.max(140, rawBayClearW - colSpacerLeft - colSpacerRight);
+      const bayCenterX = Math.round((rawBayCenterX + (colSpacerLeft - colSpacerRight) / 2) * 10) / 10;
       const boxOuterW = isTandembox
         ? Math.max(100, bayClearW - 47) // Visual outer envelope of Tandembox metal walls
         : Math.max(100, bayClearW - slideClearanceTotal);
@@ -2856,30 +3043,66 @@ export function buildParametricCabinet(
         : Math.max(60, boxOuterW - 2 * boxThickness);
       const tandemBackW = Math.max(50, bayClearW - 87); // Real Blum Tandembox back width = LW - 87 mm
       // Consistent outer reveals (gap/2 on left & right outer edges, full gap between columns — exact integer distribution!)
-      const frontW =
-        overlayColWidths
+      const frontW = hasInternalDrawersBehindDoors
+        ? Math.max(120, bayClearW - 4)
+        : overlayColWidths
           ? overlayColWidths[col]
           : drawerCols > 1
             ? bayW - gap * 2
             : cfg.frontType === 'overlay'
               ? W - gap
               : innerW - gap * 2;
-      const frontCenterX = overlayColWidths
-        ? Math.round((colCursorX + frontW / 2) * 10) / 10
-        : bayCenterX;
+      const frontCenterX = hasInternalDrawersBehindDoors
+        ? bayCenterX
+        : overlayColWidths
+          ? Math.round((colCursorX + frontW / 2) * 10) / 10
+          : bayCenterX;
       colCursorX += frontW + gap;
 
-      let rowCursorY =
-        cfg.frontType === 'overlay'
+      let rowCursorY = hasInternalDrawersBehindDoors
+        ? drawerZoneFloorY + gap
+        : cfg.frontType === 'overlay'
           ? bodyBottomY + gap / 2
           : bodyBottomY + t + gap / 2;
       for (let i = 0; i < rowsPerCol; i++) {
         drawerIdx += 1;
         const rowH = rowFrontHeights[i];
         const frontBottomY = rowCursorY;
-        rowCursorY += rowH + gap;
+        rowCursorY += rowH + rowGapMm;
         const frontCenterY = Math.round((frontBottomY + rowH / 2) * 10) / 10;
         topDrawerFrontTopY = Math.max(topDrawerFrontTopY ?? 0, frontBottomY + rowH);
+
+        // Emit middle Gola C-profile bar + CNC side notches (26×56 mm) between stacked drawer rows
+        if (useGolaMiddleProfile && i < rowsPerCol - 1 && !emittedMidGolaRows.has(i)) {
+          emittedMidGolaRows.add(i);
+          const midGolaY = Math.round(frontBottomY + rowH + rowGapMm / 2);
+          parts.push({
+            id: uid(`cab_gola_mid_${i + 1}`),
+            name: `${cfg.name} — Profil aluminiowy Gola C (środkowy ${i + 1})`,
+            kind: 'profile',
+            materialId: 'steel_galv',
+            width: W,
+            height: 54,
+            depth: 26,
+            position: [offsetXmm, midGolaY, offsetZmm + D / 2 - 13],
+            rotation: [0, 0, 0],
+            hardwareTag: 'gola_profile',
+            groupId,
+          });
+          const notchY = Math.round(midGolaY - sideCenterY);
+          const makeGolaCNotch = (idTag: string) => ({
+            id: uid(idTag),
+            shape: 'rect' as const,
+            xMm: Math.round(D / 2 - 13),
+            yMm: notchY,
+            widthMm: 26,
+            heightMm: 56,
+            openEdge: 'right' as const,
+            label: `Podcięcie CNC pod profil Gola C (26×56 mm)`,
+          });
+          leftSidePart.cutouts = [...(leftSidePart.cutouts ?? []), makeGolaCNotch(`gola_c_notch_l_${i + 1}`)];
+          rightSidePart.cutouts = [...(rightSidePart.cutouts ?? []), makeGolaCNotch(`gola_c_notch_r_${i + 1}`)];
+        }
 
         // Per-row drawer box height adapts cleanly to asymmetric stacks (shallow cutlery vs deep pot drawer!)
         const rowNominalBoxH = isTandembox
@@ -2902,27 +3125,34 @@ export function buildParametricCabinet(
         // Drawer Front (uses exact per-row rowH — zero overlap or gap drift!)
         parts.push({
           id: uid(`cab_drw_f_${drawerIdx}`),
-          name: `${cfg.name} — Front szuflady ${drawerIdx}`,
+          name: hasInternalDrawersBehindDoors
+            ? `${cfg.name} — Front szuflady wewnętrznej ${drawerIdx}`
+            : `${cfg.name} — Front szuflady ${drawerIdx}`,
           kind: 'door',
-          materialId: cfg.frontMaterialId,
-          surfaceFinish: cfg.frontFinish,
+          materialId: hasInternalDrawersBehindDoors ? resolvedWoodDrawerMat : cfg.frontMaterialId,
+          surfaceFinish: hasInternalDrawersBehindDoors ? 'matte' : cfg.frontFinish,
           width: frontW,
-          height: rowH,
+          height: hasInternalDrawersBehindDoors ? Math.min(rowH, thisBoxH + 20) : rowH,
           depth: t,
           position: [frontCenterX, frontCenterY, frontZ],
           rotation: [0, 0, 0],
-          handleSide: 'top',
-          handleStyle,
-          handlePitchMm: resolvedHandlePitch,
+          handleSide: hasInternalDrawersBehindDoors ? 'none' : 'top',
+          handleStyle: hasInternalDrawersBehindDoors ? 'tip_on' : handleStyle,
+          handlePitchMm: hasInternalDrawersBehindDoors ? undefined : resolvedHandlePitch,
           handleOrientation: 'horizontal',
-          edgeBanding: allEdge08,
+          edgeBanding: hasInternalDrawersBehindDoors ? drawerBackTopEdge08 : allEdge08,
           drawerSlideType: cfg.slideType === 'none' ? 'ball_26mm' : cfg.slideType,
           drawerNominalLengthMm: nominalSlideLengthMm,
           hardwareTag: 'drawer_front',
+          grainMatchGroupId:
+            cfg.continuousFrontGrain && !hasInternalDrawersBehindDoors
+              ? `${groupId}__front_col_${col + 1}`
+              : undefined,
+          grainMatchOrder: cfg.continuousFrontGrain && !hasInternalDrawersBehindDoors ? i : undefined,
           groupId,
         });
 
-        // Drawer Box Left & Right sides (catalog metal walls tagged 'tandembox_side' so never cut from steel sheet, OR 16 mm birch plywood)
+        // Drawer Box Left & Right sides (catalog metal walls tagged 'tandembox_side', OR 16 mm white/corpus/birch wood with 0.8 mm top edgeband)
         parts.push({
           id: uid(`cab_drw_l_${drawerIdx}`),
           name: isTandembox
@@ -2939,6 +3169,7 @@ export function buildParametricCabinet(
             boxCenterZ,
           ],
           rotation: [0, 0, 0],
+          edgeBanding: isTandembox ? undefined : drawerSideTopEdge08,
           dadoGroove: undermountGroove,
           drawerNominalLengthMm: nominalSlideLengthMm,
           hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
@@ -2960,13 +3191,14 @@ export function buildParametricCabinet(
             boxCenterZ,
           ],
           rotation: [0, 0, 0],
+          edgeBanding: isTandembox ? undefined : drawerSideTopEdge08,
           dadoGroove: undermountGroove,
           drawerNominalLengthMm: nominalSlideLengthMm,
           hardwareTag: isTandembox ? 'tandembox_side' : 'drawer_box',
           groupId,
         });
 
-        // Drawer Back (real Blum Tandembox LW − 87 mm; Undermount includes rear hook notch label)
+        // Drawer Back (real Blum Tandembox LW − 87 mm; Undermount includes rear hook holes Ø6×10 + slide notch)
         const backH = isTandembox && rowH >= 200 ? Math.min(maxBoxTopY - minBoxBottomY, thisBoxH + 54) : thisBoxH;
         const backCenterY = Math.round(minBoxBottomY + backH / 2);
         parts.push({
@@ -2987,7 +3219,9 @@ export function buildParametricCabinet(
             Math.round(boxCenterZ - boxDepth / 2 + 8),
           ],
           rotation: [0, 0, 0],
+          edgeBanding: drawerBackTopEdge08,
           dadoGroove: undermountGroove,
+          drawerSlideType: cfg.slideType === 'none' ? 'ball_26mm' : cfg.slideType,
           drawerNominalLengthMm: nominalSlideLengthMm,
           hardwareTag: 'drawer_box',
           groupId,
@@ -2998,7 +3232,7 @@ export function buildParametricCabinet(
             id: uid(`cab_drw_fr_${drawerIdx}`),
             name: `${cfg.name} — Szuflada ${drawerIdx} (przód korpusu)`,
             kind: 'panel',
-            materialId: 'birch_plywood',
+            materialId: resolvedWoodDrawerMat,
             width: boxInnerW,
             height: thisBoxH,
             depth: boxThickness,
@@ -3008,6 +3242,7 @@ export function buildParametricCabinet(
               Math.round(boxCenterZ + boxDepth / 2 - boxThickness / 2),
             ],
             rotation: [0, 0, 0],
+            edgeBanding: drawerBackTopEdge08,
             dadoGroove: undermountGroove,
             drawerNominalLengthMm: nominalSlideLengthMm,
             hardwareTag: 'drawer_box',
@@ -3262,8 +3497,9 @@ export function buildParametricCabinet(
       hardwareTag: 'door_overlay',
       groupId,
     });
-  } else if (cfg.doorMode !== 'none' && (effectiveDrawerCount === 0 || isHybridCabinet)) {
-    // Standard hinged doors (either full height, or upper zone cleanly above top drawer front / separator deck)
+  } else if (cfg.doorMode !== 'none' && (effectiveDrawerCount === 0 || isHybridCabinet || hasInternalDrawersBehindDoors)) {
+    // Standard hinged doors (either full height covering internal drawers, or upper zone cleanly above external drawers)
+    const useUpperOnlyDoor = isHybridCabinet && !hasInternalDrawersBehindDoors;
     const hybridDoorBottomY =
       cfg.frontType === 'inset'
         ? upperZoneBottomY + gap
@@ -3274,12 +3510,12 @@ export function buildParametricCabinet(
       cfg.frontType === 'inset'
         ? bodyBottomY + bodyH - t - gap
         : bodyBottomY + bodyH - gap / 2;
-    const doorH = isHybridCabinet
+    const doorH = useUpperOnlyDoor
       ? Math.max(180, Math.round(hybridDoorTopY - hybridDoorBottomY))
       : cfg.frontType === 'overlay'
         ? Math.max(120, bodyH - golaTopDropMm - gap)
         : innerH - gap * 2;
-    const doorCenterY = isHybridCabinet
+    const doorCenterY = useUpperOnlyDoor
       ? Math.round(hybridDoorBottomY + doorH / 2)
       : Math.round(bodyCenterY - golaTopDropMm / 2);
     const doorZ =
@@ -3292,7 +3528,7 @@ export function buildParametricCabinet(
     const useTopEdgePull =
       (handleStyle === 'gola_j' || handleStyle === 'chamfer_45') &&
       bodyH <= 1050 &&
-      !isHybridCabinet;
+      !useUpperOnlyDoor;
 
     if (cfg.doorMode === 'single_left' || cfg.doorMode === 'single_right') {
       const doorW = cfg.frontType === 'overlay' ? W - gap : innerW - gap * 2;

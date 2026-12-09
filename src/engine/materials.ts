@@ -13,9 +13,12 @@ export type BoardEdgeMode = 'banded' | 'raw';
 const DEFAULT_PHOTO_URLS: Partial<Record<MaterialId, string>> = {
   osb3: texOsbUrl,
   oak_craft: texOakUrl,
+  oak_36_thick: texOakUrl,
+  countertop_4100_600: texOakUrl,
   walnut: texWalnutUrl,
   birch_plywood: texBirchUrl,
   concrete_top: texConcreteUrl,
+  countertop_4100_920: texConcreteUrl,
   steel_galv: texGalvUrl,
 };
 
@@ -180,6 +183,60 @@ const PHOTO_PROFILES: Partial<Record<MaterialId, PhotoPbrProfile>> = {
     aoIntensity: 0.28,
     anisotropy: 0.38,
     anisotropyRotation: 0.22,
+  },
+  oak_36_thick: {
+    highPassRadius: 4,
+    highPassWeight: 0.88,
+    normalStrength: 1.2,
+    normalScale: 0.22,
+    roughMin: 158,
+    roughMax: 220,
+    metalness: 0.0,
+    clearcoat: 0.0,
+    clearcoatRoughness: 0.55,
+    specularIntensity: 0.45,
+    envMapIntensity: 0.65,
+    tileScale: 1.0,
+    isSeamlessScan: true,
+    edgeStyle: 'melamine',
+    edgeRgb: [192, 146, 94],
+    aoIntensity: 0.48,
+  },
+  countertop_4100_600: {
+    highPassRadius: 4,
+    highPassWeight: 0.88,
+    normalStrength: 1.15,
+    normalScale: 0.2,
+    roughMin: 150,
+    roughMax: 212,
+    metalness: 0.0,
+    clearcoat: 0.04,
+    clearcoatRoughness: 0.48,
+    specularIntensity: 0.48,
+    envMapIntensity: 0.66,
+    tileScale: 0.9,
+    isSeamlessScan: true,
+    edgeStyle: 'melamine',
+    edgeRgb: [192, 146, 94],
+    aoIntensity: 0.45,
+  },
+  countertop_4100_920: {
+    highPassRadius: 5,
+    highPassWeight: 0.86,
+    normalStrength: 1.35,
+    normalScale: 0.26,
+    roughMin: 164,
+    roughMax: 236,
+    metalness: 0.0,
+    clearcoat: 0.0,
+    clearcoatRoughness: 0.58,
+    specularIntensity: 0.42,
+    envMapIntensity: 0.6,
+    tileScale: 1.15,
+    isSeamlessScan: true,
+    edgeStyle: 'melamine',
+    edgeRgb: [152, 155, 153],
+    aoIntensity: 0.52,
   },
 };
 
@@ -1154,8 +1211,10 @@ export function getMaterialSwatchDataUrl(
   if (cached) return cached;
 
   let canvas: HTMLCanvasElement;
-  if (id === 'white_matte') {
+  if (id === 'white_matte' || id === 'white_16_drawer') {
     canvas = generateArchitecturalMattePBR([244, 243, 239], 162, 10, 6, 1.5, 64).albedo;
+  } else if (id === 'mdf_raw_18') {
+    canvas = generateArchitecturalMattePBR([201, 174, 139], 196, 14, 10, 2.2, 64).albedo;
   } else if (id === 'anthracite_matte') {
     canvas = generateArchitecturalMattePBR([46, 50, 56], 168, 12, 8, 2, 64).albedo;
   } else if (id === 'hdf_white') {
@@ -1200,13 +1259,18 @@ export function getMaterialSwatchDataUrl(
 const FALLBACK_COLORS: Record<string, string> = {
   osb3: '#CEAA70',
   oak_craft: '#C19054',
+  oak_36_thick: '#B6834D',
   walnut: '#5A3B28',
   birch_plywood: '#E8D1AF',
   white_matte: '#F4F3EF',
+  white_16_drawer: '#F3F2EE',
+  mdf_raw_18: '#C9AE8B',
   anthracite_matte: '#2E3238',
   hdf_white: '#F1F0EB',
   hdf_black: '#282B30',
   concrete_top: '#9C9F9E',
+  countertop_4100_600: '#B6834D',
+  countertop_4100_920: '#9A9C9A',
   steel_black: '#22252A',
   steel_galv: '#AEB5BC',
   glass_clear: '#D4ECEE',
@@ -1696,7 +1760,7 @@ export class MaterialLibrary {
       } else {
         result = faceMat;
       }
-    } else if (id === 'white_matte') {
+    } else if (id === 'white_matte' || id === 'white_16_drawer') {
       // Egger W980 ST9 Smoothtouch Matt White (smooth micro-satin @ 8x tile = 0.6mm scale, zero 5mm static!)
       const faceMat = this.buildProceduralPbrMat(
         baseKey,
@@ -1733,6 +1797,23 @@ export class MaterialLibrary {
               }
             );
       result = [faceMat, edgeMat];
+    } else if (id === 'mdf_raw_18') {
+      // Raw sanded MDF 18 mm board ready for lacquer / CNC profiling
+      result = this.buildProceduralPbrMat(
+        baseKey,
+        generateArchitecturalMattePBR([201, 174, 139], 204, 14, 12, 2.0, 256),
+        {
+          normalStrength: 0.52,
+          normalScale: 0.09,
+          roughness: 1.0,
+          metalness: 0.0,
+          clearcoat: 0.0,
+          specularIntensity: 0.28,
+          envMapIntensity: 0.5,
+          tileScaleX: 6.0,
+          tileScaleY: 6.0,
+        }
+      );
     } else if (id === 'anthracite_matte') {
       // Egger U961 ST9 Graphite/Anthracite Matte
       const faceMat = this.buildProceduralPbrMat(

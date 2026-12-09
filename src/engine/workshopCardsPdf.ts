@@ -1,6 +1,7 @@
 import {
   FurniturePart,
   FurnitureProject,
+  getEdgeThicknessMm,
   getMaterialMeta,
 } from '../types/furniture';
 import {
@@ -108,23 +109,41 @@ function buildBoardCardSvg(map: BoardDrillingMap, spec?: CarpentryCutSpec): stri
     `<polygon points="${outerPts}" fill="#F8FAFC" stroke="#0F172A" stroke-width="${fmt(2.2 * u)}" stroke-linejoin="miter" />`,
   ];
 
-  // Edgebanding thick colored indicators (2 mm = amber, 0.8 mm = sky)
-  if (ebThick > 0) {
-    const ebColor = ebThick >= 2 ? '#D97706' : '#0284C7';
-    const ebW = fmt(4.2 * u);
-    const eb = map.part.edgeBanding;
-    if (eb?.top) {
-      svgParts.push(`<line x1="${fmt(sx(0))}" y1="${fmt(sy(B))}" x2="${fmt(sx(L))}" y2="${fmt(sy(B))}" stroke="${ebColor}" stroke-width="${ebW}" />`);
-    }
-    if (eb?.bottom) {
-      svgParts.push(`<line x1="${fmt(sx(0))}" y1="${fmt(sy(0))}" x2="${fmt(sx(L))}" y2="${fmt(sy(0))}" stroke="${ebColor}" stroke-width="${ebW}" />`);
-    }
-    if (eb?.left) {
-      svgParts.push(`<line x1="${fmt(sx(0))}" y1="${fmt(sy(0))}" x2="${fmt(sx(0))}" y2="${fmt(sy(B))}" stroke="${ebColor}" stroke-width="${ebW}" />`);
-    }
-    if (eb?.right) {
-      svgParts.push(`<line x1="${fmt(sx(L))}" y1="${fmt(sy(0))}" x2="${fmt(sx(L))}" y2="${fmt(sy(B))}" stroke="${ebColor}" stroke-width="${ebW}" />`);
-    }
+  // Edgebanding thick colored indicators mapped accurately to board physical face axes:
+  // - thinAxis === 'x' (vertical side wall): eb.top = FRONT edge (X = L right), eb.bottom = REAR (X = 0 left), eb.left = BOTTOM (Y = 0), eb.right = TOP (Y = B)
+  // - thinAxis === 'y' / 'z' (horizontal deck or front/back): eb.top = Y = B, eb.bottom = Y = 0, eb.left = X = 0, eb.right = X = L
+  const eb = map.part.edgeBanding;
+  const topT = getEdgeThicknessMm(eb, 'top');
+  const bottomT = getEdgeThicknessMm(eb, 'bottom');
+  const leftT = getEdgeThicknessMm(eb, 'left');
+  const rightT = getEdgeThicknessMm(eb, 'right');
+
+  const drawEbLine = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    thick: number,
+    edgeTag: string
+  ) => {
+    if (thick <= 0) return;
+    const color = thick >= 2 ? '#D97706' : '#0284C7';
+    const wStroke = fmt((thick >= 2 ? 4.8 : 3.4) * u);
+    svgParts.push(
+      `<line data-edge="${edgeTag}" data-eb="${thick}" x1="${fmt(sx(x1))}" y1="${fmt(sy(y1))}" x2="${fmt(sx(x2))}" y2="${fmt(sy(y2))}" stroke="${color}" stroke-width="${wStroke}" />`
+    );
+  };
+
+  if (map.thinAxis === 'x') {
+    drawEbLine(L, 0, L, B, topT, 'front');
+    drawEbLine(0, 0, 0, B, bottomT, 'rear');
+    drawEbLine(0, 0, L, 0, leftT, 'bottom');
+    drawEbLine(0, B, L, B, rightT, 'top');
+  } else {
+    drawEbLine(0, B, L, B, topT, 'top');
+    drawEbLine(0, 0, L, 0, bottomT, 'bottom');
+    drawEbLine(0, 0, 0, B, leftT, 'left');
+    drawEbLine(L, 0, L, B, rightT, 'right');
   }
 
   // Grain direction arrow
@@ -469,11 +488,17 @@ export function buildWorkshopPartCardsHtml(
       const spec = cutSpecs.get(part.id);
       const svg = buildBoardCardSvg(map, spec);
       const eb = part.edgeBanding;
-      const ebEdges = eb && eb.thicknessMm > 0
-        ? [eb.top ? 'Góra' : '', eb.bottom ? 'Dół' : '', eb.left ? 'Lewa' : '', eb.right ? 'Prawa' : '']
-            .filter(Boolean)
-            .join(', ') || 'Brak'
-        : 'Brak';
+      const ebSummary = spec?.edgeBandingLabel && spec.edgeBandingLabel !== 'Brak'
+        ? spec.edgeBandingLabel
+        : eb && eb.thicknessMm > 0
+          ? `${eb.thicknessMm} mm`
+          : 'Brak';
+      const nettoLabel = spec
+        ? `${spec.grainLenMm} × ${spec.crossWidMm} mm`
+        : `${fmt(map.faceWidthMm, 1)} × ${fmt(map.faceHeightMm, 1)} mm`;
+      const sawLabel = spec
+        ? `${spec.sawLenMm} × ${spec.sawWidMm} mm`
+        : `${fmt(map.faceWidthMm, 1)} × ${fmt(map.faceHeightMm, 1)} mm`;
 
       const holeRows = map.holes
         .slice(0, 18)
@@ -494,13 +519,13 @@ export function buildWorkshopPartCardsHtml(
           <div class="tb-main">
             <div class="tb-badge board">KARTA FORMATKI CNC ${partNo} / ${parts.length}</div>
             <h1>${esc(part.name)}</h1>
-            <div class="tb-sub">Projekt: <strong>${esc(project.name)}</strong>${part.groupId ? ` · Zespół: ${esc(part.groupId)}` : ''} · Tryb: ${preEdgeBandingMode ? 'Przed okleiną (nesting)' : 'Wymiar gotowy'} · Data: ${dateStr}</div>
+            <div class="tb-sub">Projekt: <strong>${esc(project.name)}</strong>${part.groupId ? ` · Zespół: ${esc(part.groupId)}` : ''} · Tryb CNC: ${preEdgeBandingMode ? 'Przed okleiną (nesting)' : 'Wymiar gotowy (netto)'} · Data: ${dateStr}</div>
           </div>
           <div class="tb-grid">
             <div><span>Materiał / Grubość</span><strong>${esc(meta.name)} (${map.thicknessMm} mm)</strong></div>
-            <div><span>Wymiar gotowy</span><strong class="mono">${fmt(map.faceWidthMm, 1)} × ${fmt(map.faceHeightMm, 1)} mm</strong></div>
-            <div><span>Wymiar piły (po odjęciu ABS)</span><strong class="mono">${spec ? `${spec.sawLenMm} × ${spec.sawWidMm} mm` : `${fmt(map.faceWidthMm, 1)} × ${fmt(map.faceHeightMm, 1)} mm`}</strong></div>
-            <div><span>Okleina ABS / Masa</span><strong>${eb && eb.thicknessMm > 0 ? `${eb.thicknessMm} mm (${ebEdges})` : 'Brak'} · ${weightKg.toFixed(1)} kg</strong></div>
+            <div><span>Wymiar gotowy (netto)</span><strong class="mono">${nettoLabel}</strong></div>
+            <div><span>Wymiar cięcia (piła)</span><strong class="mono">${sawLabel}</strong></div>
+            <div><span>Okleina ABS / Masa</span><strong>${esc(ebSummary)} · ${weightKg.toFixed(1)} kg</strong></div>
           </div>
         </header>
         <div class="drawing-box">${svg}</div>

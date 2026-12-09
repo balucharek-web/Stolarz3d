@@ -52,6 +52,7 @@ import {
   FitTargetMode,
   FitTargetScope,
   FurniturePart,
+  getEdgeThicknessMm,
   HandleSide,
   HandleStyle,
   MATERIAL_CATALOG,
@@ -503,7 +504,20 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(({
     : null;
 
   const eb = part.edgeBanding;
-  const ebThickness: EdgeBandingThickness = eb?.thicknessMm ?? 0;
+
+  const edgeSideThicknesses = {
+    top: getEdgeThicknessMm(eb, 'top'),
+    bottom: getEdgeThicknessMm(eb, 'bottom'),
+    left: getEdgeThicknessMm(eb, 'left'),
+    right: getEdgeThicknessMm(eb, 'right'),
+  };
+  const distinctActiveEbThicknesses = Array.from(
+    new Set(Object.values(edgeSideThicknesses).filter((v) => v > 0))
+  ).sort((a, b) => a - b);
+  const edgeSummaryBadge =
+    distinctActiveEbThicknesses.length === 0
+      ? 'Brak'
+      : distinctActiveEbThicknesses.map((v) => `${v}`).join(' / ') + ' mm';
 
   const setEdgeThickness = (thicknessMm: EdgeBandingThickness) => {
     if (thicknessMm === 0) {
@@ -511,25 +525,51 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(({
       return;
     }
     const prev = part.edgeBanding;
+    const anyPrev = Boolean(prev?.top || prev?.bottom || prev?.left || prev?.right);
     onUpdatePart(part.id, {
       edgeBanding: {
         thicknessMm,
-        top: prev?.top ?? true,
-        bottom: prev?.bottom ?? false,
-        left: prev?.left ?? false,
-        right: prev?.right ?? false,
+        top: anyPrev ? Boolean(prev?.top) : true,
+        bottom: anyPrev ? Boolean(prev?.bottom) : false,
+        left: anyPrev ? Boolean(prev?.left) : false,
+        right: anyPrev ? Boolean(prev?.right) : false,
+        topThicknessMm: undefined,
+        bottomThicknessMm: undefined,
+        leftThicknessMm: undefined,
+        rightThicknessMm: undefined,
       },
     });
   };
 
-  const toggleEdgeSide = (side: 'top' | 'bottom' | 'left' | 'right') => {
-    const cur = part.edgeBanding ?? { thicknessMm: 0.8 as EdgeBandingThickness };
-    const nextThickness = cur.thicknessMm === 0 ? (0.8 as EdgeBandingThickness) : cur.thicknessMm;
+  const setSingleEdgeThickness = (
+    side: 'top' | 'bottom' | 'left' | 'right',
+    th: EdgeBandingThickness
+  ) => {
+    const cur = part.edgeBanding;
+    const nextSides: Record<'top' | 'bottom' | 'left' | 'right', EdgeBandingThickness> = {
+      top: getEdgeThicknessMm(cur, 'top'),
+      bottom: getEdgeThicknessMm(cur, 'bottom'),
+      left: getEdgeThicknessMm(cur, 'left'),
+      right: getEdgeThicknessMm(cur, 'right'),
+    };
+    nextSides[side] = th;
+    const activeVals = Object.values(nextSides).filter((v) => v > 0);
+    if (activeVals.length === 0) {
+      onUpdatePart(part.id, { edgeBanding: undefined });
+      return;
+    }
+    const baseTh = Math.max(...activeVals) as EdgeBandingThickness;
     onUpdatePart(part.id, {
       edgeBanding: {
-        ...cur,
-        thicknessMm: nextThickness,
-        [side]: !cur[side],
+        thicknessMm: baseTh,
+        top: nextSides.top > 0,
+        bottom: nextSides.bottom > 0,
+        left: nextSides.left > 0,
+        right: nextSides.right > 0,
+        topThicknessMm: nextSides.top,
+        bottomThicknessMm: nextSides.bottom,
+        leftThicknessMm: nextSides.left,
+        rightThicknessMm: nextSides.right,
       },
     });
   };
@@ -3065,7 +3105,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(({
                 </div>
               </div>
 
-              {/* Collapsible Edge Banding (Okleina ABS/PCV) */}
+              {/* Collapsible Edge Banding (Okleina ABS/PCV — niezależna grubość na krawędź) */}
               <div className="space-y-2.5 border-t border-zinc-800/80 pt-3">
                 <button
                   type="button"
@@ -3075,8 +3115,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(({
                   <span className="text-xs font-semibold text-zinc-200">
                     Okleina krawędzi (ABS/PCV)
                   </span>
-                  <span className="flex items-center gap-1 text-[10px] text-zinc-400">
-                    {ebThickness > 0 ? `${ebThickness} mm` : 'Brak'}
+                  <span className="flex items-center gap-1 text-[10px] font-mono-num text-zinc-400">
+                    {edgeSummaryBadge}
                     {edgeExpanded ? (
                       <ChevronDown className="h-3.5 w-3.5" />
                     ) : (
@@ -3085,59 +3125,84 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(({
                   </span>
                 </button>
                 {edgeExpanded && (
-                <>
-                <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-1 border border-zinc-800">
-                  {(
-                    [
-                      { v: 0 as EdgeBandingThickness, label: 'Brak' },
-                      { v: 0.8 as EdgeBandingThickness, label: '0.8 mm' },
-                      { v: 2 as EdgeBandingThickness, label: '2 mm ABS' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.v}
-                      type="button"
-                      onClick={() => setEdgeThickness(opt.v)}
-                      className={`rounded-md py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                        ebThickness === opt.v
-                          ? 'bg-amber-500 text-zinc-950 font-semibold'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+                  <>
+                    <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-1 border border-zinc-800">
+                      {(
+                        [
+                          { v: 0 as EdgeBandingThickness, label: 'Brak' },
+                          { v: 0.8 as EdgeBandingThickness, label: 'Jednolita 0.8' },
+                          { v: 2 as EdgeBandingThickness, label: 'Jednolita 2 mm' },
+                        ] as const
+                      ).map((opt) => {
+                        const activeUniform =
+                          opt.v === 0
+                            ? distinctActiveEbThicknesses.length === 0
+                            : distinctActiveEbThicknesses.length === 1 &&
+                              distinctActiveEbThicknesses[0] === opt.v;
+                        return (
+                          <button
+                            key={opt.v}
+                            type="button"
+                            onClick={() => setEdgeThickness(opt.v)}
+                            className={`rounded-md py-1.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                              activeUniform
+                                ? 'bg-amber-500 text-zinc-950 font-semibold'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                {ebThickness > 0 && (
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {(
-                      [
-                        { side: 'top' as const, label: 'L1 Przód' },
-                        { side: 'bottom' as const, label: 'L2 Tył' },
-                        { side: 'left' as const, label: 'S1 Lewa' },
-                        { side: 'right' as const, label: 'S2 Prawa' },
-                      ] as const
-                    ).map(({ side, label }) => {
-                      const active = Boolean(eb?.[side]);
-                      return (
-                        <button
-                          key={side}
-                          type="button"
-                          onClick={() => toggleEdgeSide(side)}
-                          className={`rounded-lg border py-1.5 text-[10px] font-medium transition-colors cursor-pointer ${
-                            active
-                              ? 'border-amber-500 bg-amber-500/15 text-amber-300 font-semibold'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                </>
+                    <div className="space-y-1.5">
+                      {(
+                        [
+                          { side: 'top' as const, label: 'L1 Przód' },
+                          { side: 'bottom' as const, label: 'L2 Tył' },
+                          { side: 'left' as const, label: 'S1 Lewa' },
+                          { side: 'right' as const, label: 'S2 Prawa' },
+                        ] as const
+                      ).map(({ side, label }) => {
+                        const sideTh = edgeSideThicknesses[side];
+                        return (
+                          <div
+                            key={side}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-1"
+                          >
+                            <span className="text-[10px] font-medium text-zinc-300">{label}</span>
+                            <div className="grid grid-cols-3 gap-1">
+                              {(
+                                [
+                                  { v: 0 as EdgeBandingThickness, text: '—' },
+                                  { v: 0.8 as EdgeBandingThickness, text: '0.8' },
+                                  { v: 2 as EdgeBandingThickness, text: '2 mm' },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.v}
+                                  type="button"
+                                  onClick={() => setSingleEdgeThickness(side, opt.v)}
+                                  className={`min-w-[38px] rounded border py-0.5 px-1 text-[10px] font-mono-num transition-colors cursor-pointer ${
+                                    sideTh === opt.v
+                                      ? opt.v === 2
+                                        ? 'border-sky-400 bg-sky-500/20 text-sky-200 font-semibold'
+                                        : opt.v === 0.8
+                                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                                          : 'border-zinc-600 bg-zinc-800 text-zinc-200 font-semibold'
+                                      : 'border-zinc-800 bg-zinc-950 text-zinc-500 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {opt.text}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
               </div>
 

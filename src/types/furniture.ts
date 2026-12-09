@@ -16,7 +16,12 @@ export type BuiltInMaterialId =
   | 'larch_impregnated'
   | 'styrofoam_eps'
   | 'mineral_wool'
-  | 'roof_shingle';
+  | 'roof_shingle'
+  | 'mdf_raw_18'
+  | 'white_16_drawer'
+  | 'oak_36_thick'
+  | 'countertop_4100_600'
+  | 'countertop_4100_920';
 
 export type MaterialId = BuiltInMaterialId | (string & {});
 
@@ -179,6 +184,37 @@ export interface EdgeBandingConfig {
   bottom?: boolean;
   left?: boolean;
   right?: boolean;
+  /** Optional independent per-edge ABS thickness (overrides thicknessMm for that specific edge, e.g. 2 mm front + 0.8 mm rear) */
+  topThicknessMm?: EdgeBandingThickness;
+  bottomThicknessMm?: EdgeBandingThickness;
+  leftThicknessMm?: EdgeBandingThickness;
+  rightThicknessMm?: EdgeBandingThickness;
+}
+
+/** Resolves effective ABS edge-banding thickness (0, 0.8, or 2 mm) on a single edge, supporting per-edge overrides */
+export function getEdgeThicknessMm(
+  eb: EdgeBandingConfig | undefined,
+  edge: 'top' | 'bottom' | 'left' | 'right'
+): EdgeBandingThickness {
+  if (!eb) return 0;
+  const override =
+    edge === 'top'
+      ? eb.topThicknessMm
+      : edge === 'bottom'
+      ? eb.bottomThicknessMm
+      : edge === 'left'
+      ? eb.leftThicknessMm
+      : eb.rightThicknessMm;
+  if (override !== undefined) return override;
+  const enabled =
+    edge === 'top'
+      ? eb.top
+      : edge === 'bottom'
+      ? eb.bottom
+      : edge === 'left'
+      ? eb.left
+      : eb.right;
+  return enabled ? eb.thicknessMm : 0;
 }
 
 export type ArchCutoutStyle = 'semicircle' | 'segmental' | 'gothic' | 'elliptical';
@@ -426,7 +462,12 @@ export interface FurniturePart {
     | 'timber_connector'
     | 'post_anchor'
     | 'vent_grille'
-    | 'countertop_bolt';
+    | 'countertop_bolt'
+    | 'h_profile_hdf';
+  /** Shared ID linking drawer/door fronts that must be nested contiguously for continuous wood grain */
+  grainMatchGroupId?: string;
+  /** Ordering rank (0, 1, 2... from bottom to top or left to right) inside grainMatchGroupId */
+  grainMatchOrder?: number;
   /** Structural carpentry joinery notches (half-lap, mortise, tenon, dovetail) */
   joinery?: CarpentryJoineryOp[];
   /** Galvanized structural timber connector type (when hardwareTag === 'timber_connector') */
@@ -524,8 +565,24 @@ export interface QuoteSettings {
   plinthSealPerMPln?: number;
   /** Countertop tension bolt "śruba rzymska" M6/M8 (PLN/pc, 3 pcs per L-joint) */
   countertopBoltPricePln?: number;
+  /** Adjustable shelf support pin Ø5 mm (podpórka półki, PLN/pc) */
+  shelfPinPricePln?: number;
+  /** PVC/ALU H-profile connector strip for split 3 mm HDF backs (listwa łącząca H, PLN/mb) */
+  hdfHProfilePerMPln?: number;
+  /** Snap-on plinth mounting clip for kitchen legs (klips cokołowy, PLN/pc) */
+  plinthClipPricePln?: number;
+  /** Small 3.5×16 mm Euro/wood mounting screws for hinges, slides, hangers (wkręty drobne, PLN/pc) */
+  smallScrewPricePln?: number;
+  /** Workshop assembly & machining hours (robocizna warsztatowa) */
   laborHours: number;
+  /** Workshop hourly rate (PLN/h) */
   laborRatePln: number;
+  /** On-site client installation hours (montaż u klienta) */
+  installationHours?: number;
+  /** On-site installation hourly rate (PLN/h) */
+  installationRatePln?: number;
+  /** Delivery & transport fee (transport i wniesienie, PLN) */
+  transportCostPln?: number;
   marginPercent: number;
   vatPercent: 8 | 23;
   notes: string;
@@ -566,8 +623,15 @@ export const DEFAULT_QUOTE_SETTINGS: QuoteSettings = {
   ventGrillePricePln: 28,
   plinthSealPerMPln: 9,
   countertopBoltPricePln: 6.5,
+  shelfPinPricePln: 0.35,
+  hdfHProfilePerMPln: 8.5,
+  plinthClipPricePln: 2.2,
+  smallScrewPricePln: 0.12,
   laborHours: 8,
   laborRatePln: 110,
+  installationHours: 0,
+  installationRatePln: 140,
+  transportCostPln: 0,
   marginPercent: 20,
   vatPercent: 23,
   notes: 'Cena obejmuje materiał, rozkrój, okleinowanie ABS (+15% zapas), obróbki CNC, okucia oraz montaż próbny na warsztacie.',
@@ -832,6 +896,14 @@ export interface ParametricCabinetConfig {
   countertopMaterialId: MaterialId;
   autoFasteners: boolean;
   fastenerType: ScrewType;
+  /** Corpus joinery assembly style: sides through (boki zewnętrzne), bottom through (dno pod bokami — standard kuchenny na nóżkach), or both decks through (wieńce nakładane) */
+  corpusConstruction?: 'sides_through' | 'bottom_through' | 'decks_through';
+  /** Material used for wooden drawer boxes (16 mm white chipboard, corpus decor, or 16 mm birch plywood) */
+  drawerBoxMaterial?: 'white_16' | 'corpus_16' | 'birch_plywood_16';
+  /** Add middle Gola C-profile aluminum channel (30 mm gap + CNC side notches) between drawer rows when handleStyle === 'gola_j' */
+  golaMiddleProfile?: boolean;
+  /** Group drawer fronts for continuous wood-grain matching (ciągłość usłojenia) during 2D sheet nesting */
+  continuousFrontGrain?: boolean;
   /** Persistent Y-axis rotation in world degrees so rotated cabinets never snap back to 0° on rebuild */
   rotationYDeg?: number;
   /** Which horizontal edge stays fixed when widthMm changes ('left' | 'center' | 'right') */
@@ -1098,6 +1170,40 @@ export const MATERIAL_CATALOG: MaterialMeta[] = [
     swatchFallbackHex: '#2C2E33',
   },
   {
+    id: 'white_16_drawer',
+    name: 'Płyta Biała 16 mm (szuflady)',
+    shortName: 'Biała 16 mm',
+    category: 'Płyty meblowe',
+    defaultThicknessMm: 16,
+    sheetWidthMm: 2800,
+    sheetHeightMm: 2070,
+    pricePerM2Pln: 49,
+    swatchFallbackHex: '#F3F2EE',
+  },
+  {
+    id: 'mdf_raw_18',
+    name: 'MDF Surowy 18 mm (pod lakier)',
+    shortName: 'MDF 18 mm',
+    category: 'Płyty konstrukcyjne',
+    defaultThicknessMm: 18,
+    sheetWidthMm: 2800,
+    sheetHeightMm: 2070,
+    pricePerM2Pln: 52,
+    swatchFallbackHex: '#C9AE8B',
+  },
+  {
+    id: 'oak_36_thick',
+    name: 'Płyta Pogrubiana 36 mm Dąb',
+    shortName: 'Dąb 36 mm',
+    category: 'Płyty meblowe',
+    defaultThicknessMm: 36,
+    sheetWidthMm: 2800,
+    sheetHeightMm: 2070,
+    pricePerM2Pln: 152,
+    swatchFallbackHex: '#B6834D',
+    grainDirectional: true,
+  },
+  {
     id: 'concrete_top',
     name: 'Blat Beton Architektoniczny',
     shortName: 'Beton Blat',
@@ -1106,6 +1212,29 @@ export const MATERIAL_CATALOG: MaterialMeta[] = [
     sheetWidthMm: 3050,
     sheetHeightMm: 600,
     pricePerM2Pln: 210,
+    swatchFallbackHex: '#9A9C9A',
+  },
+  {
+    id: 'countertop_4100_600',
+    name: 'Blat Kuchenny 4100×600 Dąb (38 mm)',
+    shortName: 'Blat 4100×600',
+    category: 'Blaty',
+    defaultThicknessMm: 38,
+    sheetWidthMm: 4100,
+    sheetHeightMm: 600,
+    pricePerM2Pln: 185,
+    swatchFallbackHex: '#B6834D',
+    grainDirectional: true,
+  },
+  {
+    id: 'countertop_4100_920',
+    name: 'Blat Wyspowy 4100×920 Beton (38 mm)',
+    shortName: 'Blat 4100×920',
+    category: 'Blaty',
+    defaultThicknessMm: 38,
+    sheetWidthMm: 4100,
+    sheetHeightMm: 920,
+    pricePerM2Pln: 215,
     swatchFallbackHex: '#9A9C9A',
   },
   {
@@ -1234,6 +1363,8 @@ export const DEFAULT_MATERIAL_CATALOG: MaterialMeta[] = MATERIAL_CATALOG.map((m)
   grainDirectional:
     m.grainDirectional ??
     (m.id === 'oak_craft' ||
+      m.id === 'oak_36_thick' ||
+      m.id === 'countertop_4100_600' ||
       m.id === 'walnut' ||
       m.id === 'pine_timber' ||
       m.id === 'spruce_plank' ||

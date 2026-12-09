@@ -1085,7 +1085,56 @@ export const CabinetBuilderModal: React.FC<CabinetBuilderModalProps> = ({
                 </label>
               </div>
 
-              {/* Checkboxes: Countertop, Wardrobe Rod, System 32, Auto Fasteners */}
+              {/* Corpus Construction & Drawer Box Material */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="text-[11px] text-zinc-400">Konstrukcja korpusu (wieńce)</span>
+                  <select
+                    value={
+                      cfg.corpusConstruction ??
+                      (cfg.preset === 'base_kitchen' ||
+                      cfg.preset === 'sink_cabinet' ||
+                      cfg.preset === 'kitchen_island'
+                        ? 'bottom_through'
+                        : 'sides_through')
+                    }
+                    onChange={(e) =>
+                      patch({
+                        corpusConstruction: e.target.value as NonNullable<
+                          ParametricCabinetConfig['corpusConstruction']
+                        >,
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
+                  >
+                    <option value="bottom_through">Wieniec dolny nakładany (kuchnia na nóżkach)</option>
+                    <option value="sides_through">Boki przechodzące (szafy / wiszące)</option>
+                    <option value="decks_through">Wieńce dolny i górny nakładane</option>
+                  </select>
+                </label>
+                {cfg.drawerCount > 0 && cfg.slideType !== 'tandembox_metabox' && (
+                  <label className="block">
+                    <span className="text-[11px] text-zinc-400">Materiał skrzynek szuflad (16 mm)</span>
+                    <select
+                      value={cfg.drawerBoxMaterial ?? 'white_16'}
+                      onChange={(e) =>
+                        patch({
+                          drawerBoxMaterial: e.target.value as NonNullable<
+                            ParametricCabinetConfig['drawerBoxMaterial']
+                          >,
+                        })
+                      }
+                      className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
+                    >
+                      <option value="white_16">Biała szufladowa 16 mm</option>
+                      <option value="corpus_16">Płyta korpusu (16 mm)</option>
+                      <option value="birch_plywood_16">Sklejka brzozowa 16 mm</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+
+              {/* Checkboxes: Countertop, Wardrobe Rod, System 32, Gola C, Continuous Grain, Auto Fasteners */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-zinc-800/80 pt-3">
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="flex items-center gap-1.5 text-xs text-zinc-200 cursor-pointer">
@@ -1124,6 +1173,28 @@ export const CabinetBuilderModal: React.FC<CabinetBuilderModalProps> = ({
                     />
                     <span>Frez LED 10×8</span>
                   </label>
+                  {cfg.handleStyle === 'gola_j' && cfg.drawerCount >= 2 && (
+                    <label className="flex items-center gap-1.5 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(cfg.golaMiddleProfile)}
+                        onChange={(e) => patch({ golaMiddleProfile: e.target.checked })}
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      <span>Gola C środkowy</span>
+                    </label>
+                  )}
+                  {cfg.drawerCount >= 2 && (
+                    <label className="flex items-center gap-1.5 text-xs text-zinc-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(cfg.continuousFrontGrain)}
+                        onChange={(e) => patch({ continuousFrontGrain: e.target.checked })}
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      <span>Ciągły słój frontów</span>
+                    </label>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">

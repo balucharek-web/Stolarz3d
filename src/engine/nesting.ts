@@ -1,6 +1,8 @@
 import {
+  getEdgeThicknessMm,
   getMaterialMeta,
   normalizeMaterialId,
+  type EdgeBandingThickness,
   type FurniturePart,
   type MaterialId,
   type OffcutRemnant,
@@ -27,7 +29,7 @@ export interface CarpentryCutSpec {
   sawWidMm: number;
   /** True if material has directional wood grain (cannot freely rotate 90 deg on sheet) */
   grainLocked: boolean;
-  /** Human-readable edge banding summary e.g. "2 mm (L1, S1)" or "Brak" */
+  /** Human-readable edge banding summary e.g. "2 mm (L1, S1)" or "2 mm (L1), 0.8 mm (L2)" or "Brak" */
   edgeBandingLabel: string;
   /** Resolved edge-banding flags mapped directly to sawLenMm (L1/L2) and sawWidMm (W1/W2) */
   edgeFlags: {
@@ -36,6 +38,10 @@ export interface CarpentryCutSpec {
     W1: boolean;
     W2: boolean;
     thicknessMm: number;
+    L1ThicknessMm?: EdgeBandingThickness;
+    L2ThicknessMm?: EdgeBandingThickness;
+    W1ThicknessMm?: EdgeBandingThickness;
+    W2ThicknessMm?: EdgeBandingThickness;
   };
   /** Total linear meters of edge banding for this part */
   edgeBandingLinearM: number;
@@ -43,6 +49,17 @@ export interface CarpentryCutSpec {
   areaM2: number;
   /** True if custom 2D shape or sloped panel (needs bounding box on saw + angle cuts) */
   isIrregular: boolean;
+}
+
+export interface EdgeBandingOrderLine {
+  key: string;
+  materialId: MaterialId;
+  decorName: string;
+  thicknessMm: 0.8 | 2;
+  tapeWidthMm: 22 | 32 | 42;
+  netLinearM: number;
+  orderLinearM: number;
+  wastePct: number;
 }
 
 export interface NestedPlacement {
@@ -56,6 +73,7 @@ export interface NestedPlacement {
   rotated: boolean;
   oversized?: boolean;
   grainLocked: boolean;
+  grainMatchGroupId?: string;
 }
 
 export interface NestedSheet {
@@ -174,7 +192,8 @@ export function isCatalogHardwarePart(part: FurniturePart): boolean {
     part.hardwareTag === 'countertop_bolt' ||
     part.hardwareTag === 'tandembox_side' ||
     part.hardwareTag === 'gola_profile' ||
-    part.hardwareTag === 'wall_hanger'
+    part.hardwareTag === 'wall_hanger' ||
+    part.hardwareTag === 'h_profile_hdf'
   ) {
     return true;
   }
@@ -220,11 +239,13 @@ export function isLinearStockPart(part: FurniturePart): boolean {
 
 /**
  * Computes true carpentry cut specification preserving wood grain orientation
- * and deducting exact ABS edgebanding thickness (2.0 mm always; 0.8 mm only when preMilling08mm is true).
+ * and deducting exact ABS edgebanding thickness:
+ * - preMilling08mm === false (panel saw without 0.8 mm edgebander pre-milling): deduct full ABS (0.8 -> -0.8, 2.0 -> -2.0).
+ * - preMilling08mm === true (CNC edgebander with 0.8 mm pre-milling cutter): deduct max(0, ABS - 0.8) (0.8 -> 0, 2.0 -> -1.2).
  */
 export function getCarpentryCutSpec(
   part: FurniturePart,
-  preMilling08mm = true
+  preMilling08mm = false
 ): CarpentryCutSpec {
   const grainLocked = isMaterialGrainDirectional(part.materialId);
 
@@ -269,12 +290,8 @@ export function getCarpentryCutSpec(
   const grainLenMm = part.grainRotated ? faceSecondary : facePrimary;
   const crossWidMm = part.grainRotated ? facePrimary : faceSecondary;
 
-  // Edge banding calculations
-  // Note: L1/L2 always run along grainLenMm (sawLenMm), while W1/W2 (S1/S2) run along crossWidMm (sawWidMm).
-  // Exact workshop deduction: 2.0 mm ABS deducts 2.0 mm; 0.8 mm ABS deducts exact 0.8 mm when pre-milling is ON, or 0 mm when OFF.
+  // Edge banding calculations with independent per-edge ABS thickness (0 / 0.8 / 2 mm)
   const eb = part.edgeBanding;
-  const ebThickness = eb?.thicknessMm ?? 0;
-  const tags: string[] = [];
   let linearMm = 0;
   let deductGrainMm = 0;
   let deductCrossMm = 0;
@@ -295,38 +312,49 @@ export function getCarpentryCutSpec(
     (isHorizontalShelf && Boolean(part.grainRotated)) ||
     (isVerticalSide && !part.grainRotated);
 
-  const l1 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.left : eb.top));
-  const l2 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.right : eb.bottom));
-  const w1 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.top : eb.left));
-  const w2 = Boolean(eb && ebThickness > 0 && (swapEdgesForGrain ? eb.bottom : eb.right));
+  const l1Thick = getEdgeThicknessMm(eb, swapEdgesForGrain ? 'left' : 'top');
+  const l2Thick = getEdgeThicknessMm(eb, swapEdgesForGrain ? 'right' : 'bottom');
+  const w1Thick = getEdgeThicknessMm(eb, swapEdgesForGrain ? 'top' : 'left');
+  const w2Thick = getEdgeThicknessMm(eb, swapEdgesForGrain ? 'bottom' : 'right');
 
-  if (eb && ebThickness > 0) {
-    const deductPerEdge =
-      ebThickness >= 1.5
-        ? ebThickness
-        : ebThickness >= 0.5 && preMilling08mm
-          ? ebThickness
-          : 0;
-    if (l1) {
-      tags.push('L1');
-      linearMm += grainLenMm;
-      deductCrossMm += deductPerEdge;
-    }
-    if (l2) {
-      tags.push('L2');
-      linearMm += grainLenMm;
-      deductCrossMm += deductPerEdge;
-    }
-    if (w1) {
-      tags.push('S1');
-      linearMm += crossWidMm;
-      deductGrainMm += deductPerEdge;
-    }
-    if (w2) {
-      tags.push('S2');
-      linearMm += crossWidMm;
-      deductGrainMm += deductPerEdge;
-    }
+  const l1 = l1Thick > 0;
+  const l2 = l2Thick > 0;
+  const w1 = w1Thick > 0;
+  const w2 = w2Thick > 0;
+  const ebThickness = Math.max(l1Thick, l2Thick, w1Thick, w2Thick);
+
+  const deductForThickness = (tEdge: EdgeBandingThickness): number => {
+    if (tEdge <= 0) return 0;
+    return preMilling08mm ? Math.max(0, Math.round((tEdge - 0.8) * 10) / 10) : tEdge;
+  };
+
+  const tagsByThickness = new Map<number, string[]>();
+  const addTag = (tEdge: EdgeBandingThickness, tag: string) => {
+    if (tEdge <= 0) return;
+    const list = tagsByThickness.get(tEdge) ?? [];
+    list.push(tag);
+    tagsByThickness.set(tEdge, list);
+  };
+
+  if (l1) {
+    addTag(l1Thick, 'L1');
+    linearMm += grainLenMm;
+    deductCrossMm += deductForThickness(l1Thick);
+  }
+  if (l2) {
+    addTag(l2Thick, 'L2');
+    linearMm += grainLenMm;
+    deductCrossMm += deductForThickness(l2Thick);
+  }
+  if (w1) {
+    addTag(w1Thick, 'S1');
+    linearMm += crossWidMm;
+    deductGrainMm += deductForThickness(w1Thick);
+  }
+  if (w2) {
+    addTag(w2Thick, 'S2');
+    linearMm += crossWidMm;
+    deductGrainMm += deductForThickness(w2Thick);
   }
 
   const sawLenMm = Math.max(20, Math.round((grainLenMm - deductGrainMm) * 10) / 10);
@@ -412,8 +440,11 @@ export function getCarpentryCutSpec(
   }
 
   const edgeBandingLabel =
-    tags.length > 0 && ebThickness > 0
-      ? `${ebThickness} mm (${tags.join(', ')})`
+    tagsByThickness.size > 0
+      ? Array.from(tagsByThickness.entries())
+          .sort((a, b) => b[0] - a[0])
+          .map(([tEdge, list]) => `${tEdge} mm (${list.join(', ')})`)
+          .join(' · ')
       : 'Brak';
 
   return {
@@ -433,11 +464,89 @@ export function getCarpentryCutSpec(
       W1: w1,
       W2: w2,
       thicknessMm: ebThickness,
+      L1ThicknessMm: l1Thick,
+      L2ThicknessMm: l2Thick,
+      W1ThicknessMm: w1Thick,
+      W2ThicknessMm: w2Thick,
     },
     edgeBandingLinearM: Math.round((linearMm / 1000) * 100) / 100,
     areaM2,
     isIrregular: part.kind === 'custom' || part.kind === 'sloped',
   };
+}
+
+/**
+ * Groups all ABS edge-banding rolls needed for wholesale ordering by:
+ * Decor (materialId) × ABS Thickness (0.8 / 2.0 mm) × Tape Width (22 / 32 / 42 mm).
+ */
+export function summarizeEdgeBandingByDecor(
+  parts: FurniturePart[],
+  cutSpecs: Map<string, CarpentryCutSpec>,
+  wastePct = 15
+): EdgeBandingOrderLine[] {
+  const safeWaste = Math.max(0, Math.min(40, wastePct));
+  const buckets = new Map<
+    string,
+    {
+      materialId: MaterialId;
+      decorName: string;
+      thicknessMm: 0.8 | 2;
+      tapeWidthMm: 22 | 32 | 42;
+      netLinearMm: number;
+    }
+  >();
+
+  for (const part of parts) {
+    if (isCatalogHardwarePart(part) || isLinearStockPart(part)) continue;
+    const spec = cutSpecs.get(part.id);
+    if (!spec || spec.edgeBandingLinearM <= 0) continue;
+    const normMat = normalizeMaterialId(part.materialId);
+    const meta = getMaterialMeta(normMat);
+    const tapeWidthMm: 22 | 32 | 42 =
+      spec.thicknessMm <= 19 ? 22 : spec.thicknessMm <= 28 ? 32 : 42;
+    const ef = spec.edgeFlags;
+    const edges: Array<{ thick: number; lenMm: number }> = [
+      { thick: ef.L1ThicknessMm ?? (ef.L1 ? ef.thicknessMm : 0), lenMm: spec.grainLenMm },
+      { thick: ef.L2ThicknessMm ?? (ef.L2 ? ef.thicknessMm : 0), lenMm: spec.grainLenMm },
+      { thick: ef.W1ThicknessMm ?? (ef.W1 ? ef.thicknessMm : 0), lenMm: spec.crossWidMm },
+      { thick: ef.W2ThicknessMm ?? (ef.W2 ? ef.thicknessMm : 0), lenMm: spec.crossWidMm },
+    ];
+    for (const e of edges) {
+      if (e.thick <= 0 || e.lenMm <= 0) continue;
+      const tNorm: 0.8 | 2 = e.thick >= 1.5 ? 2 : 0.8;
+      const key = `${normMat}__${tNorm}__${tapeWidthMm}`;
+      const existing = buckets.get(key) ?? {
+        materialId: normMat,
+        decorName: meta.name,
+        thicknessMm: tNorm,
+        tapeWidthMm,
+        netLinearMm: 0,
+      };
+      existing.netLinearMm += e.lenMm;
+      buckets.set(key, existing);
+    }
+  }
+
+  return Array.from(buckets.entries())
+    .map(([key, b]) => {
+      const netLinearM = Math.round((b.netLinearMm / 1000) * 100) / 100;
+      const orderLinearM = Math.round(netLinearM * (1 + safeWaste / 100) * 100) / 100;
+      return {
+        key,
+        materialId: b.materialId,
+        decorName: b.decorName,
+        thicknessMm: b.thicknessMm,
+        tapeWidthMm: b.tapeWidthMm,
+        netLinearM,
+        orderLinearM,
+        wastePct: safeWaste,
+      };
+    })
+    .sort((a, b) =>
+      a.decorName.localeCompare(b.decorName, 'pl') ||
+      b.thicknessMm - a.thicknessMm ||
+      a.tapeWidthMm - b.tapeWidthMm
+    );
 }
 
 interface FreeRect {
@@ -599,12 +708,14 @@ export function nestMaterialSheets(
   kerfMm = 4,
   trimMm = 10,
   offcuts: OffcutRemnant[] = [],
-  preMilling08mm = true
+  preMilling08mm = false
 ): MaterialNestingResult[] {
   // Global 1-based part index matching CutListModal, PDF, DXF, and Board Labels
   const globalIndexByPartId = new Map<string, number>();
+  const partById = new Map<string, FurniturePart>();
   let runningIdx = 0;
   for (const p of parts) {
+    partById.set(p.id, p);
     if (isCatalogHardwarePart(p)) continue;
     runningIdx += 1;
     globalIndexByPartId.set(p.id, runningIdx);
@@ -616,7 +727,7 @@ export function nestMaterialSheets(
   >();
 
   for (const part of parts) {
-    // Catalog hardware (Tandembox metal sides, Gola channels, adjustable legs, appliances),
+    // Catalog hardware (Tandembox metal sides, Gola channels, adjustable legs, appliances, HDF H-profiles),
     // connectors, and 1D linear bars are excluded from flat 2D sheet nesting
     if (isCatalogHardwarePart(part) || isLinearStockPart(part)) {
       continue;
@@ -641,7 +752,7 @@ export function nestMaterialSheets(
     const sheetH = meta.sheetHeightMm;
     const grainLocked = isMaterialGrainDirectional(materialId);
     const allowRotation = !grainLocked;
-    // Factory postformed countertops (600 mm standard depth) are only trimmed along length, never depth
+    // Factory postformed countertops (600/920 mm standard depth) are only trimmed along length, never depth
     const isCountertopStock = meta.category === 'Blaty';
     const trimXMm = trimMm;
     const trimYMm = isCountertopStock ? 0 : trimMm;
@@ -655,10 +766,74 @@ export function nestMaterialSheets(
       offcutLabel?: string;
     };
 
-    const indexedItems = specs.map((s, idx) => ({
-      spec: s,
-      labelIndex: globalIndexByPartId.get(s.partId) ?? idx + 1,
-    }));
+    const usableW = Math.max(100, sheetW - trimXMm * 2);
+    const usableH = Math.max(100, sheetH - trimYMm * 2);
+
+    type PackItem = {
+      spec: CarpentryCutSpec;
+      labelIndex: number;
+      packW: number;
+      packH: number;
+      grainMatchGroupId?: string;
+      /** When defined, this PackItem is a contiguous grain-matched super-block stacked along Y (same X column) */
+      members?: Array<{ spec: CarpentryCutSpec; labelIndex: number }>;
+    };
+
+    // Group continuous-grain drawer/door fronts (grainMatchGroupId) into contiguous super-strips
+    const grainGroups = new Map<string, Array<{ spec: CarpentryCutSpec; labelIndex: number; order: number }>>();
+    const standaloneItems: PackItem[] = [];
+    specs.forEach((s, idx) => {
+      const labelIndex = globalIndexByPartId.get(s.partId) ?? idx + 1;
+      const srcPart = partById.get(s.partId);
+      const gmId = srcPart?.grainMatchGroupId;
+      if (gmId) {
+        const list = grainGroups.get(gmId) ?? [];
+        list.push({ spec: s, labelIndex, order: srcPart?.grainMatchOrder ?? idx });
+        grainGroups.set(gmId, list);
+      } else {
+        standaloneItems.push({
+          spec: s,
+          labelIndex,
+          packW: s.sawLenMm,
+          packH: s.sawWidMm,
+        });
+      }
+    });
+
+    const indexedItems: PackItem[] = [...standaloneItems];
+    for (const [gmId, members] of grainGroups.entries()) {
+      members.sort((a, b) => a.order - b.order);
+      if (members.length >= 2) {
+        const superW = Math.max(...members.map((m) => m.spec.sawLenMm));
+        const superH =
+          members.reduce((sum, m) => sum + m.spec.sawWidMm, 0) + kerfMm * (members.length - 1);
+        if (superW <= usableW && superH <= usableH) {
+          indexedItems.push({
+            spec: {
+              ...members[0].spec,
+              sawLenMm: superW,
+              sawWidMm: superH,
+            },
+            labelIndex: members[0].labelIndex,
+            packW: superW,
+            packH: superH,
+            grainMatchGroupId: gmId,
+            members: members.map((m) => ({ spec: m.spec, labelIndex: m.labelIndex })),
+          });
+          continue;
+        }
+      }
+      // Fallback if single item or exceeds full sheet height
+      for (const m of members) {
+        indexedItems.push({
+          spec: m.spec,
+          labelIndex: m.labelIndex,
+          packW: m.spec.sawLenMm,
+          packH: m.spec.sawWidMm,
+          grainMatchGroupId: gmId,
+        });
+      }
+    }
 
     // Pre-populate matching workshop offcuts (sorted smallest-area first so smaller scraps are consumed before large ones)
     const matchingOffcuts = offcuts
@@ -672,17 +847,79 @@ export function nestMaterialSheets(
       )
       .sort((a, b) => a.lengthMm * a.widthMm - b.lengthMm * b.widthMm);
 
-    const usableW = Math.max(100, sheetW - trimXMm * 2);
-    const usableH = Math.max(100, sheetH - trimYMm * 2);
-
     // Adaptive remnant threshold: never discard a strip that could still hold the narrowest piece!
     const minPieceDim = indexedItems.reduce(
-      (m, it) => Math.min(m, it.spec.sawLenMm, it.spec.sawWidMm),
+      (m, it) => Math.min(m, it.packW, it.packH),
       Infinity
     );
     const adaptiveMinRemnantMm = Number.isFinite(minPieceDim)
       ? Math.max(8, Math.min(15, minPieceDim - 1))
       : 15;
+
+    const pushPlacementForItem = (
+      builder: ExtendedBuilder,
+      item: PackItem,
+      baseX: number,
+      baseY: number,
+      placeW: number,
+      placeH: number,
+      rotated: boolean,
+      oversized = false
+    ) => {
+      if (item.members && item.members.length >= 2) {
+        if (!rotated) {
+          let cy = baseY;
+          for (const m of item.members) {
+            builder.placements.push({
+              partId: m.spec.partId,
+              partName: m.spec.partName,
+              labelIndex: m.labelIndex,
+              xMm: baseX,
+              yMm: Math.round(cy * 10) / 10,
+              wMm: m.spec.sawLenMm,
+              hMm: m.spec.sawWidMm,
+              rotated: false,
+              oversized,
+              grainLocked,
+              grainMatchGroupId: item.grainMatchGroupId,
+            });
+            cy += m.spec.sawWidMm + kerfMm;
+          }
+        } else {
+          let cx = baseX;
+          for (const m of item.members) {
+            builder.placements.push({
+              partId: m.spec.partId,
+              partName: m.spec.partName,
+              labelIndex: m.labelIndex,
+              xMm: Math.round(cx * 10) / 10,
+              yMm: baseY,
+              wMm: m.spec.sawWidMm,
+              hMm: m.spec.sawLenMm,
+              rotated: true,
+              oversized,
+              grainLocked,
+              grainMatchGroupId: item.grainMatchGroupId,
+            });
+            cx += m.spec.sawWidMm + kerfMm;
+          }
+        }
+      } else {
+        builder.placements.push({
+          partId: item.spec.partId,
+          partName: item.spec.partName,
+          labelIndex: item.labelIndex,
+          xMm: baseX,
+          yMm: baseY,
+          wMm: placeW,
+          hMm: placeH,
+          rotated,
+          oversized,
+          grainLocked,
+          grainMatchGroupId: item.grainMatchGroupId,
+        });
+      }
+    };
 
     const runPackingStrategy = (
       ordered: typeof indexedItems,
@@ -706,9 +943,9 @@ export function nestMaterialSheets(
       }
 
       for (const item of ordered) {
-        const { spec, labelIndex } = item;
-        const w = spec.sawLenMm;
-        const h = spec.sawWidMm;
+        const w = item.packW;
+        const h = item.packH;
+        const itemAllowRot = allowRotation && !item.members;
 
         let placed = false;
         for (const builder of builders) {
@@ -717,7 +954,7 @@ export function nestMaterialSheets(
             builder,
             w,
             h,
-            allowRotation,
+            itemAllowRot,
             kerfMm,
             splitRule,
             fitRule,
@@ -725,17 +962,16 @@ export function nestMaterialSheets(
           );
           if (hit) {
             const placedRect = frBefore[hit.rectIndex];
-            builder.placements.push({
-              partId: spec.partId,
-              partName: spec.partName,
-              labelIndex,
-              xMm: placedRect.x,
-              yMm: placedRect.y,
-              wMm: hit.placeW,
-              hMm: hit.placeH,
-              rotated: hit.rotated,
-              grainLocked,
-            });
+            pushPlacementForItem(
+              builder,
+              item,
+              placedRect.x,
+              placedRect.y,
+              hit.placeW,
+              hit.placeH,
+              hit.rotated,
+              false
+            );
             placed = true;
             break;
           }
@@ -751,7 +987,7 @@ export function nestMaterialSheets(
             fresh,
             w,
             h,
-            allowRotation,
+            itemAllowRot,
             kerfMm,
             splitRule,
             fitRule,
@@ -759,31 +995,28 @@ export function nestMaterialSheets(
           );
           if (hit) {
             const placedRect = frBefore[hit.rectIndex];
-            fresh.placements.push({
-              partId: spec.partId,
-              partName: spec.partName,
-              labelIndex,
-              xMm: placedRect.x,
-              yMm: placedRect.y,
-              wMm: hit.placeW,
-              hMm: hit.placeH,
-              rotated: hit.rotated,
-              grainLocked,
-            });
+            pushPlacementForItem(
+              fresh,
+              item,
+              placedRect.x,
+              placedRect.y,
+              hit.placeW,
+              hit.placeH,
+              hit.rotated,
+              false
+            );
           } else {
             // Oversized piece larger than standard sheet — place flagged on its own sheet
-            fresh.placements.push({
-              partId: spec.partId,
-              partName: spec.partName,
-              labelIndex,
-              xMm: trimXMm,
-              yMm: trimYMm,
-              wMm: Math.min(w, usableW),
-              hMm: Math.min(h, usableH),
-              rotated: false,
-              oversized: true,
-              grainLocked,
-            });
+            pushPlacementForItem(
+              fresh,
+              item,
+              trimXMm,
+              trimYMm,
+              Math.min(w, usableW),
+              Math.min(h, usableH),
+              false,
+              true
+            );
           }
           builders.push(fresh);
         }

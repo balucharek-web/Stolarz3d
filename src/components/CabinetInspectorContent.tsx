@@ -115,6 +115,37 @@ const PLINTH_OPTIONS: Array<{ id: ParametricCabinetConfig['plinthStyle']; label:
   { id: 'none', label: 'Brak / wisząca' },
 ];
 
+const CORPUS_CONSTRUCTION_OPTIONS: Array<{
+  id: NonNullable<ParametricCabinetConfig['corpusConstruction']>;
+  label: string;
+  title: string;
+}> = [
+  {
+    id: 'bottom_through',
+    label: 'Dno nakładane',
+    title: 'Boki stoją na dolnym wieńcu — standard kuchenny na nóżkach (przenosi ciężar blatu i naczyń)',
+  },
+  {
+    id: 'sides_through',
+    label: 'Boki pełne',
+    title: 'Boki przechodzą przez całą wysokość, wieńce pomiędzy bokami — standard szaf i wiszących',
+  },
+  {
+    id: 'decks_through',
+    label: 'Wieńce nakład.',
+    title: 'Oba wieńce (dolny i górny) nakładane na boki — wygodny montaż bez widocznych styków z góry',
+  },
+];
+
+const DRAWER_BOX_MATERIAL_OPTIONS: Array<{
+  id: NonNullable<ParametricCabinetConfig['drawerBoxMaterial']>;
+  label: string;
+}> = [
+  { id: 'white_16', label: 'Biała 16 mm' },
+  { id: 'corpus_16', label: 'Płyta korpusu' },
+  { id: 'birch_plywood_16', label: 'Sklejka 16 mm' },
+];
+
 export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = ({
   config,
   groupId,
@@ -350,25 +381,58 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
               </div>
             </div>
 
-            {/* Board Thickness */}
+            {/* Board Thickness & Corpus Construction */}
             {caps.supportsBoardThickness && (
-              <div className="space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Grubość płyty korpusu</span>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {BOARD_THICKNESSES.map((th) => (
-                    <button
-                      key={th}
-                      type="button"
-                      onClick={() => patch({ boardThicknessMm: th })}
-                      className={`min-h-[32px] rounded-lg border text-xs font-mono-num transition-colors cursor-pointer ${
-                        config.boardThicknessMm === th
-                          ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
-                      }`}
-                    >
-                      {th} mm
-                    </button>
-                  ))}
+              <div className="space-y-2.5">
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-zinc-400">Grubość płyty korpusu</span>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {BOARD_THICKNESSES.map((th) => (
+                      <button
+                        key={th}
+                        type="button"
+                        onClick={() => patch({ boardThicknessMm: th })}
+                        className={`min-h-[32px] rounded-lg border text-xs font-mono-num transition-colors cursor-pointer ${
+                          config.boardThicknessMm === th
+                            ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                        }`}
+                      >
+                        {th} mm
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-medium text-zinc-400">
+                    Konstrukcja korpusu (wieńce)
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {CORPUS_CONSTRUCTION_OPTIONS.map((opt) => {
+                      const active =
+                        (config.corpusConstruction ??
+                          (config.preset === 'base_kitchen' ||
+                          config.preset === 'sink_cabinet' ||
+                          config.preset === 'kitchen_island'
+                            ? 'bottom_through'
+                            : 'sides_through')) === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          title={opt.title}
+                          onClick={() => patch({ corpusConstruction: opt.id })}
+                          className={`min-h-[30px] rounded-lg border px-1.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             )}
@@ -693,9 +757,9 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
               </div>
             )}
 
-            {/* Drawer Slides (Prowadnice) */}
+            {/* Drawer Slides & Box Material (Prowadnice i skrzynki) */}
             {caps.supportsDrawers && (
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                   Prowadnice szuflad
                 </div>
@@ -716,6 +780,45 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                     </button>
                   ))}
                 </div>
+
+                {config.drawerCount > 0 && config.slideType !== 'tandembox_metabox' && (
+                  <div className="space-y-1.5 pt-1">
+                    <span className="text-[10px] font-medium text-zinc-400">
+                      Materiał boków skrzynki szuflady (16 mm)
+                    </span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {DRAWER_BOX_MATERIAL_OPTIONS.map((opt) => {
+                        const active = (config.drawerBoxMaterial ?? 'white_16') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => patch({ drawerBoxMaterial: opt.id })}
+                            className={`min-h-[28px] rounded-lg border px-1.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {config.drawerCount >= 2 && (
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-[11px] text-zinc-200 cursor-pointer">
+                    <span>Ciągłość usłojenia na frontach szuflad</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.continuousFrontGrain)}
+                      onChange={(e) => patch({ continuousFrontGrain: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-amber-500"
+                    />
+                  </label>
+                )}
               </div>
             )}
 
@@ -766,6 +869,17 @@ export const CabinetInspectorContent: React.FC<CabinetInspectorContentProps> = (
                       ))}
                     </div>
                   </div>
+                )}
+                {config.handleStyle === 'gola_j' && config.drawerCount >= 2 && (
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-[11px] text-zinc-200 cursor-pointer">
+                    <span>Środkowy profil Gola C (wycięcie CNC boków 26×56 mm)</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.golaMiddleProfile)}
+                      onChange={(e) => patch({ golaMiddleProfile: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-amber-500"
+                    />
+                  </label>
                 )}
               </div>
             )}

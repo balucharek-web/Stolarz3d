@@ -3,6 +3,7 @@ import {
   Fastener,
   FurniturePart,
   FurnitureProject,
+  getEdgeThicknessMm,
   getMaterialMeta,
   PartCutout,
   QuoteSettings,
@@ -26,7 +27,9 @@ import {
   isLinearStockPart,
   isMaterialGrainDirectional,
   nestLinearProfiles,
+  summarizeEdgeBandingByDecor,
   type CarpentryCutSpec,
+  type EdgeBandingOrderLine,
   type MaterialLinearResult,
   type MaterialNestingResult,
 } from './nesting';
@@ -105,6 +108,14 @@ export interface HardwareBomSummary {
   ventGrillesCount: number;
   plinthSealLinearM: number;
   countertopBoltsCount: number;
+  /** Ø5 mm adjustable shelf support pins (podpórki półek, 4 szt. / półka) */
+  shelfPinsCount: number;
+  /** PVC/ALU H-profile connector strip for split 3 mm HDF backs (mb) */
+  hdfHProfileLinearM: number;
+  /** Snap-on plinth clips for adjustable kitchen legs (szt.) */
+  plinthClipsCount: number;
+  /** Small 3.5×16 mm mounting screws for hinges, slides, wall hangers & lifts (szt.) */
+  smallMountingScrewsCount: number;
   fastenersTotal: number;
   appliancesCount: number;
   appliancesCostPln: number;
@@ -133,9 +144,18 @@ export interface CommercialQuoteBreakdown {
   edgeBandingOrderLinearM: number;
   edgeBandingWastePct: number;
   edgeBandingCostPln: number;
+  /** Per-decor × thickness × tape width ABS roll order breakdown */
+  edgeBandingBreakdown: EdgeBandingOrderLine[];
   cncMachining: CncMachiningSummary;
   cncMachiningCostPln: number;
   hardwareCostPln: number;
+  /** Workshop assembly & machining labor cost (PLN) */
+  workshopLaborCostPln: number;
+  /** On-site client installation labor cost (PLN) */
+  installationCostPln: number;
+  /** Delivery & transport cost (PLN) */
+  transportCostPln: number;
+  /** Total labor + installation + transport cost (PLN) */
   laborCostPln: number;
   subtotalPln: number;
   marginPln: number;
@@ -454,18 +474,47 @@ export function extractBoardDrillingMap(
         }
       }
 
+      // Real carpentry edge-boring pilot diameters & depths:
+      // - Confirmat 7×50: face clearance Ø7 mm, edge thread pilot Ø5 mm × 38 mm!
+      // - Wood screw 4×45: face clearance Ø4 mm, edge pilot Ø2.5 mm × 25 mm!
+      // - Wooden dowel 8×35: Ø8 mm × 22 mm!
+      const edgePilotDiameter =
+        f.type === 'minifix_15'
+          ? 15
+          : f.type === 'confirmat_7x50'
+            ? 5
+            : f.type === 'wood_4x45'
+              ? 2.5
+              : f.type === 'dowel_8x35'
+                ? 8
+                : meta.diameterMm;
+      const edgePilotDepth =
+        f.type === 'minifix_15'
+          ? safeMinifixDepth
+          : f.type === 'confirmat_7x50'
+            ? 38
+            : f.type === 'wood_4x45'
+              ? 25
+              : f.type === 'dowel_8x35'
+                ? 22
+                : Math.max(12, meta.lengthMm - 18);
+
       holes.push({
         id: `${f.id}_target`,
         xMm: Math.max(0, Math.min(faceW, xMm)),
         yMm: Math.max(0, Math.min(faceH, yMm)),
-        diameterMm: f.type === 'minifix_15' ? 15 : meta.diameterMm,
-        depthMm: f.type === 'minifix_15' ? safeMinifixDepth : Math.max(12, meta.lengthMm - 18),
+        diameterMm: edgePilotDiameter,
+        depthMm: edgePilotDepth,
         face: f.type === 'minifix_15' ? 'Tył/Wnętrze' : 'Krawędź',
         kind: f.type === 'minifix_15' ? 'minifix_cam' : f.type === 'dowel_8x35' ? 'dowel' : 'screw',
         label:
           f.type === 'minifix_15'
             ? `Puszka Minifix Ø15×${safeMinifixDepth}`
-            : `${meta.shortName} (w krawędź)`,
+            : f.type === 'confirmat_7x50'
+              ? `Pilot konfirmatu Ø5×38 (w krawędź)`
+              : f.type === 'wood_4x45'
+                ? `Pilot wkrętu Ø2.5×25 (w krawędź)`
+                : `${meta.shortName} (w krawędź)`,
       });
     }
   }
@@ -790,9 +839,27 @@ export function extractBoardDrillingMap(
       });
     }
 
-    // 2. Matching System 32 Drawer Slide Rail Holes (37 mm from front + 32 mm multiples) — rotation-invariant!
+    // 2. Matching System 32 Drawer Slide Rail Holes (dynamic by Nominal Length NL 250..550 mm,
+    // or manufacturer catalog SKU pattern when assigned on the mating drawer front!) — rotation-invariant!
+    const getSlideRailOffsetsByNl = (nlMm: number): number[] => {
+      if (nlMm <= 270) return [37, 37 + 96, 37 + 160];
+      if (nlMm <= 320) return [37, 37 + 96, 37 + 192];
+      if (nlMm <= 370) return [37, 37 + 128, 37 + 224];
+      if (nlMm <= 420) return [37, 37 + 128, 37 + 256];
+      if (nlMm <= 470) return [37, 37 + 128, 37 + 288];
+      if (nlMm <= 520) return [37, 37 + 128, 37 + 256, 37 + 352];
+      return [37, 37 + 128, 37 + 288, 37 + 416];
+    };
+
     for (const other of allParts) {
-      if (other.id === part.id || !other.drawerSlideType || other.drawerSlideType === 'none') continue;
+      if (other.id === part.id) continue;
+      // Only project slides from drawer fronts (or standalone drawers without drawer_box tag) to avoid duplicating per box panel
+      if (other.hardwareTag === 'drawer_box' || other.hardwareTag === 'tandembox_side') continue;
+      const otherCatHw = other.catalogHardwareSku
+        ? getCatalogHardwareBySku(other.catalogHardwareSku)
+        : undefined;
+      const hasCatalogSlide = otherCatHw?.category === 'drawer_slide';
+      if (!hasCatalogSlide && (!other.drawerSlideType || other.drawerSlideType === 'none')) continue;
       if (part.groupId && other.groupId && part.groupId !== other.groupId) continue;
 
       const leftEdgeInPart = otherLocalToPartLocal(other, [-other.width / 2, 0, 0]);
@@ -812,27 +879,49 @@ export function extractBoardDrillingMap(
         Math.abs(rightEdgeInPart.x - halfT) <= 32;
       if (!nearSideX) continue;
 
+      const isUndermountOrCatalogBlum =
+        other.drawerSlideType === 'undermount_blum' ||
+        other.drawerSlideType === 'tandembox_metabox' ||
+        hasCatalogSlide;
       const railY =
         Math.round(
-          (other.drawerSlideType === 'undermount_blum'
-            ? otherMinYLocal + 28 + halfH
-            : centerInPart.y + halfH) * 10
+          (isUndermountOrCatalogBlum ? otherMinYLocal + 28 + halfH : centerInPart.y + halfH) * 10
         ) / 10;
       if (railY < 20 || railY > faceH - 20) continue;
 
-      const railOffsets = [37, 37 + 96, 37 + 224].filter((off) => frontEdgeX - off >= 35);
-      railOffsets.forEach((off, idx) => {
-        holes.push({
-          id: `${part.id}_slide_${other.id}_${idx}`,
-          xMm: Math.round((frontEdgeX - off) * 10) / 10,
-          yMm: railY,
-          diameterMm: 5,
-          depthMm: Math.min(12, Math.round(thickness - 4)),
-          face: 'Tył/Wnętrze',
-          kind: 'slide_rail',
-          label: `Prowadnica S32 (${off}mm od przodu)`,
+      if (hasCatalogSlide && otherCatHw && otherCatHw.drillingPattern.length > 0) {
+        // Project branded drawer slide (e.g. Blum Movento 760H5000S / Hettich Quadro) onto the vertical side wall!
+        otherCatHw.drillingPattern.forEach((dp, idx) => {
+          const offsetFromFront = dp.edgeOffsetMm + dp.pitchOffsetMm;
+          const hx = Math.round((frontEdgeX - offsetFromFront) * 10) / 10;
+          if (hx < 20 || hx > frontEdgeX - 15) return;
+          holes.push({
+            id: `${part.id}_catslide_${other.id}_${idx}`,
+            xMm: hx,
+            yMm: railY,
+            diameterMm: dp.diameterMm,
+            depthMm: Math.min(dp.depthMm, Math.max(5, Math.round(thickness - 4))),
+            face: 'Tył/Wnętrze',
+            kind: 'slide_rail',
+            label: `${otherCatHw.brand} ${otherCatHw.sku}: ${dp.label}`,
+          });
         });
-      });
+      } else {
+        const nlMm = other.drawerNominalLengthMm ?? Math.min(500, Math.max(250, Math.round(faceW - 60)));
+        const railOffsets = getSlideRailOffsetsByNl(nlMm).filter((off) => frontEdgeX - off >= 28);
+        railOffsets.forEach((off, idx) => {
+          holes.push({
+            id: `${part.id}_slide_${other.id}_${idx}`,
+            xMm: Math.round((frontEdgeX - off) * 10) / 10,
+            yMm: railY,
+            diameterMm: 5,
+            depthMm: Math.min(12, Math.round(thickness - 4)),
+            face: 'Tył/Wnętrze',
+            kind: 'slide_rail',
+            label: `Prowadnica S32 NL${nlMm} (${off}mm od przodu)`,
+          });
+        });
+      }
     }
 
     // 3. Optional System 32 Adjustable Shelf-Pin Rows (dual Ø5×12 columns, 37 mm from front & rear)
@@ -956,10 +1045,55 @@ export function extractBoardDrillingMap(
     }
   }
 
+  // Blum Movento / Tandem Undermount Drawer Back Machining:
+  // 2× Ø6×10 mm rear locating hook holes (12 mm from inner sides, 11 mm above bottom edge) + rear slide notch callout
+  if (
+    thinAxis === 'z' &&
+    part.hardwareTag === 'drawer_box' &&
+    part.drawerSlideType === 'undermount_blum' &&
+    /tył|back/i.test(part.name) &&
+    faceW >= 80 &&
+    faceH >= 50
+  ) {
+    const hookY = 11;
+    const hookInsetX = 12;
+    holes.push(
+      {
+        id: `${part.id}_blum_hook_l`,
+        xMm: hookInsetX,
+        yMm: hookY,
+        diameterMm: 6,
+        depthMm: Math.min(10, Math.max(6, Math.round(thickness - 4))),
+        face: 'Tył/Wnętrze',
+        kind: 'dowel',
+        label: 'Otwór pod hak Blum Movento/Tandem L (Ø6×10)',
+      },
+      {
+        id: `${part.id}_blum_hook_r`,
+        xMm: Math.round((faceW - hookInsetX) * 10) / 10,
+        yMm: hookY,
+        diameterMm: 6,
+        depthMm: Math.min(10, Math.max(6, Math.round(thickness - 4))),
+        face: 'Tył/Wnętrze',
+        kind: 'dowel',
+        label: 'Otwór pod hak Blum Movento/Tandem P (Ø6×10)',
+      }
+    );
+    warnings.push(
+      'Tył szuflady dolnego montażu (Blum Movento/Tandem): wykonać 2× podcięcie dolnych narożników 33×14 mm pod prowadnice oraz 2× otwór pod hak Ø6×10 mm.'
+    );
+  }
+
   // Branded Hardware Catalog CNC drilling patterns (Blum / Hettich / Simpson / Rothoblaas)
+  // NOTE: 'drawer_slide' catalog patterns are mounted on vertical cabinet side walls (projected above in thinAxis === 'x'),
+  // NOT on the drawer front/box itself!
   if (part.catalogHardwareSku) {
     const catalogHw = getCatalogHardwareBySku(part.catalogHardwareSku);
-    if (catalogHw && catalogHw.drillingPattern.length > 0) {
+    if (
+      catalogHw &&
+      catalogHw.drillingPattern.length > 0 &&
+      !(catalogHw.category === 'drawer_slide' && thinAxis !== 'x')
+    ) {
       const refY = Math.min(faceH - 40, Math.max(40, faceH * 0.5));
       for (const dp of catalogHw.drillingPattern) {
         const hx = Math.round(Math.max(8, Math.min(faceW - 8, dp.edgeOffsetMm)) * 10) / 10;
@@ -985,13 +1119,16 @@ export function extractBoardDrillingMap(
 
   // Optional Pre-Edge-Banding CNC Nesting Coordinate Offset:
   // When drilling/routing raw saw-cut panels BEFORE applying 2 mm (or 0.8 mm) ABS edge banding,
-  // shift faceW/faceH and every hole's X/Y by the exact ABS deduction on each banded edge!
+  // shift faceW/faceH and every hole's X/Y by the exact per-edge ABS deduction on each banded edge!
   const preEdgeBandingMode = Boolean(options?.preEdgeBandingMode);
   let outFaceW = faceW;
   let outFaceH = faceH;
-  if (preEdgeBandingMode && part.edgeBanding && part.edgeBanding.thicknessMm > 0) {
+  if (preEdgeBandingMode && part.edgeBanding) {
     const eb = part.edgeBanding;
-    const ebT = eb.thicknessMm;
+    const tTop = getEdgeThicknessMm(eb, 'top');
+    const tBottom = getEdgeThicknessMm(eb, 'bottom');
+    const tLeft = getEdgeThicknessMm(eb, 'left');
+    const tRight = getEdgeThicknessMm(eb, 'right');
     // Map edgeBanding flags to board primary face axes:
     // thinAxis === 'z' (front/back): left/right along X (faceW), bottom/top along Y (faceH)
     // thinAxis === 'x' (side wall): front edge (eb.top) is at X = faceW, rear (eb.bottom) at X = 0, bottom/top at Y
@@ -1001,20 +1138,20 @@ export function extractBoardDrillingMap(
     let deductBottom = 0;
     let deductTop = 0;
     if (thinAxis === 'z') {
-      deductLeft = eb.left ? ebT : 0;
-      deductRight = eb.right ? ebT : 0;
-      deductBottom = eb.bottom ? ebT : 0;
-      deductTop = eb.top ? ebT : 0;
+      deductLeft = tLeft;
+      deductRight = tRight;
+      deductBottom = tBottom;
+      deductTop = tTop;
     } else if (thinAxis === 'x') {
-      deductRight = eb.top ? ebT : 0; // front edge is at X = faceW
-      deductLeft = eb.bottom ? ebT : 0;
-      deductBottom = eb.left ? ebT : 0;
-      deductTop = eb.right ? ebT : 0;
+      deductRight = tTop; // front edge is at X = faceW
+      deductLeft = tBottom;
+      deductBottom = tLeft;
+      deductTop = tRight;
     } else {
-      deductTop = eb.top ? ebT : 0; // front edge is at Y = faceH
-      deductBottom = eb.bottom ? ebT : 0;
-      deductLeft = eb.left ? ebT : 0;
-      deductRight = eb.right ? ebT : 0;
+      deductTop = tTop; // front edge is at Y = faceH
+      deductBottom = tBottom;
+      deductLeft = tLeft;
+      deductRight = tRight;
     }
 
     if (deductLeft + deductRight + deductBottom + deductTop > 0) {
@@ -1024,8 +1161,9 @@ export function extractBoardDrillingMap(
         h.xMm = Math.max(0, Math.min(outFaceW, Math.round((h.xMm - deductLeft) * 10) / 10));
         h.yMm = Math.max(0, Math.min(outFaceH, Math.round((h.yMm - deductBottom) * 10) / 10));
       }
+      const maxEb = Math.max(tTop, tBottom, tLeft, tRight);
       warnings.push(
-        `Tryb CNC PRZED okleiną (nesting): wymiar roboczy ${outFaceW}×${outFaceH} mm, współrzędne X/Y skorygowane o ABS ${ebT} mm.`
+        `Tryb CNC PRZED okleiną (nesting): wymiar roboczy ${outFaceW}×${outFaceH} mm, współrzędne X/Y skorygowane o ABS (do ${maxEb} mm).`
       );
     }
   }
@@ -1165,6 +1303,9 @@ export function computeCommercialQuote(
   let ventGrillesCount = 0;
   let plinthSealMm = 0;
   let explicitCountertopBolts = 0;
+  let shelfPinsCount = 0;
+  let hdfHProfileMm = 0;
+  let plinthClipPanelsCount = 0;
   let appliancesCount = 0;
   let appliancesCostPln = 0;
 
@@ -1177,17 +1318,24 @@ export function computeCommercialQuote(
   const wallRailGroups = new Set<string>();
 
   for (const p of project.parts) {
+    const catHw = p.catalogHardwareSku ? getCatalogHardwareBySku(p.catalogHardwareSku) : undefined;
+    const catCategory = catHw?.category;
+
     if (p.kind === 'appliance') {
       appliancesCount += 1;
       appliancesCostPln += Math.round(p.appliancePricePln ?? 0);
       continue;
     }
     if (p.hardwareTag === 'timber_connector') {
-      timberConnectorsCount += 1;
+      if (catCategory !== 'timber_connector') {
+        timberConnectorsCount += 1;
+      }
       continue;
     }
     if (p.hardwareTag === 'post_anchor') {
-      postAnchorsCount += 1;
+      if (catCategory !== 'post_anchor') {
+        postAnchorsCount += 1;
+      }
       continue;
     }
     if (p.hardwareTag === 'vent_grille') {
@@ -1196,6 +1344,10 @@ export function computeCommercialQuote(
     }
     if (p.hardwareTag === 'countertop_bolt') {
       explicitCountertopBolts += 1;
+      continue;
+    }
+    if (p.hardwareTag === 'h_profile_hdf') {
+      hdfHProfileMm += Math.max(p.width, p.height);
       continue;
     }
     if (p.hardwareTag === 'wall_hanger') {
@@ -1238,7 +1390,20 @@ export function computeCommercialQuote(
       edgeBandingLinearM += spec.edgeBandingLinearM;
     }
 
-    // Track silicone floor plinth seal along front floor-resting plinth strips
+    // Count 4× Ø5 mm shelf support pins per interior removable shelf
+    if (
+      p.kind === 'panel' &&
+      p.height <= 36 &&
+      /półka/i.test(p.name) &&
+      !/wieniec|dno|trawers|cokół/i.test(p.name)
+    ) {
+      shelfPinsCount += 4;
+    }
+
+    // Track silicone floor plinth seal & snap-on plinth clips along front floor-resting plinth strips
+    if (p.hardwareTag === 'plinth_clip') {
+      plinthClipPanelsCount += 1;
+    }
     if (
       p.hardwareTag === 'plinth_clip' ||
       /cokół przedni|cokół wentylowany|cokół podcięty/i.test(p.name)
@@ -1260,8 +1425,10 @@ export function computeCommercialQuote(
       cncDrilledBoardsCount += 1;
     }
     if (p.kind === 'countertop') {
-      if (p.width > 3050) {
-        miterJointsCount += Math.floor((p.width - 1) / 3050);
+      const meta = getMaterialMeta(p.materialId);
+      const stockLen = Math.max(3050, meta.sheetWidthMm || 3050);
+      if (p.width > stockLen) {
+        miterJointsCount += Math.floor((p.width - 1) / stockLen);
       }
       if (p.miter45?.left) miterJointsCount += 1;
       if (p.miter45?.right) miterJointsCount += 1;
@@ -1282,19 +1449,24 @@ export function computeCommercialQuote(
       } else if (style === 'bar' && p.handleSide && p.handleSide !== 'none') {
         handlesCount += 1;
       }
-      if (p.hingeSide && p.hingeSide !== 'none') {
+      // Eliminate double-counting: skip generic hinge/lift billing when a branded catalog SKU of that category is assigned!
+      if (p.hingeSide && p.hingeSide !== 'none' && catCategory !== 'hinge') {
         hingeCupsCount += p.hingeCount ?? (p.height > 1500 ? 4 : p.height > 950 ? 3 : 2);
       }
-      if (p.hingeSide === 'top' || p.hardwareTag === 'flap_door') {
+      if ((p.hingeSide === 'top' || p.hardwareTag === 'flap_door') && catCategory !== 'lift') {
         flapLiftsCount += 1;
       }
       if (p.hardwareTag === 'sliding_door') {
         slidingDoorsCount += 1;
       }
     }
-    if (p.drawerSlideType === 'ball_26mm') ballSlidePairs += 1;
-    else if (p.drawerSlideType === 'undermount_blum') undermountSlidePairs += 1;
-    else if (p.drawerSlideType === 'tandembox_metabox') tandemboxSetsCount += 1;
+
+    // Count drawer slide pairs once per drawer (never on drawer_box backs, and skip generic billing if catalog drawer_slide SKU is assigned!)
+    if (p.hardwareTag !== 'drawer_box' && catCategory !== 'drawer_slide') {
+      if (p.drawerSlideType === 'ball_26mm') ballSlidePairs += 1;
+      else if (p.drawerSlideType === 'undermount_blum') undermountSlidePairs += 1;
+      else if (p.drawerSlideType === 'tandembox_metabox') tandemboxSetsCount += 1;
+    }
 
     if (p.hardwareTag === 'leg') {
       if (/regulowan|kuchenn|h100|h150/i.test(p.name)) {
@@ -1305,10 +1477,31 @@ export function computeCommercialQuote(
     }
   }
 
+  const catalogBom = summarizeCatalogHardwareBom(project.parts);
+  const catalogHingesQty = catalogBom.lines
+    .filter((l) => l.item.category === 'hinge')
+    .reduce((s, l) => s + l.quantity, 0);
+  const catalogSlidesQty = catalogBom.lines
+    .filter((l) => l.item.category === 'drawer_slide')
+    .reduce((s, l) => s + l.quantity, 0);
+  const catalogLiftsQty = catalogBom.lines
+    .filter((l) => l.item.category === 'lift')
+    .reduce((s, l) => s + l.quantity, 0);
+
   const drawerSlidePairs = ballSlidePairs + undermountSlidePairs + tandemboxSetsCount;
   const wallHangerPairs = Math.ceil(wallHangerSingleCount / 2);
   const mountingRailLinearM = Math.round((mountingRailMm / 1000) * 100) / 100;
   const plinthSealLinearM = Math.round((plinthSealMm / 1000) * 100) / 100;
+  const hdfHProfileLinearM = Math.round((hdfHProfileMm / 1000) * 100) / 100;
+  const plinthClipsCount =
+    plinthClipPanelsCount > 0
+      ? Math.max(plinthClipPanelsCount * 2, Math.floor(adjustableLegsCount / 2))
+      : 0;
+  const smallMountingScrewsCount =
+    (hingeCupsCount + catalogHingesQty) * 4 +
+    (drawerSlidePairs + catalogSlidesQty) * 8 +
+    wallHangerPairs * 6 +
+    (flapLiftsCount + catalogLiftsQty) * 4;
   const countertopBoltsCount = explicitCountertopBolts + miterJointsCount * 3;
   const fastenersTotal = project.fasteners.length;
   const golaLinearM = Math.round((golaLinearMm / 1000) * 100) / 100;
@@ -1316,6 +1509,11 @@ export function computeCommercialQuote(
   const edgeBandingWastePct = Math.max(0, Math.min(40, settings.edgeBandingWastePct ?? 15));
   const edgeBandingOrderLinearM =
     Math.round(edgeBandingLinearM * (1 + edgeBandingWastePct / 100) * 100) / 100;
+  const edgeBandingBreakdown = summarizeEdgeBandingByDecor(
+    project.parts,
+    cutSpecs,
+    edgeBandingWastePct
+  );
 
   const flapLiftPrice = settings.flapLiftPricePln ?? 145;
   const connectorPrice = settings.connectorPricePln ?? 9.5;
@@ -1323,6 +1521,10 @@ export function computeCommercialQuote(
   const ventGrillePrice = settings.ventGrillePricePln ?? 29;
   const plinthSealPrice = settings.plinthSealPerMPln ?? 12;
   const countertopBoltPrice = settings.countertopBoltPricePln ?? 8.5;
+  const shelfPinPrice = settings.shelfPinPricePln ?? 0.35;
+  const hdfHProfilePrice = settings.hdfHProfilePerMPln ?? 8.5;
+  const plinthClipPrice = settings.plinthClipPricePln ?? 2.2;
+  const smallScrewPrice = settings.smallScrewPricePln ?? 0.12;
   const slideBallPrice = settings.slideBallPricePln ?? 28;
   const slideUndermountPrice = settings.slideUndermountPricePln ?? 160;
   const slideTandemboxPrice = settings.slideTandemboxPricePln ?? 240;
@@ -1340,7 +1542,6 @@ export function computeCommercialQuote(
       miterJointsCount * (settings.countertopMiterJointPricePln ?? 120)
   );
 
-  const catalogBom = summarizeCatalogHardwareBom(project.parts);
   const cuttingCostPln = Math.round(cuttingLinearM * settings.cuttingPricePerMbPln);
   const edgeBandingCostPln = Math.round(edgeBandingOrderLinearM * settings.edgeBandingPricePerMbPln);
   const hardwareCostPln = Math.round(
@@ -1362,11 +1563,20 @@ export function computeCommercialQuote(
       ventGrillesCount * ventGrillePrice +
       plinthSealLinearM * plinthSealPrice +
       countertopBoltsCount * countertopBoltPrice +
+      shelfPinsCount * shelfPinPrice +
+      hdfHProfileLinearM * hdfHProfilePrice +
+      plinthClipsCount * plinthClipPrice +
+      smallMountingScrewsCount * smallScrewPrice +
       fastenersTotal * settings.fastenerPricePln +
       appliancesCostPln +
       catalogBom.totalPln
   );
-  const laborCostPln = Math.round(settings.laborHours * settings.laborRatePln);
+  const workshopLaborCostPln = Math.round(settings.laborHours * settings.laborRatePln);
+  const installationCostPln = Math.round(
+    (settings.installationHours ?? 0) * (settings.installationRatePln ?? 140)
+  );
+  const transportCostPln = Math.round(settings.transportCostPln ?? 0);
+  const laborCostPln = workshopLaborCostPln + installationCostPln + transportCostPln;
   const subtotalPln =
     sheetsCostPln +
     linearProfilesCostPln +
@@ -1401,6 +1611,10 @@ export function computeCommercialQuote(
       ventGrillesCount,
       plinthSealLinearM,
       countertopBoltsCount,
+      shelfPinsCount,
+      hdfHProfileLinearM,
+      plinthClipsCount,
+      smallMountingScrewsCount,
       fastenersTotal,
       appliancesCount,
       appliancesCostPln,
@@ -1416,6 +1630,7 @@ export function computeCommercialQuote(
     edgeBandingOrderLinearM,
     edgeBandingWastePct,
     edgeBandingCostPln,
+    edgeBandingBreakdown,
     cncMachining: {
       cutoutsCount,
       dadoGrooveM,
@@ -1425,6 +1640,9 @@ export function computeCommercialQuote(
     },
     cncMachiningCostPln,
     hardwareCostPln,
+    workshopLaborCostPln,
+    installationCostPln,
+    transportCostPln,
     laborCostPln,
     subtotalPln,
     marginPln,

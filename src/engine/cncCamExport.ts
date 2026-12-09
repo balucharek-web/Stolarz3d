@@ -1319,96 +1319,207 @@ export function exportProjectCncZip(
 
 /* ==================== 4. COMMERCIAL PANEL SAW OPTIMIZER CSV EXPORTS ==================== */
 
-export function exportPanelSawCsv(
+export interface PanelSawCsvOptions {
+  /** 'saw' outputs post-deduction saw dimensions (default); 'finished' outputs finished netto dimensions (for wholesalers like Kronospan/eRozkrój that deduct ABS automatically) */
+  dimensionMode?: 'saw' | 'finished';
+  /** When true (default), merges identical boards (same material, thickness, dimensions, grain, per-edge ABS & CNC notes) into a single row with summed Qty */
+  mergeIdentical?: boolean;
+}
+
+export function buildPanelSawCsv(
   project: FurnitureProject,
   cutSpecs: Map<string, CarpentryCutSpec>,
-  format: SawOptimizerFormat
-): string {
+  format: SawOptimizerFormat,
+  options: PanelSawCsvOptions = {}
+): { csv: string; filename: string; rowCount: number } {
+  const dimensionMode = options.dimensionMode ?? 'saw';
+  const mergeIdentical = options.mergeIdentical ?? true;
   const boards = project.parts.filter(
     (p) => p.kind !== 'profile' && !isCatalogHardwarePart(p)
   );
   const slug = sanitizeFileSlug(project.name);
 
-  if (format === 'cutlist_optimizer') {
-    // Official CutListOptimizer.com CSV import columns: Length,Width,Qty,Material,Label,Enabled
-    const header = 'Length,Width,Qty,Material,Label,Enabled';
-    const rows = boards.map((p, idx) => {
-      const spec = cutSpecs.get(p.id);
-      const meta = getMaterialMeta(p.materialId);
-      const len = spec ? spec.sawLenMm : Math.round(Math.max(p.width, p.height));
-      const wid = spec ? spec.sawWidMm : Math.round(Math.min(p.width, p.height));
-      const matLabel = `${meta.shortName} ${spec?.thicknessMm ?? p.depth}mm`.replace(/,/g, ' ');
-      const label = `#${idx + 1} ${p.name}`.replace(/,/g, ' ');
-      return `${len},${wid},1,"${matLabel}","${label}",true`;
-    });
-    const csv = '\uFEFF' + [header, ...rows].join('\r\n');
-    const filename = `${slug}_cutlist_optimizer.csv`;
-    triggerDownload(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), filename);
-    return filename;
-  }
+  type CsvRowEntry = {
+    indices: number[];
+    names: string[];
+    materialName: string;
+    materialShort: string;
+    thicknessMm: number;
+    lenMm: number;
+    widMm: number;
+    nettoLenMm: number;
+    nettoWidMm: number;
+    sawLenMm: number;
+    sawWidMm: number;
+    qty: number;
+    grainLocked: boolean;
+    l1T: number;
+    l2T: number;
+    w1T: number;
+    w2T: number;
+    notes: string;
+  };
 
-  if (format === 'opticut') {
-    // OptiCut / PRO100 Rozkrój compatible semicolon CSV (uses grain-resolved L1/L2/W1/W2 edgeFlags!)
-    const header = 'Nazwa;Material;Grubosc;Dlugosc;Szerokosc;Ilosc;Obrot;Okleina_L1;Okleina_L2;Okleina_W1;Okleina_W2';
-    const rows = boards.map((p, idx) => {
-      const spec = cutSpecs.get(p.id);
-      const meta = getMaterialMeta(p.materialId);
-      const grainLocked = isMaterialGrainDirectional(p.materialId);
-      const ef = spec?.edgeFlags;
-      const t = ef && ef.thicknessMm > 0 ? String(ef.thicknessMm) : '';
-      return [
-        `"#${idx + 1} ${p.name.replace(/"/g, '""')}"`,
-        `"${meta.name.replace(/"/g, '""')}"`,
-        spec?.thicknessMm ?? Math.round(p.depth),
-        spec?.sawLenMm ?? Math.round(p.width),
-        spec?.sawWidMm ?? Math.round(p.height),
-        1,
-        grainLocked ? 'N' : 'T',
-        ef?.L1 ? t : '',
-        ef?.L2 ? t : '',
-        ef?.W1 ? t : '',
-        ef?.W2 ? t : '',
-      ].join(';');
-    });
-    const csv = '\uFEFF' + [header, ...rows].join('\r\n');
-    const filename = `${slug}_opticut_pro100.csv`;
-    triggerDownload(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), filename);
-    return filename;
-  }
+  const entries: CsvRowEntry[] = [];
+  const mergedMap = new Map<string, CsvRowEntry>();
 
-  // Rozkrój.pl / eRozkrój / Kronospan / Egger Polish saw-service order sheet (grain-resolved L1/L2/W1/W2!)
-  const header =
-    'Lp;Nazwa formatki;Material;Grubosc [mm];Dlugosc pila [mm];Szerokosc pila [mm];Szt;Sloj;Okleina L1 (dlugosc);Okleina L2 (dlugosc);Okleina W1 (szerokosc);Okleina W2 (szerokosc);Uwagi CNC';
-  const rows = boards.map((p, idx) => {
+  boards.forEach((p, idx) => {
     const spec = cutSpecs.get(p.id);
     const meta = getMaterialMeta(p.materialId);
     const grainLocked = isMaterialGrainDirectional(p.materialId);
     const ef = spec?.edgeFlags;
-    const ebVal = ef && ef.thicknessMm > 0 ? `ABS ${ef.thicknessMm}mm` : '';
-    const notes: string[] = [];
-    if (p.dadoGroove?.enabled) notes.push(`Nut ${p.dadoGroove.widthMm}x${p.dadoGroove.depthMm}`);
-    if (p.ledGroove?.enabled) notes.push(`Frez LED ${p.ledGroove.widthMm}x${p.ledGroove.depthMm}`);
-    if (p.hingeSide && p.hingeSide !== 'none') notes.push(`Zawiasy fi35 x${p.hingeCount ?? 2}`);
-    if (p.cutouts?.length) notes.push(`Wyciecia: ${p.cutouts.length}`);
-    if (p.cornerRadiusMm) notes.push(`Zaokraglenie R${p.cornerRadiusMm}`);
-    return [
-      idx + 1,
-      `"${p.name.replace(/"/g, '""')}"`,
-      `"${meta.name.replace(/"/g, '""')}"`,
-      spec?.thicknessMm ?? Math.round(p.depth),
-      spec?.sawLenMm ?? Math.round(p.width),
-      spec?.sawWidMm ?? Math.round(p.height),
-      1,
-      grainLocked ? 'TAK' : 'NIE',
-      ef?.L1 ? ebVal : '',
-      ef?.L2 ? ebVal : '',
-      ef?.W1 ? ebVal : '',
-      ef?.W2 ? ebVal : '',
-      `"${notes.join(', ')}"`,
-    ].join(';');
+    const thicknessMm = spec?.thicknessMm ?? Math.round(p.depth);
+    const nettoLenMm = spec?.grainLenMm ?? Math.round(Math.max(p.width, p.height));
+    const nettoWidMm = spec?.crossWidMm ?? Math.round(Math.min(p.width, p.height));
+    const sawLenMm = spec?.sawLenMm ?? nettoLenMm;
+    const sawWidMm = spec?.sawWidMm ?? nettoWidMm;
+    const lenMm = dimensionMode === 'finished' ? nettoLenMm : sawLenMm;
+    const widMm = dimensionMode === 'finished' ? nettoWidMm : sawWidMm;
+    const l1T = ef?.L1ThicknessMm ?? (ef?.L1 ? ef.thicknessMm : 0);
+    const l2T = ef?.L2ThicknessMm ?? (ef?.L2 ? ef.thicknessMm : 0);
+    const w1T = ef?.W1ThicknessMm ?? (ef?.W1 ? ef.thicknessMm : 0);
+    const w2T = ef?.W2ThicknessMm ?? (ef?.W2 ? ef.thicknessMm : 0);
+
+    const notesArr: string[] = [];
+    if (p.dadoGroove?.enabled) notesArr.push(`Nut ${p.dadoGroove.widthMm}x${p.dadoGroove.depthMm}`);
+    if (p.ledGroove?.enabled) notesArr.push(`Frez LED ${p.ledGroove.widthMm}x${p.ledGroove.depthMm}`);
+    if (p.hingeSide && p.hingeSide !== 'none') notesArr.push(`Zawiasy fi35 x${p.hingeCount ?? 2}`);
+    if (p.cutouts?.length) notesArr.push(`Wyciecia: ${p.cutouts.length}`);
+    if (p.cornerRadiusMm) notesArr.push(`Zaokraglenie R${p.cornerRadiusMm}`);
+    if (p.grainMatchGroupId) notesArr.push(`Ciagly sloj`);
+    const notes = notesArr.join(', ');
+
+    const mergeKey = mergeIdentical
+      ? [
+          meta.id,
+          thicknessMm,
+          lenMm,
+          widMm,
+          grainLocked ? 'G' : 'F',
+          l1T,
+          l2T,
+          w1T,
+          w2T,
+          notes,
+        ].join('|')
+      : p.id;
+
+    const existing = mergedMap.get(mergeKey);
+    if (existing) {
+      existing.qty += 1;
+      existing.indices.push(idx + 1);
+      if (!existing.names.includes(p.name)) existing.names.push(p.name);
+    } else {
+      const entry: CsvRowEntry = {
+        indices: [idx + 1],
+        names: [p.name],
+        materialName: meta.name,
+        materialShort: meta.shortName,
+        thicknessMm,
+        lenMm,
+        widMm,
+        nettoLenMm,
+        nettoWidMm,
+        sawLenMm,
+        sawWidMm,
+        qty: 1,
+        grainLocked,
+        l1T,
+        l2T,
+        w1T,
+        w2T,
+        notes,
+      };
+      mergedMap.set(mergeKey, entry);
+      entries.push(entry);
+    }
   });
-  const csv = '\uFEFF' + [header, ...rows].join('\r\n');
-  const filename = `${slug}_rozkroj_hurtownia.csv`;
+
+  const formatLabel = (e: CsvRowEntry): string => {
+    const idxTag = e.indices.length === 1 ? `#${e.indices[0]}` : `#${e.indices[0]}..#${e.indices[e.indices.length - 1]}`;
+    const baseName = e.names.length === 1 ? e.names[0] : `${e.names[0]} (+${e.names.length - 1})`;
+    return `${idxTag} ${baseName}`;
+  };
+
+  const modeSuffix = dimensionMode === 'finished' ? '_netto' : '';
+
+  if (format === 'cutlist_optimizer') {
+    // Official CutListOptimizer.com CSV import columns: Length,Width,Qty,Material,Label,Enabled
+    const header = 'Length,Width,Qty,Material,Label,Enabled';
+    const rows = entries.map((e) => {
+      const matLabel = `${e.materialShort} ${e.thicknessMm}mm`.replace(/,/g, ' ');
+      const label = formatLabel(e).replace(/,/g, ' ');
+      return `${e.lenMm},${e.widMm},${e.qty},"${matLabel}","${label}",true`;
+    });
+    return {
+      csv: '\uFEFF' + [header, ...rows].join('\r\n'),
+      filename: `${slug}_cutlist_optimizer${modeSuffix}.csv`,
+      rowCount: entries.length,
+    };
+  }
+
+  if (format === 'opticut') {
+    // OptiCut / PRO100 Rozkrój compatible semicolon CSV (per-edge ABS thicknesses)
+    const header = 'Nazwa;Material;Grubosc;Dlugosc;Szerokosc;Ilosc;Obrot;Okleina_L1;Okleina_L2;Okleina_W1;Okleina_W2';
+    const rows = entries.map((e) =>
+      [
+        `"${formatLabel(e).replace(/"/g, '""')}"`,
+        `"${e.materialName.replace(/"/g, '""')}"`,
+        e.thicknessMm,
+        e.lenMm,
+        e.widMm,
+        e.qty,
+        e.grainLocked ? 'N' : 'T',
+        e.l1T > 0 ? String(e.l1T) : '',
+        e.l2T > 0 ? String(e.l2T) : '',
+        e.w1T > 0 ? String(e.w1T) : '',
+        e.w2T > 0 ? String(e.w2T) : '',
+      ].join(';')
+    );
+    return {
+      csv: '\uFEFF' + [header, ...rows].join('\r\n'),
+      filename: `${slug}_opticut_pro100${modeSuffix}.csv`,
+      rowCount: entries.length,
+    };
+  }
+
+  // Rozkrój.pl / eRozkrój / Kronospan / Egger Polish saw-service order sheet (both Netto & Saw dimensions + summed Qty)
+  const fmtAbs = (tEdge: number) => (tEdge > 0 ? `ABS ${tEdge}mm` : '');
+  const header =
+    'Lp;Nazwa formatki;Material;Grubosc [mm];Dlugosc gotowa [mm];Szerokosc gotowa [mm];Dlugosc pila [mm];Szerokosc pila [mm];Szt;Sloj;Okleina L1 (dlugosc);Okleina L2 (dlugosc);Okleina W1 (szerokosc);Okleina W2 (szerokosc);Uwagi CNC';
+  const rows = entries.map((e, i) =>
+    [
+      i + 1,
+      `"${(e.names.length === 1 ? e.names[0] : `${e.names[0]} (+${e.names.length - 1})`).replace(/"/g, '""')}"`,
+      `"${e.materialName.replace(/"/g, '""')}"`,
+      e.thicknessMm,
+      e.nettoLenMm,
+      e.nettoWidMm,
+      e.sawLenMm,
+      e.sawWidMm,
+      e.qty,
+      e.grainLocked ? 'TAK' : 'NIE',
+      fmtAbs(e.l1T),
+      fmtAbs(e.l2T),
+      fmtAbs(e.w1T),
+      fmtAbs(e.w2T),
+      `"${e.notes}"`,
+    ].join(';')
+  );
+  return {
+    csv: '\uFEFF' + [header, ...rows].join('\r\n'),
+    filename: `${slug}_rozkroj_hurtownia${modeSuffix}.csv`,
+    rowCount: entries.length,
+  };
+}
+
+export function exportPanelSawCsv(
+  project: FurnitureProject,
+  cutSpecs: Map<string, CarpentryCutSpec>,
+  format: SawOptimizerFormat,
+  options: PanelSawCsvOptions = {}
+): string {
+  const { csv, filename } = buildPanelSawCsv(project, cutSpecs, format, options);
   triggerDownload(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), filename);
   return filename;
 }

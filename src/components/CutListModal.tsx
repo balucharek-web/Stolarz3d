@@ -195,8 +195,10 @@ export const CutListModal: React.FC<CutListModalProps> = ({
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<ModalTab>('list');
   const [kerfMm, setKerfMm] = useState<number>(4);
-  const [preMilling08mm, setPreMilling08mm] = useState<boolean>(true);
+  const [preMilling08mm, setPreMilling08mm] = useState<boolean>(false);
   const [preEdgeBandingMode, setPreEdgeBandingMode] = useState<boolean>(false);
+  const [csvDimensionMode, setCsvDimensionMode] = useState<'saw' | 'finished'>('saw');
+  const [csvMergeIdentical, setCsvMergeIdentical] = useState<boolean>(true);
   const [linearStockOverrideMm, setLinearStockOverrideMm] = useState<number | undefined>(undefined);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [selectedNestKey, setSelectedNestKey] = useState<string | null>(null);
@@ -675,7 +677,12 @@ export const CutListModal: React.FC<CutListModalProps> = ({
     hw.ventGrillesCount > 0 ||
     hw.plinthSealLinearM > 0 ||
     hw.countertopBoltsCount > 0 ||
-    hw.appliancesCount > 0;
+    hw.shelfPinsCount > 0 ||
+    hw.hdfHProfileLinearM > 0 ||
+    hw.plinthClipsCount > 0 ||
+    hw.smallMountingScrewsCount > 0 ||
+    hw.appliancesCount > 0 ||
+    (hw.catalogHardwareLines?.length ?? 0) > 0;
 
   return (
     <div
@@ -879,12 +886,51 @@ export const CutListModal: React.FC<CutListModalProps> = ({
               </div>
 
               {/* Panel-Saw Optimizer & Hurtownia Export Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3.5 py-2.5">
-                <div className="text-[11px] text-zinc-300">
-                  <span className="font-semibold text-white">Eksport do piły panelowej / hurtowni:</span>{' '}
-                  <span className="text-zinc-400">
-                    wymiary cięcia (po odjęciu okleiny ABS), słój i okleinowanie
-                  </span>
+              <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-zinc-300">
+                    <span className="font-semibold text-white">Eksport do piły panelowej / hurtowni:</span>{' '}
+                    <span className="text-zinc-400">
+                      {csvDimensionMode === 'saw'
+                        ? 'wymiary cięcia (po odjęciu ABS), słój i okleinowanie'
+                        : 'wymiary gotowe netto (hurtownia sama odejmuje ABS)'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setCsvDimensionMode('saw')}
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors ${
+                          csvDimensionMode === 'saw'
+                            ? 'bg-amber-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        Wymiar piły
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCsvDimensionMode('finished')}
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors ${
+                          csvDimensionMode === 'finished'
+                            ? 'bg-amber-500 text-zinc-950 font-semibold'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        Netto (hurtownia)
+                      </button>
+                    </div>
+                    <label className="flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={csvMergeIdentical}
+                        onChange={(e) => setCsvMergeIdentical(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      <span>Scalaj identyczne (Szt.)</span>
+                    </label>
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
@@ -897,7 +943,12 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     <button
                       key={fmt.id}
                       type="button"
-                      onClick={() => exportPanelSawCsv(project, cutSpecs, fmt.id)}
+                      onClick={() =>
+                        exportPanelSawCsv(project, cutSpecs, fmt.id, {
+                          dimensionMode: csvDimensionMode,
+                          mergeIdentical: csvMergeIdentical,
+                        })
+                      }
                       className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-300 transition-colors cursor-pointer"
                     >
                       <Download className="h-3 w-3 text-amber-400" />
@@ -986,6 +1037,48 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                   </table>
                 </div>
               </div>
+
+              {/* Per-Decor Edge Banding Order Summary (Taśma ABS wg dekoru × grubości × szerokości) */}
+              {quote.edgeBandingBreakdown.length > 0 && (
+                <div>
+                  <h3 className="text-xs font-semibold text-zinc-300 mb-2">
+                    Zestawienie obrzeży ABS do zamówienia (wg dekoru, grubości i szerokości taśmy)
+                  </h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-zinc-800 text-zinc-400">
+                          <th className="py-1.5 pr-3 font-medium">Dekor płyty</th>
+                          <th className="py-1.5 px-2 font-medium text-right">Taśma (szer. × grub.)</th>
+                          <th className="py-1.5 px-2 font-medium text-right">Netto</th>
+                          <th className="py-1.5 pl-2 font-medium text-right">
+                            Do zamówienia (+{quote.edgeBandingWastePct}%)
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-800/60">
+                        {quote.edgeBandingBreakdown.map((ebLine) => (
+                          <tr
+                            key={`${ebLine.materialId}_${ebLine.thicknessMm}_${ebLine.tapeWidthMm}`}
+                            className="text-zinc-200"
+                          >
+                            <td className="py-1.5 pr-3 font-medium">{ebLine.decorName}</td>
+                            <td className="py-1.5 px-2 text-right font-mono-num text-sky-300">
+                              {ebLine.tapeWidthMm} × {ebLine.thicknessMm} mm
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono-num text-zinc-400">
+                              {ebLine.netLinearM.toFixed(2)} mb
+                            </td>
+                            <td className="py-1.5 pl-2 text-right font-mono-num font-semibold text-amber-300">
+                              {ebLine.orderLinearM.toFixed(2)} mb
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {/* Detailed Carpentry Cut List */}
               <div>
@@ -1200,6 +1293,38 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         </div>
                       </div>
                     )}
+                    {hw.shelfPinsCount > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Podpórki półek Ø5</div>
+                        <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
+                          {hw.shelfPinsCount} szt.
+                        </div>
+                      </div>
+                    )}
+                    {hw.hdfHProfileLinearM > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Listwa łącząca HDF typ H</div>
+                        <div className="mt-0.5 text-sm font-semibold text-emerald-300 font-mono-num">
+                          {hw.hdfHProfileLinearM} mb
+                        </div>
+                      </div>
+                    )}
+                    {hw.plinthClipsCount > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Klipsy cokołowe</div>
+                        <div className="mt-0.5 text-sm font-semibold text-sky-300 font-mono-num">
+                          {hw.plinthClipsCount} szt.
+                        </div>
+                      </div>
+                    )}
+                    {hw.smallMountingScrewsCount > 0 && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+                        <div className="text-[11px] text-zinc-400">Wkręty montażowe 3.5×16</div>
+                        <div className="mt-0.5 text-sm font-semibold text-zinc-200 font-mono-num">
+                          ~{hw.smallMountingScrewsCount} szt.
+                        </div>
+                      </div>
+                    )}
                     {hw.appliancesCount > 0 && (
                       <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
                         <div className="text-[11px] text-zinc-400">Wnętrze / AGD 3D</div>
@@ -1360,7 +1485,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                 <div className="flex flex-wrap items-center gap-2.5 text-xs">
                   <label
                     className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 cursor-pointer"
-                    title="Gdy okleiniarka ma wstępne frezowanie (lub docinamy dokładnie pod ABS 0.8 mm), potrącaj dokładnie 0.8 mm na krawędź"
+                    title="Wyłączone = piła bez frezu wstępnego (odejmuje pełną grubość ABS 0.8 lub 2.0 mm). Włączone = okleiniarka z frezem wstępnym 0.8 mm (odejmuje 0 mm dla ABS 0.8 oraz 1.2 mm dla ABS 2.0)"
                   >
                     <input
                       type="checkbox"
@@ -1368,7 +1493,7 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                       onChange={(e) => setPreMilling08mm(e.target.checked)}
                       className="h-3.5 w-3.5 accent-amber-500"
                     />
-                    <span>Potrącaj ABS 0.8 mm</span>
+                    <span>Frez wstępny 0.8 mm (okleiniarka)</span>
                   </label>
                   <div className="flex items-center gap-1.5">
                     <span className="text-zinc-400">Rzaz piły:</span>
@@ -2487,9 +2612,15 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         { key: 'ventGrillePricePln', label: 'Kratka AGD [zł/szt]', def: 28 },
                         { key: 'plinthSealPerMPln', label: 'Uszczelka cok. [zł/mb]', def: 9 },
                         { key: 'countertopBoltPricePln', label: 'Śruba blatu [zł/szt]', def: 12 },
+                        { key: 'shelfPinPricePln', label: 'Podpórka Ø5 [zł/szt]', def: 0.6 },
+                        { key: 'hdfHProfilePerMPln', label: 'Listwa H HDF [zł/mb]', def: 8 },
+                        { key: 'plinthClipPricePln', label: 'Klips cokołu [zł/szt]', def: 3.5 },
                         { key: 'fastenerPricePln', label: 'Łącznik [zł/szt]', def: 0.45 },
-                        { key: 'laborHours', label: 'Robocizna [godz.]', def: 8 },
-                        { key: 'laborRatePln', label: 'Stawka [zł/godz.]', def: 120 },
+                        { key: 'laborHours', label: 'Warsztat [godz.]', def: 8 },
+                        { key: 'laborRatePln', label: 'Stawka warsz. [zł/h]', def: 120 },
+                        { key: 'installationHours', label: 'Montaż [godz.]', def: 0 },
+                        { key: 'installationRatePln', label: 'Stawka mont. [zł/h]', def: 150 },
+                        { key: 'transportCostPln', label: 'Transport [zł]', def: 0 },
                         { key: 'marginPercent', label: 'Marża [%]', def: 25 },
                       ] as const
                     ).map(({ key, label, def }) => (
@@ -2499,7 +2630,9 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                         </label>
                         <NumericInput
                           min={0}
-                          step={key === 'fastenerPricePln' ? 0.05 : 1}
+                          step={
+                            key === 'fastenerPricePln' || key === 'shelfPinPricePln' ? 0.05 : 1
+                          }
                           allowDecimal
                           value={quoteSettings[key] ?? def}
                           onChange={(v) => updateQuoteField(key, v)}
@@ -2596,12 +2729,31 @@ export const CutListModal: React.FC<CutListModalProps> = ({
                     </div>
                     <div className="flex justify-between">
                       <span className="text-zinc-400">
-                        Robocizna i montaż ({quoteSettings.laborHours} h × {quoteSettings.laborRatePln} zł)
+                        Robocizna warsztatowa ({quoteSettings.laborHours} h × {quoteSettings.laborRatePln} zł)
                       </span>
                       <span className="font-mono-num text-zinc-100">
-                        {quote.laborCostPln.toLocaleString('pl-PL')} zł
+                        {quote.workshopLaborCostPln.toLocaleString('pl-PL')} zł
                       </span>
                     </div>
+                    {quote.installationCostPln > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-400">
+                          Montaż u klienta ({quoteSettings.installationHours ?? 0} h ×{' '}
+                          {quoteSettings.installationRatePln ?? 150} zł)
+                        </span>
+                        <span className="font-mono-num text-zinc-100">
+                          {quote.installationCostPln.toLocaleString('pl-PL')} zł
+                        </span>
+                      </div>
+                    )}
+                    {quote.transportCostPln > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-400">Transport i wniesienie</span>
+                        <span className="font-mono-num text-zinc-100">
+                          {quote.transportCostPln.toLocaleString('pl-PL')} zł
+                        </span>
+                      </div>
+                    )}
 
                     <div className="border-t border-zinc-800 pt-2 flex justify-between">
                       <span className="text-zinc-400">Koszt wytworzenia (netto)</span>
