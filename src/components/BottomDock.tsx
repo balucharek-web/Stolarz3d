@@ -210,7 +210,7 @@ const THEME_LABELS: Record<SceneBackdropTheme, string> = {
   blueprint_sketch: 'Szkic',
 };
 
-export const BottomDock: React.FC<BottomDockProps> = ({
+export const BottomDock: React.FC<BottomDockProps> = React.memo(({
   collapsed,
   onToggleCollapse,
   uiMode,
@@ -2935,4 +2935,5 @@ export const BottomDock: React.FC<BottomDockProps> = ({
       </div>
     </>
   );
-};
+});
+BottomDock.displayName = 'BottomDock';

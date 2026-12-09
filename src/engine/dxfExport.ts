@@ -66,6 +66,14 @@ function sanitizeDxfText(raw: string): string {
 
 class DxfWriter {
   private entities: string[] = [];
+  private dynamicLayers = new Map<string, { name: string; color: number; linetype?: string }>();
+
+  registerLayer(name: string, color = 7, linetype = 'CONTINUOUS'): string {
+    if (!DXF_LAYERS.some((l) => l.name === name) && !this.dynamicLayers.has(name)) {
+      this.dynamicLayers.set(name, { name, color, linetype });
+    }
+    return name;
+  }
 
   addLine(layer: string, x1: number, y1: number, x2: number, y2: number): void {
     this.entities.push(
@@ -136,6 +144,35 @@ class DxfWriter {
     );
   }
 
+  addArc(
+    layer: string,
+    cx: number,
+    cy: number,
+    radius: number,
+    startAngleDeg: number,
+    endAngleDeg: number
+  ): void {
+    if (radius <= 0.05) return;
+    this.entities.push(
+      '0',
+      'ARC',
+      '8',
+      layer,
+      '10',
+      fmtDxf(cx),
+      '20',
+      fmtDxf(cy),
+      '30',
+      '0',
+      '40',
+      fmtDxf(radius),
+      '50',
+      fmtDxf(startAngleDeg),
+      '51',
+      fmtDxf(endAngleDeg)
+    );
+  }
+
   addText(layer: string, x: number, y: number, height: number, text: string): void {
     const safe = sanitizeDxfText(text);
     if (!safe) return;
@@ -185,6 +222,7 @@ class DxfWriter {
   }
 
   toString(): string {
+    const allLayers = [...DXF_LAYERS, ...this.dynamicLayers.values()];
     const lines: string[] = [
       '0',
       'SECTION',
@@ -213,10 +251,10 @@ class DxfWriter {
       '2',
       'LAYER',
       '70',
-      String(DXF_LAYERS.length),
+      String(allLayers.length),
     ];
 
-    for (const l of DXF_LAYERS) {
+    for (const l of allLayers) {
       lines.push(
         '0',
         'LAYER',
@@ -292,28 +330,49 @@ export function generatePartsDxf2D(project: FurnitureProject): string {
     const ox = cursorX;
     const oy = cursorY - widMm;
 
-    // 1. Exact outer contour (supports sloped panels, arches, mitered beams, custom 2D sketches)
+    // 1. Exact outer contour on depth-coded CAM layer (e.g. OUTLINE_Z18) for Alphacam / VCarve / Estlcam
+    const zTag = fmtDxf(Math.round(drillingMap.thicknessMm * 10) / 10).replace('.', '_');
+    const outlineLayer = writer.registerLayer(`OUTLINE_Z${zTag}`, 7);
+    const cutoutLayer = writer.registerLayer(`CUTOUT_Z${zTag}`, 1);
+
     const outline = getBoardOutline2D(part, lenMm, widMm);
     if (outline && outline.length >= 3) {
       writer.addClosedPolyline(
-        'OUTLINE',
+        outlineLayer,
         outline.map(([x, y]) => [ox + x, oy + y] as [number, number])
       );
     } else {
-      writer.addRect('OUTLINE', ox, oy, lenMm, widMm);
+      writer.addRect(outlineLayer, ox, oy, lenMm, widMm);
     }
 
-    // 2. Cutouts (sinks, hobs, arch doorways, rectangular pockets & interior CSG polygon holes)
+    // 2. Cutouts — native CIRCLE and ARC+LINE for exact non-faceted CAM toolpaths!
     if (part.cutouts && part.cutouts.length > 0) {
       for (const cut of part.cutouts) {
-        const pts = getCutoutOutlinePointsMm(cut, lenMm, widMm);
-        if (pts.length >= 3) {
-          // Map local centered panel coords [-W/2..W/2, -H/2..H/2] to [0..lenMm, 0..widMm]
-          const mapped: Array<[number, number]> = pts.map(([lx, ly]) => [
-            ox + lx + lenMm * 0.5,
-            oy + ly + widMm * 0.5,
-          ]);
-          writer.addClosedPolyline('CUTOUTS', mapped);
+        const cx = ox + lenMm * 0.5 + cut.xMm;
+        const cy = oy + widMm * 0.5 + cut.yMm;
+        if (cut.shape === 'circle') {
+          const rad = (cut.diameterMm ?? cut.widthMm) * 0.5;
+          writer.addCircle(cutoutLayer, cx, cy, rad);
+        } else if (cut.shape === 'arch') {
+          const r = Math.max(5, Math.min(cut.widthMm * 0.5, cut.heightMm));
+          const x0 = cx - cut.widthMm * 0.5;
+          const x1 = cx + cut.widthMm * 0.5;
+          const yBot = cy - cut.heightMm * 0.5;
+          const yTop = cy + cut.heightMm * 0.5;
+          const ySpring = Math.max(yBot + 1, yTop - r);
+          writer.addLine(cutoutLayer, x0, yBot, x1, yBot);
+          writer.addLine(cutoutLayer, x1, yBot, x1, ySpring);
+          writer.addArc(cutoutLayer, cx, ySpring, r, 0, 180);
+          writer.addLine(cutoutLayer, x0, ySpring, x0, yBot);
+        } else {
+          const pts = getCutoutOutlinePointsMm(cut, lenMm, widMm);
+          if (pts.length >= 3) {
+            const mapped: Array<[number, number]> = pts.map(([lx, ly]) => [
+              ox + lx + lenMm * 0.5,
+              oy + ly + widMm * 0.5,
+            ]);
+            writer.addClosedPolyline(cutoutLayer, mapped);
+          }
         }
       }
     }
@@ -321,24 +380,30 @@ export function generatePartsDxf2D(project: FurnitureProject): string {
     for (const ring of customHoleRings) {
       if (ring.length >= 3) {
         writer.addClosedPolyline(
-          'CUTOUTS',
+          cutoutLayer,
           ring.map(([hx, hy]) => [ox + hx, oy + hy] as [number, number])
         );
       }
     }
 
-    // 3. CNC drill holes (face holes)
+    // 3. CNC drill holes on diameter+depth-coded CAM layers (e.g. DRILL_D8_Z15, DRILL_D35_Z13)
     for (const h of drillingMap.holes) {
       if (h.face === 'Lico' || h.face === 'Tył/Wnętrze') {
-        writer.addCircle('DRILLING', ox + h.xMm, oy + h.yMm, h.diameterMm * 0.5);
+        const dTag = fmtDxf(Math.round(h.diameterMm * 10) / 10).replace('.', '_');
+        const dpTag = fmtDxf(Math.round(Math.min(drillingMap.thicknessMm, h.depthMm) * 10) / 10).replace('.', '_');
+        const drillLayer = writer.registerLayer(`DRILL_D${dTag}_Z${dpTag}`, 5);
+        writer.addCircle(drillLayer, ox + h.xMm, oy + h.yMm, h.diameterMm * 0.5);
       }
     }
 
-    // 4. Dado & LED grooves
+    // 4. Dado & LED grooves on width+depth-coded CAM layers (e.g. GROOVE_W4_Z8)
     const dadoLine = getDadoGrooveLine2D(part, drillingMap.thinAxis, lenMm, widMm);
     if (dadoLine) {
+      const wTag = fmtDxf(Math.round(dadoLine.widthMm * 10) / 10).replace('.', '_');
+      const dpTag = fmtDxf(Math.round(dadoLine.depthMm * 10) / 10).replace('.', '_');
+      const grooveLayer = writer.registerLayer(`GROOVE_W${wTag}_Z${dpTag}`, 6);
       writer.addLine(
-        'GROOVES',
+        grooveLayer,
         ox + dadoLine.x1,
         oy + dadoLine.y1,
         ox + dadoLine.x2,
@@ -347,8 +412,11 @@ export function generatePartsDxf2D(project: FurnitureProject): string {
     }
     const ledLine = getLedGrooveLine2D(part, drillingMap.thinAxis, lenMm, widMm);
     if (ledLine) {
+      const wTag = fmtDxf(Math.round(ledLine.widthMm * 10) / 10).replace('.', '_');
+      const dpTag = fmtDxf(Math.round(ledLine.depthMm * 10) / 10).replace('.', '_');
+      const grooveLayer = writer.registerLayer(`GROOVE_W${wTag}_Z${dpTag}`, 6);
       writer.addLine(
-        'GROOVES',
+        grooveLayer,
         ox + ledLine.x1,
         oy + ledLine.y1,
         ox + ledLine.x2,

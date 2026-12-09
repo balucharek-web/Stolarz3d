@@ -16,7 +16,7 @@ interface ViewCubeProps {
  * for 1-click orthographic, isometric & smooth directional orbit navigation. Automatically shifts
  * beside InspectorDrawer when open so it never collides or gets covered.
  */
-export const ViewCube: React.FC<ViewCubeProps> = ({
+export const ViewCube: React.FC<ViewCubeProps> = React.memo(({
   onSelectView,
   onFocusAll,
   onOrbitStep,
@@ -162,4 +162,5 @@ export const ViewCube: React.FC<ViewCubeProps> = ({
       )}
     </div>
   );
-};
+});
+ViewCube.displayName = 'ViewCube';

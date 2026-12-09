@@ -20,6 +20,7 @@ import {
 } from './hardware3D';
 import { buildSanitaryToilet3D, isSanitaryToiletType } from './sanitary3D';
 import { buildExtendedAppliance3D } from './appliances3D';
+import { buildCsgJoineryBeamGeometry, buildMiteredPanelGeometry } from './csgJoinery';
 
 export const MM_TO_M = 0.001;
 export const M_TO_MM = 1000;
@@ -1104,7 +1105,7 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     }
   }
 
-  // Structural beam / board with carpentry joinery notches (half-lap, tenon, mortise, dovetail)
+  // Structural beam / board with TRUE 3D CSG carpentry joinery (half-lap, 4-walled mortise, 4-shoulder tenon, 14° dovetail, birdsmouth)
   if (
     part.joinery &&
     part.joinery.length > 0 &&
@@ -1112,155 +1113,28 @@ export function buildPartGeometry(part: FurniturePart): THREE.BufferGeometry {
     part.kind !== 'sloped' &&
     !hasCutouts
   ) {
-    // Identify beam's longest axis (L), notch depth axis (T), and extrusion width axis (E)
-    const dims: Array<{ axis: 'x' | 'y' | 'z'; val: number }> = [
-      { axis: 'x', val: w },
-      { axis: 'y', val: h },
-      { axis: 'z', val: d },
-    ];
-    dims.sort((a, b) => b.val - a.val);
-    const longAxis = dims[0].axis;
-    const L = dims[0].val;
-    const T = dims[1].val;
-    const E = dims[2].val;
-
-    const bevel = Math.min(0.001, T * 0.04, E * 0.04);
-    const innerL = Math.max(0.004, L - bevel * 2);
-    const innerT = Math.max(0.004, T - bevel * 2);
-    const innerE = Math.max(0.004, E - bevel * 2);
-
-    // Build 2D silhouette in (u along innerL in [-innerL/2..innerL/2], v along innerT in [-innerT/2..innerT/2])
-    // Compensate outer bounds and notch shoulders for bevelSize so final bounding box equals exact L x T x E
-    type NotchInterval = { u0: number; u1: number; cutDepth: number; side: 'top' | 'bottom' };
-    const notches: NotchInterval[] = [];
-    for (const j of part.joinery) {
-      const jLen = Math.min(L * 0.45, Math.max(0.008, j.lengthMm * MM_TO_M));
-      const jDep = Math.min(T * 0.72, Math.max(0.004, j.depthMm * MM_TO_M));
-      let u0 = -innerL / 2;
-      let u1 = -L / 2 + jLen + bevel;
-      if (j.end === 'end') {
-        u0 = L / 2 - jLen - bevel;
-        u1 = innerL / 2;
-      } else if (j.end === 'middle') {
-        const off = Math.max(-L / 2 + jLen / 2, Math.min(L / 2 - jLen / 2, (j.offsetMm ?? 0) * MM_TO_M));
-        u0 = Math.max(-innerL / 2, off - jLen / 2 - bevel);
-        u1 = Math.min(innerL / 2, off + jLen / 2 + bevel);
-      }
-      if (j.kind === 'tenon') {
-        // Double-sided shoulder creating a centered tenon tongue!
-        const shoulder = Math.min(innerT * 0.36, jDep);
-        notches.push({ u0, u1, cutDepth: shoulder, side: 'top' });
-        notches.push({ u0, u1, cutDepth: shoulder, side: 'bottom' });
-      } else {
-        const side: 'top' | 'bottom' =
-          j.face === 'back' || j.face === 'bottom' ? 'bottom' : 'top';
-        notches.push({ u0, u1, cutDepth: Math.min(innerT * 0.75, jDep), side });
-      }
-    }
-
-    const topNotches = notches.filter((n) => n.side === 'top').sort((a, b) => a.u0 - b.u0);
-    const botNotches = notches.filter((n) => n.side === 'bottom').sort((a, b) => a.u0 - b.u0);
-
-    const rawContour: Array<[number, number]> = [];
-    const pushPt = (u: number, v: number) => {
-      const prev = rawContour[rawContour.length - 1];
-      if (!prev || Math.hypot(u - prev[0], v - prev[1]) > 1e-6) {
-        rawContour.push([u, v]);
-      }
-    };
-
-    // Bottom edge left -> right (-innerL/2 to +innerL/2)
-    pushPt(-innerL / 2, -innerT / 2);
-    for (const bn of botNotches) {
-      const a0 = Math.max(-innerL / 2, bn.u0);
-      const a1 = Math.min(innerL / 2, bn.u1);
-      if (a1 - a0 < 0.002) continue;
-      if (Math.abs(a0 - -innerL / 2) < 1e-6 && rawContour.length === 1) {
-        rawContour[0] = [a0, -innerT / 2 + bn.cutDepth];
-      } else {
-        pushPt(a0, -innerT / 2);
-        pushPt(a0, -innerT / 2 + bn.cutDepth);
-      }
-      pushPt(a1, -innerT / 2 + bn.cutDepth);
-      if (Math.abs(a1 - innerL / 2) > 1e-6) {
-        pushPt(a1, -innerT / 2);
-      }
-    }
-    if (
-      botNotches.length === 0 ||
-      Math.abs(Math.min(innerL / 2, botNotches[botNotches.length - 1].u1) - innerL / 2) > 1e-6
-    ) {
-      pushPt(innerL / 2, -innerT / 2);
-    }
-
-    // Top edge right -> left (+innerL/2 to -innerL/2)
-    const hasTopEndNotch =
-      topNotches.length > 0 &&
-      Math.abs(Math.min(innerL / 2, topNotches[topNotches.length - 1].u1) - innerL / 2) <= 1e-6;
-    if (!hasTopEndNotch) {
-      pushPt(innerL / 2, innerT / 2);
-    }
-    for (let i = topNotches.length - 1; i >= 0; i--) {
-      const tn = topNotches[i];
-      const a0 = Math.max(-innerL / 2, tn.u0);
-      const a1 = Math.min(innerL / 2, tn.u1);
-      if (a1 - a0 < 0.002) continue;
-      if (Math.abs(a1 - innerL / 2) > 1e-6) {
-        pushPt(a1, innerT / 2);
-      }
-      pushPt(a1, innerT / 2 - tn.cutDepth);
-      pushPt(a0, innerT / 2 - tn.cutDepth);
-      if (Math.abs(a0 - -innerL / 2) > 1e-6) {
-        pushPt(a0, innerT / 2);
-      }
-    }
-    const hasTopStartNotch =
-      topNotches.length > 0 &&
-      Math.abs(Math.max(-innerL / 2, topNotches[0].u0) - -innerL / 2) <= 1e-6;
-    if (!hasTopStartNotch) {
-      pushPt(-innerL / 2, innerT / 2);
-    }
-    if (
-      rawContour.length > 2 &&
-      Math.hypot(
-        rawContour[0][0] - rawContour[rawContour.length - 1][0],
-        rawContour[0][1] - rawContour[rawContour.length - 1][1]
-      ) <= 1e-6
-    ) {
-      rawContour.pop();
-    }
-
-    const shape = new THREE.Shape();
-    rawContour.forEach(([u, v], idx) => {
-      if (idx === 0) shape.moveTo(u, v);
-      else shape.lineTo(u, v);
-    });
-    shape.closePath();
-
-    const geo = new THREE.ExtrudeGeometry(shape, {
-      depth: innerE,
-      bevelEnabled: bevel > 0.0002,
-      bevelThickness: bevel,
-      bevelSize: bevel,
-      bevelSegments: 1,
-    });
-    geo.translate(0, 0, -innerE / 2);
-
-    // Orient extruded beam (u=X, v=Y, ext=Z) to match (w, h, d)
-    if (longAxis === 'y') {
-      geo.rotateZ(Math.PI / 2);
-      if (dims[1].axis === 'z') geo.rotateY(Math.PI / 2);
-    } else if (longAxis === 'z') {
-      geo.rotateY(Math.PI / 2);
-      if (dims[1].axis === 'x') geo.rotateZ(Math.PI / 2);
-    } else if (dims[1].axis === 'z') {
-      geo.rotateX(Math.PI / 2);
-    }
-
-    geo.computeVertexNormals();
+    const geo = buildCsgJoineryBeamGeometry(w, h, d, part.joinery);
     applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id);
     assignFaceEdgeGroups(geo, [w, h, d]);
-    computeSmoothCreaseNormals(geo, 40);
+    return geo;
+  }
+
+  // Real physical 45° miter bevel prism (gerung) when miter45 edges are enabled on a standard panel/door/countertop
+  const hasMiter45Edges = Boolean(
+    part.miter45 &&
+      (part.miter45.left || part.miter45.right || part.miter45.top || part.miter45.bottom)
+  );
+  if (
+    hasMiter45Edges &&
+    part.miter45 &&
+    part.kind !== 'custom' &&
+    part.kind !== 'sloped' &&
+    !hasCutouts &&
+    cornerR <= 0.0005
+  ) {
+    const geo = buildMiteredPanelGeometry(w, h, d, part.miter45);
+    applyWorldScaleUVs(geo, !!part.grainRotated, [w, h, d], undefined, part.id);
+    assignFaceEdgeGroups(geo, [w, h, d]);
     return geo;
   }
 

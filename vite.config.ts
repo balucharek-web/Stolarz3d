@@ -91,7 +91,7 @@ export default defineConfig(({command}) => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,jpg,webp,svg,woff,woff2}'],
           globIgnores: ['**/assets/aistudio/**', '**/src/assets/**'],
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           cleanupOutdatedCaches: true,
@@ -156,6 +156,24 @@ export default defineConfig(({command}) => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+      },
+    },
+    build: {
+      chunkSizeWarningLimit: 1200,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/three/')) return 'vendor-three';
+            if (id.includes('/firebase/') || id.includes('/@firebase/')) return 'vendor-firebase';
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/zustand/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/lucide-react/')) return 'vendor-icons';
+            if (id.includes('/motion/') || id.includes('/framer-motion/')) return 'vendor-motion';
+            return undefined;
+          },
+        },
       },
     },
     server: {

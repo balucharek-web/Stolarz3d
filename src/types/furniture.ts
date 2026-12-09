@@ -257,7 +257,13 @@ export interface MiterEdgesConfig {
   bottom?: boolean;
 }
 
-export type CarpentryJoineryKind = 'half_lap' | 'mortise' | 'tenon' | 'dovetail_notch';
+export type CarpentryJoineryKind =
+  | 'half_lap'
+  | 'mortise'
+  | 'tenon'
+  | 'dovetail_notch'
+  | 'dovetail_tenon'
+  | 'birdsmouth';
 
 export interface CarpentryJoineryOp {
   id: string;
@@ -341,8 +347,10 @@ export interface FurniturePart {
   depth: number;
   /** Center position in mm (world X, Y, Z; floor is Y = 0) */
   position: [number, number, number];
-  /** Euler rotation in degrees [rx, ry, rz] */
+  /** Euler rotation in degrees [rx, ry, rz] (UI display & backwards-compatible serialization) */
   rotation: [number, number, number];
+  /** Optional canonical unit quaternion [qx, qy, qz, qw] eliminating Euler XYZ gimbal lock at pitch = ±90° */
+  orientationQuat?: [number, number, number, number];
   /** Top-left corner vertical drop in mm (for sloped panels) */
   slopeTopLeft?: number;
   /** Top-right corner vertical drop in mm (for sloped panels) */
@@ -380,6 +388,8 @@ export interface FurniturePart {
   edgeBanding?: EdgeBandingConfig;
   /** Optional group name/id so grouped parts move & smart-resize together */
   groupId?: string;
+  /** Optional shared Component Definition ID — editing dimensions/material/joinery/holes propagates to all linked instances */
+  componentDefId?: string;
   /** Surface lacquer finish for Studio PBR rendering */
   surfaceFinish?: SurfaceFinish;
   /** Rounded corners fillet radius in mm (R) */
@@ -432,6 +442,8 @@ export interface FurniturePart {
   applianceModel?: ApplianceModel;
   /** Optional unit price in PLN for appliance/interior accessory BOM */
   appliancePricePln?: number;
+  /** Optional manufacturer catalog hardware SKU (Blum, Hettich, Simpson Strong-Tie, Rothoblaas) */
+  catalogHardwareSku?: string;
   /** Outliner visibility toggle (when true, hidden from 3D viewport & raycasting) */
   hidden?: boolean;
   /** Outliner lock toggle (when true, cannot be moved, rotated, or resized) */
@@ -922,7 +934,9 @@ export type PartConstraintKind =
   | 'rest_on_top'
   | 'face_offset'
   | 'align_center'
-  | 'span_between';
+  | 'span_between'
+  | 'coaxial'
+  | 'parallel_angle';
 
 export type PartConstraintEdge =
   | 'minX'
@@ -941,7 +955,7 @@ export interface PartConstraint {
   anchorPartId: string;
   /** Optional second anchor part (used by span_between) */
   secondaryAnchorPartId?: string;
-  /** Axis used by align_center or span_between */
+  /** Axis used by align_center, span_between, coaxial, or parallel_angle */
   axis?: 'x' | 'y' | 'z';
   /** Face/edge on anchor used by face_offset */
   anchorEdge?: PartConstraintEdge;
@@ -949,8 +963,28 @@ export interface PartConstraint {
   targetEdge?: PartConstraintEdge;
   /** Signed millimeter offset (targetEdge - anchorEdge = offsetMm) */
   offsetMm?: number;
+  /** Optional relative angle offset in degrees (used by parallel_angle) */
+  angleOffsetDeg?: number;
+  /** Optional safe arithmetic formula overriding offsetMm using project globalParams (e.g. "(H - 3*T)/2") */
+  formula?: string;
   enabled?: boolean;
   label?: string;
+}
+
+export type CncToolKind = 'drill' | 'hinge_borer' | 'endmill' | 'saw_groover';
+
+export interface CncToolDefinition {
+  id: string;
+  /** Machine magazine slot / T-code number (e.g. 1 -> T01, 101 -> T101) */
+  toolNumber: number;
+  name: string;
+  kind: CncToolKind;
+  diameterMm: number;
+  maxDepthMm: number;
+  rpm: number;
+  feedMmMin: number;
+  plungeMmMin: number;
+  stepdownMm: number;
 }
 
 export interface FurnitureProject {
@@ -961,6 +995,10 @@ export interface FurnitureProject {
   room?: RoomConfig;
   /** Parametric geometric constraints / mates between parts */
   constraints?: PartConstraint[];
+  /** Global parametric CAD variables used by constraint formulas (e.g. { H: 720, T: 18 }) */
+  globalParams?: Record<string, number>;
+  /** Custom CNC machine tool magazine configuration */
+  cncToolMagazine?: CncToolDefinition[];
   /** Saved parametric generator configurations keyed by groupId so cabinets can be re-edited later */
   cabinetConfigs?: Record<string, ParametricCabinetConfig>;
   /** Saved parametric timber structure configurations keyed by groupId for live re-editing */

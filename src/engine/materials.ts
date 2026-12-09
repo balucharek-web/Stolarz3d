@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { getMaterialMeta, MaterialId, SurfaceFinish } from '../types/furniture';
 
-import texOsbUrl from '../assets/images/tex_osb3_board_1795690459304.jpg';
-import texOakUrl from '../assets/images/tex_oak_craft_1795344820546.jpg';
-import texWalnutUrl from '../assets/images/tex_walnut_wood_1795344821285.jpg';
-import texBirchUrl from '../assets/images/tex_birch_plywood_1795344820360.jpg';
-import texConcreteUrl from '../assets/images/tex_concrete_top_1795344822022.jpg';
-import texGalvUrl from '../assets/images/tex_steel_galv_1795344820306.jpg';
+import texOsbUrl from '../assets/images/tex_osb3_board_1795690459304.webp';
+import texOakUrl from '../assets/images/tex_oak_craft_1795344820546.webp';
+import texWalnutUrl from '../assets/images/tex_walnut_wood_1795344821285.webp';
+import texBirchUrl from '../assets/images/tex_birch_plywood_1795344820360.webp';
+import texConcreteUrl from '../assets/images/tex_concrete_top_1795344822022.webp';
+import texGalvUrl from '../assets/images/tex_steel_galv_1795344820306.webp';
 
 export type BoardEdgeMode = 'banded' | 'raw';
 

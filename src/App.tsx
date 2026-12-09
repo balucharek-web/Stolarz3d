@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   AlertTriangle,
@@ -58,6 +58,7 @@ import {
   AlignMode,
   ArchCutoutStyle,
   CameraPreset,
+  CncToolDefinition,
   DEFAULT_ROOM_CONFIG,
   EditorTool,
   Fastener,
@@ -129,15 +130,18 @@ import {
   getPartWorldBox,
   groupSelectedParts,
   joinSelectedParts,
+  linkPartsAsComponent,
   mergeCountertopsForRow,
   mergePlinthsForRow,
   mirrorPartX,
+  propagateComponentEdit,
   resolveDuplicatedGroupIdMap,
   mirrorPartsGroup,
   punchCutoutFromRegion3D,
   syncApplianceCutoutsOnCountertops,
   syncFastenersWithParts,
   ungroupSelectedParts,
+  unlinkPartFromComponent,
   type CarpentryJoinMode,
   type CarpentryJoineryActionMode,
   type ClearanceGuide,
@@ -151,7 +155,7 @@ import {
   refitStandaloneRoofToWalls,
   trimPartsToRoofPlane,
 } from './engine/timber';
-import { exportProjectTo3D, type Export3DFormat } from './engine/export3D';
+import type { Export3DFormat } from './engine/export3D';
 import {
   applyGlobalCabinetParams,
   buildParametricCabinet,
@@ -190,47 +194,79 @@ import {
 } from './components/PrecisionNudgePad';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import type { GlobalCabinetParamsPatch } from './components/CabinetInspectorContent';
-import { AddPartDrawer } from './components/AddPartDrawer';
-import { CabinetBuilderModal } from './components/CabinetBuilderModal';
-import { MaterialsManagerModal } from './components/MaterialsManagerModal';
-import {
-  PartsTemplatesDrawer,
-  type LeftDrawerMode,
-} from './components/PartsTemplatesDrawer';
-import { CommandPaletteModal } from './components/CommandPaletteModal';
-import { CutListModal } from './components/CutListModal';
-import { ShapeSketchModal } from './components/ShapeSketchModal';
-import { RoomSettingsModal } from './components/RoomSettingsModal';
-import { Room3DInspectorPanel } from './components/Room3DInspectorPanel';
+import type { LeftDrawerMode } from './components/PartsTemplatesDrawer';
 import { ContextMenu, type ContextMenuTarget } from './components/ContextMenu';
 import { ViewCube } from './components/ViewCube';
 import { PWAInstallButton, PWAStatusOverlays } from './components/PWAControls';
-import { StartWorkspaceModal } from './components/StartWorkspaceModal';
-import { ShortcutsHelpModal } from './components/ShortcutsHelpModal';
-import {
-  CloudAccountModal,
-  type CloudSyncStatus,
-} from './components/CloudAccountModal';
-import { Plan2DOverlay } from './components/Plan2DOverlay';
-import { TimberStructureModal } from './components/TimberStructureModal';
-import {
-  DiagnosticsModal,
-  type DiagnosticCategory,
-} from './components/DiagnosticsModal';
+import type { CloudSyncStatus } from './components/CloudAccountModal';
+import type { DiagnosticCategory } from './components/DiagnosticsModal';
 import {
   type StructuralAuditIssue,
   type StructureProfile,
 } from './engine/autoConstructor';
-import { ClientShareViewer } from './components/ClientShareViewer';
 import {
   Region3DActionPanel,
   type Region3DPhase,
 } from './components/Region3DActionPanel';
-import { SaveProjectModal } from './components/SaveProjectModal';
-import {
-  SpacingLayoutModal,
-  type SpacingLayoutConfig,
-} from './components/SpacingLayoutModal';
+import type { SpacingLayoutConfig } from './components/SpacingLayoutModal';
+import { ToastBanner } from './components/ToastBanner';
+import { useEditorStore } from './store/useEditorStore';
+
+// Code-split heavy modals, drawers & overlays so initial JS parse stays lean and fast
+const AddPartDrawer = lazy(() =>
+  import('./components/AddPartDrawer').then((m) => ({ default: m.AddPartDrawer }))
+);
+const CabinetBuilderModal = lazy(() =>
+  import('./components/CabinetBuilderModal').then((m) => ({ default: m.CabinetBuilderModal }))
+);
+const MaterialsManagerModal = lazy(() =>
+  import('./components/MaterialsManagerModal').then((m) => ({ default: m.MaterialsManagerModal }))
+);
+const PartsTemplatesDrawer = lazy(() =>
+  import('./components/PartsTemplatesDrawer').then((m) => ({ default: m.PartsTemplatesDrawer }))
+);
+const CommandPaletteModal = lazy(() =>
+  import('./components/CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal }))
+);
+const CutListModal = lazy(() =>
+  import('./components/CutListModal').then((m) => ({ default: m.CutListModal }))
+);
+const ShapeSketchModal = lazy(() =>
+  import('./components/ShapeSketchModal').then((m) => ({ default: m.ShapeSketchModal }))
+);
+const RoomSettingsModal = lazy(() =>
+  import('./components/RoomSettingsModal').then((m) => ({ default: m.RoomSettingsModal }))
+);
+const Room3DInspectorPanel = lazy(() =>
+  import('./components/Room3DInspectorPanel').then((m) => ({ default: m.Room3DInspectorPanel }))
+);
+const StartWorkspaceModal = lazy(() =>
+  import('./components/StartWorkspaceModal').then((m) => ({ default: m.StartWorkspaceModal }))
+);
+const ShortcutsHelpModal = lazy(() =>
+  import('./components/ShortcutsHelpModal').then((m) => ({ default: m.ShortcutsHelpModal }))
+);
+const CloudAccountModal = lazy(() =>
+  import('./components/CloudAccountModal').then((m) => ({ default: m.CloudAccountModal }))
+);
+const Plan2DOverlay = lazy(() =>
+  import('./components/Plan2DOverlay').then((m) => ({ default: m.Plan2DOverlay }))
+);
+const TimberStructureModal = lazy(() =>
+  import('./components/TimberStructureModal').then((m) => ({ default: m.TimberStructureModal }))
+);
+const DiagnosticsModal = lazy(() =>
+  import('./components/DiagnosticsModal').then((m) => ({ default: m.DiagnosticsModal }))
+);
+const ClientShareViewer = lazy(() =>
+  import('./components/ClientShareViewer').then((m) => ({ default: m.ClientShareViewer }))
+);
+const SaveProjectModal = lazy(() =>
+  import('./components/SaveProjectModal').then((m) => ({ default: m.SaveProjectModal }))
+);
+const SpacingLayoutModal = lazy(() =>
+  import('./components/SpacingLayoutModal').then((m) => ({ default: m.SpacingLayoutModal }))
+);
 import {
   CadVcbOverlay,
   parseVcbInput,
@@ -428,7 +464,6 @@ export default function App() {
   const [cameraProjection, setCameraProjection] = useState<'perspective' | 'orthographic'>('perspective');
   const [presentationMode, setPresentationMode] = useState<boolean>(false);
   const [presentationAutoOrbit, setPresentationAutoOrbit] = useState<boolean>(true);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [fitPickState, setFitPickState] = useState<{
     sourcePartId: string;
     mode: FitTargetMode;
@@ -563,13 +598,8 @@ export default function App() {
     }
   }, []);
 
-  const toastTimerRef = useRef<number | null>(null);
   const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastMsg(null);
-    }, 2800);
+    useEditorStore.getState().showToast(msg, 2800);
   }, []);
 
   const project = useMemo(() => {
@@ -1226,7 +1256,12 @@ export default function App() {
         let solvedParts = rawNext.parts;
         let solvedFasteners = rawNext.fasteners;
         if (prunedConstraints && prunedConstraints.length > 0) {
-          const solved = solvePartConstraints(rawNext.parts, prunedConstraints);
+          const solved = solvePartConstraints(
+            rawNext.parts,
+            prunedConstraints,
+            12,
+            rawNext.globalParams
+          );
           if (solved.changedPartIds.size > 0) {
             solvedParts = solved.parts;
             const synced = syncFastenersWithParts(
@@ -2177,6 +2212,21 @@ export default function App() {
     [commitProject, showToast]
   );
 
+  const handleUpdateConstraint = useCallback(
+    (constraintId: string, patch: Partial<PartConstraint>) => {
+      commitProject(
+        (prev) => ({
+          ...prev,
+          constraints: (prev.constraints ?? []).map((c) =>
+            c.id === constraintId ? { ...c, ...patch } : c
+          ),
+        }),
+        'Zaktualizowano więz'
+      );
+    },
+    [commitProject]
+  );
+
   const handleDeleteConstraint = useCallback(
     (constraintId: string) => {
       commitProject(
@@ -2189,6 +2239,19 @@ export default function App() {
       showToast('Usunięto więz parametryczny.');
     },
     [commitProject, showToast]
+  );
+
+  const handleUpdateCncToolMagazine = useCallback(
+    (tools: CncToolDefinition[]) => {
+      commitProject(
+        (prev) => ({
+          ...prev,
+          cncToolMagazine: tools,
+        }),
+        'Zaktualizowano magazyn narzędzi CNC'
+      );
+    },
+    [commitProject]
   );
 
   // SketchUp/AutoCAD-style live VCB (Value Control Box) submit handler
@@ -2361,8 +2424,24 @@ export default function App() {
 
   const handleUpdatePart = useCallback(
     (id: string, patch: Partial<FurniturePart>) => {
+      let syncedSiblings = 0;
       commitProject((prev) => {
-        const nextParts = prev.parts.map((p) => (p.id === id ? { ...p, ...patch } : p));
+        const prevPart = prev.parts.find((p) => p.id === id);
+        let nextParts = prev.parts.map((p) => (p.id === id ? { ...p, ...patch } : p));
+        const nextPart = nextParts.find((p) => p.id === id);
+        const affectedIds = new Set<string>([id]);
+
+        if (nextPart?.componentDefId) {
+          const prop = propagateComponentEdit(nextParts, id, prevPart, nextPart);
+          if (prop.propagatedCount > 0) {
+            nextParts = prop.parts;
+            syncedSiblings = prop.propagatedCount;
+            nextParts.forEach((p) => {
+              if (p.componentDefId === nextPart.componentDefId) affectedIds.add(p.id);
+            });
+          }
+        }
+
         const affectsGeometry =
           patch.width !== undefined ||
           patch.height !== undefined ||
@@ -2371,7 +2450,7 @@ export default function App() {
           patch.rotation !== undefined ||
           patch.customPolygon !== undefined;
         const synced = affectsGeometry
-          ? syncFastenersWithParts(prev.parts, nextParts, prev.fasteners, new Set([id]))
+          ? syncFastenersWithParts(prev.parts, nextParts, prev.fasteners, affectedIds)
           : { fasteners: prev.fasteners };
         return {
           ...prev,
@@ -2379,8 +2458,11 @@ export default function App() {
           fasteners: synced.fasteners,
         };
       });
+      if (syncedSiblings > 0) {
+        showToast(`Komponent: zaktualizowano ${syncedSiblings + 1} powiązane instancje`);
+      }
     },
-    [commitProject]
+    [commitProject, showToast]
   );
 
   const handleBatchUpdateParts = useCallback(
@@ -4841,6 +4923,7 @@ export default function App() {
   const handleExport3D = useCallback(
     async (format: Export3DFormat) => {
       try {
+        const { exportProjectTo3D } = await import('./engine/export3D');
         await exportProjectTo3D(project, format);
         showToast(`Wyeksportowano model 3D (.${format.toUpperCase()})`);
       } catch (err) {
@@ -4943,6 +5026,33 @@ export default function App() {
     });
     showToast('Rozgrupowano wybrane elementy');
   }, [commitProject, selectedPartIds, showToast]);
+
+  const handleLinkComponentInstances = useCallback(() => {
+    if (selectedPartIds.length < 2) {
+      showToast('Zaznacz min. 2 elementy, aby powiązać je jako instancje komponentu');
+      return;
+    }
+    let linkedCount = 0;
+    commitProject((prev) => {
+      const res = linkPartsAsComponent(prev.parts, selectedPartIds);
+      linkedCount = res.linkedCount;
+      return { ...prev, parts: res.parts };
+    }, 'Powiąż komponent (instancje)');
+    if (linkedCount >= 2) {
+      showToast(`Powiązano ${linkedCount} instancji komponentu — edycja jednej aktualizuje wszystkie`);
+    }
+  }, [commitProject, selectedPartIds, showToast]);
+
+  const handleUnlinkComponentInstance = useCallback(
+    (partId: string) => {
+      commitProject(
+        (prev) => ({ ...prev, parts: unlinkPartFromComponent(prev.parts, partId) }),
+        'Odłącz instancję komponentu'
+      );
+      showToast('Odłączono element od komponentu (teraz jest unikalny)');
+    },
+    [commitProject, showToast]
+  );
 
   const anyModalOpen =
     sketchOpen ||
@@ -6655,23 +6765,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle Frosted Toast Notification — anchored above bottom dock so it never collides with top-center mode banners */}
-      {toastMsg &&
-        !fitPickState &&
-        !p2pMoveState &&
-        !roofTrimPickIds &&
-        regionState.phase !== 'pick_a' &&
-        regionState.phase !== 'pick_b' &&
-        regionState.phase !== 'pick_poly' &&
-        regionState.phase !== 'pick_part' && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="studio-sheet animate-studio-pop pointer-events-none fixed bottom-[82px] md:bottom-[76px] left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-zinc-100 whitespace-nowrap max-w-[calc(100vw-24px)] truncate"
-        >
-          {toastMsg}
-        </div>
-      )}
+      {/* Isolated Zustand Toast Notification — zero App/Viewport re-renders on toast updates */}
+      <ToastBanner
+        suppressed={Boolean(
+          fitPickState ||
+            p2pMoveState ||
+            roofTrimPickIds ||
+            regionState.phase === 'pick_a' ||
+            regionState.phase === 'pick_b' ||
+            regionState.phase === 'pick_poly' ||
+            regionState.phase === 'pick_part'
+        )}
+      />
 
       {/* Interactive 3D Region Selector HUD (2-Corner Rectangle OR Multi-Vertex Polygon -> Fill / Fit / Cutout) */}
       {!presentationMode && viewMode === '3d' && !anyModalOpen && (
@@ -7315,57 +7420,61 @@ export default function App() {
             selectedRoomWallIndex !== null ||
             selectedRoomSlopeWallIndex !== null ||
             selectedLegacySlope) && (
-            <Room3DInspectorPanel
-              room={project.room ?? DEFAULT_ROOM_CONFIG}
-              parts={project.parts}
-              roomEditMode={roomEditMode}
-              selectedWallIndex={selectedRoomWallIndex}
-              selectedSlopeWallIndex={selectedRoomSlopeWallIndex}
-              selectedLegacySlope={selectedLegacySlope}
-              onSelectWall={(idx) => setSelectedRoomWallIndex(idx)}
-              onSelectSlope={(wallIdx, isLegacy) => {
-                setSelectedRoomSlopeWallIndex(wallIdx);
-                setSelectedLegacySlope(Boolean(isLegacy));
-              }}
-              onUpdateRoom={(nextRoom, toastMsg) => {
-                commitProject((prev) => ({
-                  ...prev,
-                  room: nextRoom,
-                }));
-                if (toastMsg) showToast(toastMsg);
-              }}
-              onOpen2DEditor={() => {
-                setRoomEditMode(false);
-                setSelectedRoomWallIndex(null);
-                setSelectedRoomSlopeWallIndex(null);
-                setSelectedLegacySlope(false);
-                setRoomModalOpen(true);
-              }}
-              onClose={() => {
-                setRoomEditMode(false);
-                setSelectedRoomWallIndex(null);
-                setSelectedRoomSlopeWallIndex(null);
-                setSelectedLegacySlope(false);
-              }}
-            />
+            <Suspense fallback={null}>
+              <Room3DInspectorPanel
+                room={project.room ?? DEFAULT_ROOM_CONFIG}
+                parts={project.parts}
+                roomEditMode={roomEditMode}
+                selectedWallIndex={selectedRoomWallIndex}
+                selectedSlopeWallIndex={selectedRoomSlopeWallIndex}
+                selectedLegacySlope={selectedLegacySlope}
+                onSelectWall={(idx) => setSelectedRoomWallIndex(idx)}
+                onSelectSlope={(wallIdx, isLegacy) => {
+                  setSelectedRoomSlopeWallIndex(wallIdx);
+                  setSelectedLegacySlope(Boolean(isLegacy));
+                }}
+                onUpdateRoom={(nextRoom, toastMsg) => {
+                  commitProject((prev) => ({
+                    ...prev,
+                    room: nextRoom,
+                  }));
+                  if (toastMsg) showToast(toastMsg);
+                }}
+                onOpen2DEditor={() => {
+                  setRoomEditMode(false);
+                  setSelectedRoomWallIndex(null);
+                  setSelectedRoomSlopeWallIndex(null);
+                  setSelectedLegacySlope(false);
+                  setRoomModalOpen(true);
+                }}
+                onClose={() => {
+                  setRoomEditMode(false);
+                  setSelectedRoomWallIndex(null);
+                  setSelectedRoomSlopeWallIndex(null);
+                  setSelectedLegacySlope(false);
+                }}
+              />
+            </Suspense>
           )}
 
         {/* Interactive 2D Architectural Top-Down Plan Overlay */}
         {!presentationMode && viewMode === 'plan2d' && (
           <div className="absolute inset-0 top-12 md:top-[52px] z-20">
-            <Plan2DOverlay
-              projectName={project.name}
-              parts={project.parts}
-              room={project.room}
-              selectedPartId={selectedPartId}
-              selectedPartIds={selectedPartIds}
-              snapMm={snapMm}
-              magneticSnap={magneticSnap}
-              showDimensions={showDimensions}
-              onSelectPart={handleSelectPart}
-              onMoveParts2D={handleBatchTransformParts}
-              onSwitchTo3D={() => setViewMode('3d')}
-            />
+            <Suspense fallback={null}>
+              <Plan2DOverlay
+                projectName={project.name}
+                parts={project.parts}
+                room={project.room}
+                selectedPartId={selectedPartId}
+                selectedPartIds={selectedPartIds}
+                snapMm={snapMm}
+                magneticSnap={magneticSnap}
+                showDimensions={showDimensions}
+                onSelectPart={handleSelectPart}
+                onMoveParts2D={handleBatchTransformParts}
+                onSwitchTo3D={() => setViewMode('3d')}
+              />
+            </Suspense>
           </div>
         )}
       </main>
@@ -7793,62 +7902,66 @@ export default function App() {
       )}
 
       {/* Contextual On-Demand Scene Outliner, Templates & Projects Drawer */}
-      <PartsTemplatesDrawer
-        mode={leftDrawerMode}
-        projects={projectStore.projects}
-        activeProjectId={projectStore.activeProjectId}
-        parts={project.parts}
-        cabinetConfigs={project.cabinetConfigs}
-        selectedPartId={selectedPartId}
-        selectedPartIds={selectedPartIds}
-        fastenerCountsByPart={fastenerCountsByPart}
-        collidingPartIds={collisionReport.collidingIds}
-        onClose={() => setLeftDrawerMode(null)}
-        onSwitchMode={setLeftDrawerMode}
-        onSwitchProject={handleSwitchProject}
-        onCreateNewProject={handleCreateNewProject}
-        onDuplicateProject={handleDuplicateProject}
-        onRenameProject={handleRenameProject}
-        onDeleteProject={handleDeleteProject}
-        onLoadTemplate={handleLoadTemplate}
-        onInsertCabinetTemplate={handleInsertCabinetTemplate}
-        onEditCabinetTemplate={handleEditCabinetTemplate}
-        templates={mergedTemplates}
-        templatesLoading={cloudTemplatesLoading}
-        templatesError={cloudTemplatesError}
-        isCloudSignedIn={Boolean(cloudUser)}
-        canSaveCurrentAsTemplate={project.parts.length > 0}
-        onOpenCloud={() => setCloudModalOpen(true)}
-        onRetryTemplates={handleCloudRetrySync}
-        onSaveCurrentAsTemplate={() => void handleSaveCurrentAsTemplate()}
-        onDeleteTemplate={(id) => void handleDeleteCloudTemplate(id)}
-        onRestoreStarterTemplates={() => void handleRestoreStarterTemplates()}
-        onSelectPart={(id) => {
-          const p = project.parts.find((x) => x.id === id);
-          if (p?.groupId) {
-            setActiveGroupEditId(p.groupId);
-          }
-          setSelectedPartId(id);
-          setSelectedPartIds([id]);
-          setSelectedFastenerId(null);
-          setInspectorOpen(true);
-          if (window.innerWidth < 640) {
-            setLeftDrawerMode(null);
-          }
-        }}
-        onSelectGroup={(groupId) => {
-          handleSelectGroup(groupId);
-          setInspectorOpen(true);
-          if (window.innerWidth < 640) {
-            setLeftDrawerMode(null);
-          }
-        }}
-        onSelectAllParts={handleSelectAllParts}
-        onTogglePartsHidden={handleTogglePartsHidden}
-        onTogglePartsLocked={handleTogglePartsLocked}
-        onDeletePart={handleDeletePart}
-        onDeleteParts={handleDeleteParts}
-      />
+      {leftDrawerMode !== null && (
+        <Suspense fallback={null}>
+          <PartsTemplatesDrawer
+            mode={leftDrawerMode}
+            projects={projectStore.projects}
+            activeProjectId={projectStore.activeProjectId}
+            parts={project.parts}
+            cabinetConfigs={project.cabinetConfigs}
+            selectedPartId={selectedPartId}
+            selectedPartIds={selectedPartIds}
+            fastenerCountsByPart={fastenerCountsByPart}
+            collidingPartIds={collisionReport.collidingIds}
+            onClose={() => setLeftDrawerMode(null)}
+            onSwitchMode={setLeftDrawerMode}
+            onSwitchProject={handleSwitchProject}
+            onCreateNewProject={handleCreateNewProject}
+            onDuplicateProject={handleDuplicateProject}
+            onRenameProject={handleRenameProject}
+            onDeleteProject={handleDeleteProject}
+            onLoadTemplate={handleLoadTemplate}
+            onInsertCabinetTemplate={handleInsertCabinetTemplate}
+            onEditCabinetTemplate={handleEditCabinetTemplate}
+            templates={mergedTemplates}
+            templatesLoading={cloudTemplatesLoading}
+            templatesError={cloudTemplatesError}
+            isCloudSignedIn={Boolean(cloudUser)}
+            canSaveCurrentAsTemplate={project.parts.length > 0}
+            onOpenCloud={() => setCloudModalOpen(true)}
+            onRetryTemplates={handleCloudRetrySync}
+            onSaveCurrentAsTemplate={() => void handleSaveCurrentAsTemplate()}
+            onDeleteTemplate={(id) => void handleDeleteCloudTemplate(id)}
+            onRestoreStarterTemplates={() => void handleRestoreStarterTemplates()}
+            onSelectPart={(id) => {
+              const p = project.parts.find((x) => x.id === id);
+              if (p?.groupId) {
+                setActiveGroupEditId(p.groupId);
+              }
+              setSelectedPartId(id);
+              setSelectedPartIds([id]);
+              setSelectedFastenerId(null);
+              setInspectorOpen(true);
+              if (window.innerWidth < 640) {
+                setLeftDrawerMode(null);
+              }
+            }}
+            onSelectGroup={(groupId) => {
+              handleSelectGroup(groupId);
+              setInspectorOpen(true);
+              if (window.innerWidth < 640) {
+                setLeftDrawerMode(null);
+              }
+            }}
+            onSelectAllParts={handleSelectAllParts}
+            onTogglePartsHidden={handleTogglePartsHidden}
+            onTogglePartsLocked={handleTogglePartsLocked}
+            onDeletePart={handleDeletePart}
+            onDeleteParts={handleDeleteParts}
+          />
+        </Suspense>
+      )}
 
       <InspectorDrawer
         open={inspectorOpen && Boolean(selectedPart)}
@@ -7920,6 +8033,8 @@ export default function App() {
         onSaveCabinetAsTemplate={(cfg) => void handleSaveCabinetAsTemplate(cfg)}
         onGroupSelected={handleGroupSelected}
         onUngroupSelected={handleUngroupSelected}
+        onLinkComponent={handleLinkComponentInstances}
+        onUnlinkComponent={handleUnlinkComponentInstance}
         onDuplicatePart={handleDuplicatePart}
         onDeletePart={handleDeletePart}
         onDeleteFastener={handleDeleteFastener}
@@ -7950,402 +8065,434 @@ export default function App() {
         onApplyCarpentryJoinery={handleApplyCarpentryJoinery}
         constraints={project.constraints}
         onAddConstraints={handleAddConstraints}
+        onUpdateConstraint={handleUpdateConstraint}
         onDeleteConstraint={handleDeleteConstraint}
       />
 
-      <AddPartDrawer
-        open={addPartOpen}
-        materialsVersion={materialsVersion}
-        customTextures={customTextures}
-        onClose={() => setAddPartOpen(false)}
-        onAddPart={handleAddPart}
-        onAddPartsGroup={handleAddPartsGroup}
-        onOpenCustomSketch={() => {
-          setSketchEditingPart(null);
-          setSketchOpen(true);
-        }}
-        onOpenCabinetBuilder={() => {
-          setEditingCabinetGroupId(null);
-          setEditingTemplate(null);
-          setCabinetBuilderOpen(true);
-        }}
-        onOpenTimberBuilder={() => setTimberModalOpen(true)}
-        onOpenMaterialsManager={() => setMaterialsModalOpen(true)}
-      />
+      <Suspense fallback={null}>
+        {addPartOpen && (
+          <AddPartDrawer
+            open={addPartOpen}
+            materialsVersion={materialsVersion}
+            customTextures={customTextures}
+            onClose={() => setAddPartOpen(false)}
+            onAddPart={handleAddPart}
+            onAddPartsGroup={handleAddPartsGroup}
+            onOpenCustomSketch={() => {
+              setSketchEditingPart(null);
+              setSketchOpen(true);
+            }}
+            onOpenCabinetBuilder={() => {
+              setEditingCabinetGroupId(null);
+              setEditingTemplate(null);
+              setCabinetBuilderOpen(true);
+            }}
+            onOpenTimberBuilder={() => setTimberModalOpen(true)}
+            onOpenMaterialsManager={() => setMaterialsModalOpen(true)}
+          />
+        )}
 
-      <MaterialsManagerModal
-        open={materialsModalOpen}
-        config={materialsConfig}
-        materialsVersion={materialsVersion}
-        customTextures={customTextures}
-        onClose={() => setMaterialsModalOpen(false)}
-        onChangeConfig={handleChangeMaterialsConfig}
-        onSetCustomTexture={handleSetCustomTexture}
-      />
+        {materialsModalOpen && (
+          <MaterialsManagerModal
+            open={materialsModalOpen}
+            config={materialsConfig}
+            materialsVersion={materialsVersion}
+            customTextures={customTextures}
+            onClose={() => setMaterialsModalOpen(false)}
+            onChangeConfig={handleChangeMaterialsConfig}
+            onSetCustomTexture={handleSetCustomTexture}
+          />
+        )}
 
-      <CabinetBuilderModal
-        open={cabinetBuilderOpen}
-        existingParts={project.parts}
-        selectedPartId={selectedPartId}
-        room={project.room}
-        editingCabinet={editingCabinetProp}
-        editingTemplate={editingTemplate}
-        savedCabinetTemplates={savedCabinetTemplates}
-        onClose={() => {
-          setCabinetBuilderOpen(false);
-          setEditingCabinetGroupId(null);
-          setEditingTemplate(null);
-        }}
-        onInsertCabinet={handleInsertCabinet}
-        onUpdateCabinet={handleUpdateParametricCabinet}
-        onSaveAsTemplate={(cfg, existingId) => void handleSaveCabinetAsTemplate(cfg, existingId)}
-      />
+        {cabinetBuilderOpen && (
+          <CabinetBuilderModal
+            open={cabinetBuilderOpen}
+            existingParts={project.parts}
+            selectedPartId={selectedPartId}
+            room={project.room}
+            editingCabinet={editingCabinetProp}
+            editingTemplate={editingTemplate}
+            savedCabinetTemplates={savedCabinetTemplates}
+            onClose={() => {
+              setCabinetBuilderOpen(false);
+              setEditingCabinetGroupId(null);
+              setEditingTemplate(null);
+            }}
+            onInsertCabinet={handleInsertCabinet}
+            onUpdateCabinet={handleUpdateParametricCabinet}
+            onSaveAsTemplate={(cfg, existingId) => void handleSaveCabinetAsTemplate(cfg, existingId)}
+          />
+        )}
 
-      <ShapeSketchModal
-        open={sketchOpen}
-        editingPart={sketchEditingPart}
-        customTextures={customTextures}
-        onClose={() => {
-          setSketchOpen(false);
-          setSketchEditingPart(null);
-        }}
-        onSaveNewPart={handleAddPart}
-        onUpdateExistingPart={(id, patch) => {
-          handleUpdatePart(id, patch);
-          showToast('Zaktualizowano kształt 2D');
-        }}
-      />
+        {sketchOpen && (
+          <ShapeSketchModal
+            open={sketchOpen}
+            editingPart={sketchEditingPart}
+            customTextures={customTextures}
+            onClose={() => {
+              setSketchOpen(false);
+              setSketchEditingPart(null);
+            }}
+            onSaveNewPart={handleAddPart}
+            onUpdateExistingPart={(id, patch) => {
+              handleUpdatePart(id, patch);
+              showToast('Zaktualizowano kształt 2D');
+            }}
+          />
+        )}
 
-      <RoomSettingsModal
-        open={roomModalOpen}
-        parts={project.parts}
-        room={project.room}
-        roomIssues={roomIssues}
-        onClose={() => setRoomModalOpen(false)}
-        onSaveRoom={(nextRoom, nextParts) => {
-          const prevPartsCount = project.parts.length;
-          commitProject((prev) => ({
-            ...prev,
-            room: nextRoom,
-            parts: nextParts ?? prev.parts,
-          }));
-          if (nextParts && nextParts.length > 0 && prevPartsCount === 0) {
-            setTimeout(() => viewportRef.current?.focusAll(), 50);
-          }
-          const appCount = (nextParts ?? project.parts).filter(
-            (p) => p.kind === 'appliance'
-          ).length;
-          showToast(
-            nextRoom.enabled
-              ? appCount > 0
-                ? `Zapisano pomieszczenie ${nextRoom.widthMm}×${nextRoom.depthMm} mm (${appCount} szt. wyposażenia 3D)`
-                : `Zapisano pomieszczenie ${nextRoom.widthMm}×${nextRoom.depthMm} mm (wys. ${nextRoom.heightMm} mm)`
-              : 'Wyłączono podgląd pomieszczenia 3D'
-          );
-        }}
-      />
+        {roomModalOpen && (
+          <RoomSettingsModal
+            open={roomModalOpen}
+            parts={project.parts}
+            room={project.room}
+            roomIssues={roomIssues}
+            onClose={() => setRoomModalOpen(false)}
+            onSaveRoom={(nextRoom, nextParts) => {
+              const prevPartsCount = project.parts.length;
+              commitProject((prev) => ({
+                ...prev,
+                room: nextRoom,
+                parts: nextParts ?? prev.parts,
+              }));
+              if (nextParts && nextParts.length > 0 && prevPartsCount === 0) {
+                setTimeout(() => viewportRef.current?.focusAll(), 50);
+              }
+              const appCount = (nextParts ?? project.parts).filter(
+                (p) => p.kind === 'appliance'
+              ).length;
+              showToast(
+                nextRoom.enabled
+                  ? appCount > 0
+                    ? `Zapisano pomieszczenie ${nextRoom.widthMm}×${nextRoom.depthMm} mm (${appCount} szt. wyposażenia 3D)`
+                    : `Zapisano pomieszczenie ${nextRoom.widthMm}×${nextRoom.depthMm} mm (wys. ${nextRoom.heightMm} mm)`
+                  : 'Wyłączono podgląd pomieszczenia 3D'
+              );
+            }}
+          />
+        )}
 
-      <CutListModal
-        open={cutListOpen}
-        project={project}
-        materialsVersion={materialsVersion}
-        fastenerAuditMap={fastenerAuditMap}
-        shelfDeflectionMap={shelfDeflectionMap}
-        timberDeflectionMap={timberDeflectionMap}
-        roomIssues={roomIssues}
-        doorSwingCollisions={doorSwingCollisions}
-        drawerPulloutCollisions={drawerPulloutCollisions}
-        countertopBridgeIssues={countertopBridgeIssues}
-        collisionCount={collisionReport.pairs.length}
-        quoteSettings={quoteSettings}
-        onChangeQuoteSettings={setQuoteSettings}
-        onCaptureSnapshot={() => viewportRef.current?.captureSnapshot() ?? null}
-        onOpenClientPreview={handleOpenClientPreview}
-        onClose={() => setCutListOpen(false)}
-        onImportProject={(imported) => {
-          const importedCopy: FurnitureProject = {
-            ...imported,
-            id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            updatedAt: Date.now(),
-          };
-          setProjectStore((store) => ({
-            activeProjectId: importedCopy.id,
-            projects: [importedCopy, ...store.projects],
-          }));
-          setHistoryPast([]);
-          setHistoryFuture([]);
-          setSelectedPartId(null);
-          setSelectedPartIds([]);
-          setSelectedFastenerId(null);
-          setContextMenu(null);
-          setExplodedAmount(0);
-          setTimeout(() => viewportRef.current?.focusAll(), 40);
-          showToast(`Zaimportowano jako nowy projekt: ${importedCopy.name}`);
-        }}
-        onImportError={(msg) => showToast(msg)}
-      />
+        {cutListOpen && (
+          <CutListModal
+            open={cutListOpen}
+            project={project}
+            materialsVersion={materialsVersion}
+            fastenerAuditMap={fastenerAuditMap}
+            shelfDeflectionMap={shelfDeflectionMap}
+            timberDeflectionMap={timberDeflectionMap}
+            roomIssues={roomIssues}
+            doorSwingCollisions={doorSwingCollisions}
+            drawerPulloutCollisions={drawerPulloutCollisions}
+            countertopBridgeIssues={countertopBridgeIssues}
+            collisionCount={collisionReport.pairs.length}
+            quoteSettings={quoteSettings}
+            onChangeQuoteSettings={setQuoteSettings}
+            onCaptureSnapshot={() => viewportRef.current?.captureSnapshot() ?? null}
+            onOpenClientPreview={handleOpenClientPreview}
+            onUpdateCncToolMagazine={handleUpdateCncToolMagazine}
+            onClose={() => setCutListOpen(false)}
+            onImportProject={(imported) => {
+              const importedCopy: FurnitureProject = {
+                ...imported,
+                id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                updatedAt: Date.now(),
+              };
+              setProjectStore((store) => ({
+                activeProjectId: importedCopy.id,
+                projects: [importedCopy, ...store.projects],
+              }));
+              setHistoryPast([]);
+              setHistoryFuture([]);
+              setSelectedPartId(null);
+              setSelectedPartIds([]);
+              setSelectedFastenerId(null);
+              setContextMenu(null);
+              setExplodedAmount(0);
+              setTimeout(() => viewportRef.current?.focusAll(), 40);
+              showToast(`Zaimportowano jako nowy projekt: ${importedCopy.name}`);
+            }}
+            onImportError={(msg) => showToast(msg)}
+          />
+        )}
 
-      <StartWorkspaceModal
-        open={startModalOpen}
-        projects={projectStore.projects}
-        activeProjectId={projectStore.activeProjectId}
-        templates={mergedTemplates}
-        templatesLoading={cloudTemplatesLoading}
-        templatesError={cloudTemplatesError}
-        isCloudSignedIn={Boolean(cloudUser)}
-        skipOnStartup={skipStartModal}
-        onToggleSkipOnStartup={handleToggleSkipStartModal}
-        onClose={() => setStartModalOpen(false)}
-        onOpenCloud={() => setCloudModalOpen(true)}
-        onStartRoom={() => {
-          ensureCleanProjectForStart('Projekt pomieszczenia');
-          setStartModalOpen(false);
-          setRoomModalOpen(true);
-        }}
-        onStartCabinet={() => {
-          ensureCleanProjectForStart('Projekt mebla');
-          setStartModalOpen(false);
-          setEditingCabinetGroupId(null);
-          setCabinetBuilderOpen(true);
-        }}
-        onStartTimber={() => {
-          ensureCleanProjectForStart('Konstrukcja drewniana');
-          setStartModalOpen(false);
-          setTimberModalOpen(true);
-        }}
-        onStartSketch={() => {
-          ensureCleanProjectForStart('Projekt ze szkicu');
-          setStartModalOpen(false);
-          setSketchEditingPart(null);
-          setSketchOpen(true);
-        }}
-        onStartAddPart={() => {
-          ensureCleanProjectForStart('Własny mebel');
-          setStartModalOpen(false);
-          setAddPartOpen(true);
-        }}
-        onStartBlank={() => {
-          ensureCleanProjectForStart('Nowy projekt');
-          setStartModalOpen(false);
-        }}
-        onSelectTemplate={(tpl) => {
-          setStartModalOpen(false);
-          if (project.parts.length > 0 || project.room?.enabled) {
-            const tplCopy: FurnitureProject = {
-              ...structuredClone(tpl.project),
-              id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              updatedAt: Date.now(),
-            };
-            setProjectStore((store) => ({
-              activeProjectId: tplCopy.id,
-              projects: [tplCopy, ...store.projects],
-            }));
-            setHistoryPast([]);
-            setHistoryFuture([]);
-            setSelectedPartId(null);
-            setSelectedPartIds([]);
-            setSelectedFastenerId(null);
-            setContextMenu(null);
-            setInspectorOpen(false);
-            setExplodedAmount(0);
-            setTimeout(() => viewportRef.current?.focusAll(), 40);
-            showToast(`Wczytano szablon: ${tpl.project.name}`);
-          } else {
-            handleLoadTemplate(tpl.project);
-          }
-        }}
-        onResumeProject={(id) => {
-          setStartModalOpen(false);
-          handleSwitchProject(id);
-        }}
-      />
+        {startModalOpen && (
+          <StartWorkspaceModal
+            open={startModalOpen}
+            projects={projectStore.projects}
+            activeProjectId={projectStore.activeProjectId}
+            templates={mergedTemplates}
+            templatesLoading={cloudTemplatesLoading}
+            templatesError={cloudTemplatesError}
+            isCloudSignedIn={Boolean(cloudUser)}
+            skipOnStartup={skipStartModal}
+            onToggleSkipOnStartup={handleToggleSkipStartModal}
+            onClose={() => setStartModalOpen(false)}
+            onOpenCloud={() => setCloudModalOpen(true)}
+            onStartRoom={() => {
+              ensureCleanProjectForStart('Projekt pomieszczenia');
+              setStartModalOpen(false);
+              setRoomModalOpen(true);
+            }}
+            onStartCabinet={() => {
+              ensureCleanProjectForStart('Projekt mebla');
+              setStartModalOpen(false);
+              setEditingCabinetGroupId(null);
+              setCabinetBuilderOpen(true);
+            }}
+            onStartTimber={() => {
+              ensureCleanProjectForStart('Konstrukcja drewniana');
+              setStartModalOpen(false);
+              setTimberModalOpen(true);
+            }}
+            onStartSketch={() => {
+              ensureCleanProjectForStart('Projekt ze szkicu');
+              setStartModalOpen(false);
+              setSketchEditingPart(null);
+              setSketchOpen(true);
+            }}
+            onStartAddPart={() => {
+              ensureCleanProjectForStart('Własny mebel');
+              setStartModalOpen(false);
+              setAddPartOpen(true);
+            }}
+            onStartBlank={() => {
+              ensureCleanProjectForStart('Nowy projekt');
+              setStartModalOpen(false);
+            }}
+            onSelectTemplate={(tpl) => {
+              setStartModalOpen(false);
+              if (project.parts.length > 0 || project.room?.enabled) {
+                const tplCopy: FurnitureProject = {
+                  ...structuredClone(tpl.project),
+                  id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  updatedAt: Date.now(),
+                };
+                setProjectStore((store) => ({
+                  activeProjectId: tplCopy.id,
+                  projects: [tplCopy, ...store.projects],
+                }));
+                setHistoryPast([]);
+                setHistoryFuture([]);
+                setSelectedPartId(null);
+                setSelectedPartIds([]);
+                setSelectedFastenerId(null);
+                setContextMenu(null);
+                setInspectorOpen(false);
+                setExplodedAmount(0);
+                setTimeout(() => viewportRef.current?.focusAll(), 40);
+                showToast(`Wczytano szablon: ${tpl.project.name}`);
+              } else {
+                handleLoadTemplate(tpl.project);
+              }
+            }}
+            onResumeProject={(id) => {
+              setStartModalOpen(false);
+              handleSwitchProject(id);
+            }}
+          />
+        )}
 
-      <ShortcutsHelpModal
-        open={shortcutsOpen}
-        onClose={() => setShortcutsOpen(false)}
-      />
+        {shortcutsOpen && (
+          <ShortcutsHelpModal
+            open={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        )}
 
-      <CloudAccountModal
-        open={cloudModalOpen}
-        user={cloudUser}
-        authReady={cloudAuthReady}
-        syncStatus={cloudSyncStatus}
-        syncError={cloudSyncError}
-        cloudProjectsCount={cloudProjectsCount}
-        cloudTemplatesCount={cloudTemplates.length}
-        localProjectsCount={projectStore.projects.length}
-        customMaterialsCount={materialsConfig.customMaterials.length}
-        lastSyncedAt={lastCloudSyncedAt}
-        onClose={() => setCloudModalOpen(false)}
-        onSignInGoogle={handleCloudSignInGoogle}
-        onSignOut={handleCloudSignOut}
-        onForceUploadAll={handleCloudForceUploadAll}
-        onRetrySync={handleCloudRetrySync}
-      />
+        {cloudModalOpen && (
+          <CloudAccountModal
+            open={cloudModalOpen}
+            user={cloudUser}
+            authReady={cloudAuthReady}
+            syncStatus={cloudSyncStatus}
+            syncError={cloudSyncError}
+            cloudProjectsCount={cloudProjectsCount}
+            cloudTemplatesCount={cloudTemplates.length}
+            localProjectsCount={projectStore.projects.length}
+            customMaterialsCount={materialsConfig.customMaterials.length}
+            lastSyncedAt={lastCloudSyncedAt}
+            onClose={() => setCloudModalOpen(false)}
+            onSignInGoogle={handleCloudSignInGoogle}
+            onSignOut={handleCloudSignOut}
+            onForceUploadAll={handleCloudForceUploadAll}
+            onRetrySync={handleCloudRetrySync}
+          />
+        )}
 
-      <CommandPaletteModal
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        projects={projectStore.projects}
-        activeProjectId={projectStore.activeProjectId}
-        parts={project.parts}
-        uiMode={uiMode}
-        xrayMode={xrayMode}
-        ledUnderCabinet={ledUnderCabinet}
-        showDimensions={showDimensions}
-        magneticSnap={magneticSnap}
-        openAmount={openAmount}
-        assemblyStep={assemblyStep}
-        onOpenRoom={() => setRoomModalOpen(true)}
-        onOpenCabinetBuilder={() => {
-          setEditingCabinetGroupId(null);
-          setCabinetBuilderOpen(true);
-        }}
-        onOpenTimberBuilder={() => setTimberModalOpen(true)}
-        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-        diagnosticsCount={totalDiagnosticsCount}
-        onEnableExpertMode={() => handleChangeUiMode('expert')}
-        onOpenAddPart={() => setAddPartOpen(true)}
-        onOpenSketch2D={() => {
-          setSketchEditingPart(null);
-          setSketchOpen(true);
-        }}
-        onOpenCutList={() => setCutListOpen(true)}
-        onOpenMaterials={() => setMaterialsModalOpen(true)}
-        onOpenProjects={() => setLeftDrawerMode('projects')}
-        onOpenTemplates={() => setLeftDrawerMode('templates')}
-        onOpenPartsList={() => setLeftDrawerMode('parts')}
-        onOpenCloud={() => setCloudModalOpen(true)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onOpenStartModal={() => setStartModalOpen(true)}
-        onCreateNewProject={handleCreateNewProject}
-        onSwitchProject={handleSwitchProject}
-        onSelectAndFocusPart={(id) => {
-          const p = project.parts.find((x) => x.id === id);
-          if (p?.groupId) setActiveGroupEditId(p.groupId);
-          setSelectedPartId(id);
-          setSelectedPartIds([id]);
-          setSelectedFastenerId(null);
-          viewportRef.current?.focusPart(id);
-        }}
-        onChangeTool={(nextTool) => {
-          setTool(nextTool);
-          if (nextTool === 'screw') setExplodedAmount(0);
-        }}
-        onCameraPreset={(preset) => viewportRef.current?.setCameraPreset(preset)}
-        onFocusAll={() => viewportRef.current?.focusAll()}
-        onToggleXray={() => setXrayMode((v) => !v)}
-        onToggleLed={() => setLedUnderCabinet((v) => !v)}
-        onToggleDimensions={() => setShowDimensions((v) => !v)}
-        onToggleMagneticSnap={() => setMagneticSnap((v) => !v)}
-        onToggleOpenFronts={() => setOpenAmount((v) => (v > 0.1 ? 0 : 1))}
-        onToggleAssembly={() => setAssemblyStep((s) => (s > 0 ? 0 : 1))}
-        onToggleUiMode={() =>
-          handleChangeUiMode(uiMode === 'expert' ? 'simple' : 'expert')
-        }
-        onAutoFasteners={() => handleAutoFasteners()}
-        onSnapshot={handleSnapshot}
-        onOpenSaveProject={() => setSaveProjectModalOpen(true)}
-        onOpenSpacingLayout={() => {
-          if (selectedPartIds.length === 0 && !selectedPartId) {
-            showToast('Najpierw zaznacz element (np. stopę lub nogę stołu), który chcesz rozstawić.');
-            return;
-          }
-          setSpacingModalOpen(true);
-        }}
-      />
-
-      <TimberStructureModal
-        open={timberModalOpen}
-        parts={project.parts}
-        selectedPartIds={selectedPartIds}
-        onClose={() => setTimberModalOpen(false)}
-        onInsertStructure={handleInsertTimberStructure}
-      />
-
-      <DiagnosticsModal
-        open={diagnosticsOpen}
-        initialTab={diagnosticsInitialTab}
-        onClose={() => setDiagnosticsOpen(false)}
-        parts={project.parts}
-        fasteners={project.fasteners}
-        collisionReport={collisionReport}
-        fastenerAuditMap={fastenerAuditMap}
-        shelfDeflectionMap={shelfDeflectionMap}
-        timberDeflectionMap={timberDeflectionMap}
-        roomIssues={roomIssues}
-        doorSwingCollisions={doorSwingCollisions}
-        drawerPulloutCollisions={drawerPulloutCollisions}
-        countertopBridgeIssues={countertopBridgeIssues}
-        autoConstructorAudit={autoConstructorAudit}
-        structureProfile={structureProfile}
-        onChangeStructureProfile={setStructureProfile}
-        snowZone={snowZone}
-        onChangeSnowZone={setSnowZone}
-        autoConstructorOverlay={autoConstructorOverlay}
-        onToggleAutoConstructorOverlay={() =>
-          setAutoConstructorOverlay((v) => !v)
-        }
-        onPreviewConstructorFix={handlePreviewConstructorFix}
-        onApplyConstructorFix={handleApplyConstructorFix}
-        onApplyAllConstructorFixes={handleApplyAllConstructorFixes}
-        onRunAutoFasteners={() => handleAutoFasteners()}
-        onFocusPart={(partId, secondaryPartId, focusPointMm) => {
-          if (partId) {
-            const p = project.parts.find((x) => x.id === partId);
-            if (p?.groupId) setActiveGroupEditId(p.groupId);
-            setSelectedPartId(partId);
-            setSelectedPartIds(
-              secondaryPartId ? [partId, secondaryPartId] : [partId]
-            );
-            setSelectedFastenerId(null);
-            if (focusPointMm) {
-              viewportRef.current?.focusPoint(focusPointMm, 800);
-            } else {
-              viewportRef.current?.focusPart(partId);
+        {commandPaletteOpen && (
+          <CommandPaletteModal
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            projects={projectStore.projects}
+            activeProjectId={projectStore.activeProjectId}
+            parts={project.parts}
+            uiMode={uiMode}
+            xrayMode={xrayMode}
+            ledUnderCabinet={ledUnderCabinet}
+            showDimensions={showDimensions}
+            magneticSnap={magneticSnap}
+            openAmount={openAmount}
+            assemblyStep={assemblyStep}
+            onOpenRoom={() => setRoomModalOpen(true)}
+            onOpenCabinetBuilder={() => {
+              setEditingCabinetGroupId(null);
+              setCabinetBuilderOpen(true);
+            }}
+            onOpenTimberBuilder={() => setTimberModalOpen(true)}
+            onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+            diagnosticsCount={totalDiagnosticsCount}
+            onEnableExpertMode={() => handleChangeUiMode('expert')}
+            onOpenAddPart={() => setAddPartOpen(true)}
+            onOpenSketch2D={() => {
+              setSketchEditingPart(null);
+              setSketchOpen(true);
+            }}
+            onOpenCutList={() => setCutListOpen(true)}
+            onOpenMaterials={() => setMaterialsModalOpen(true)}
+            onOpenProjects={() => setLeftDrawerMode('projects')}
+            onOpenTemplates={() => setLeftDrawerMode('templates')}
+            onOpenPartsList={() => setLeftDrawerMode('parts')}
+            onOpenCloud={() => setCloudModalOpen(true)}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
+            onOpenStartModal={() => setStartModalOpen(true)}
+            onCreateNewProject={handleCreateNewProject}
+            onSwitchProject={handleSwitchProject}
+            onSelectAndFocusPart={(id) => {
+              const p = project.parts.find((x) => x.id === id);
+              if (p?.groupId) setActiveGroupEditId(p.groupId);
+              setSelectedPartId(id);
+              setSelectedPartIds([id]);
+              setSelectedFastenerId(null);
+              viewportRef.current?.focusPart(id);
+            }}
+            onChangeTool={(nextTool) => {
+              setTool(nextTool);
+              if (nextTool === 'screw') setExplodedAmount(0);
+            }}
+            onCameraPreset={(preset) => viewportRef.current?.setCameraPreset(preset)}
+            onFocusAll={() => viewportRef.current?.focusAll()}
+            onToggleXray={() => setXrayMode((v) => !v)}
+            onToggleLed={() => setLedUnderCabinet((v) => !v)}
+            onToggleDimensions={() => setShowDimensions((v) => !v)}
+            onToggleMagneticSnap={() => setMagneticSnap((v) => !v)}
+            onToggleOpenFronts={() => setOpenAmount((v) => (v > 0.1 ? 0 : 1))}
+            onToggleAssembly={() => setAssemblyStep((s) => (s > 0 ? 0 : 1))}
+            onToggleUiMode={() =>
+              handleChangeUiMode(uiMode === 'expert' ? 'simple' : 'expert')
             }
-          } else if (focusPointMm) {
-            viewportRef.current?.focusPoint(focusPointMm, 850);
-          }
-        }}
-        onOpenRoom={() => setRoomModalOpen(true)}
-        onOpenCutList={() => setCutListOpen(true)}
-      />
+            onAutoFasteners={() => handleAutoFasteners()}
+            onSnapshot={handleSnapshot}
+            onOpenSaveProject={() => setSaveProjectModalOpen(true)}
+            onOpenSpacingLayout={() => {
+              if (selectedPartIds.length === 0 && !selectedPartId) {
+                showToast('Najpierw zaznacz element (np. stopę lub nogę stołu), który chcesz rozstawić.');
+                return;
+              }
+              setSpacingModalOpen(true);
+            }}
+          />
+        )}
 
-      <SaveProjectModal
-        open={saveProjectModalOpen}
-        currentName={project.name}
-        partsCount={project.parts.length}
-        isCloudSignedIn={Boolean(cloudUser)}
-        onClose={() => setSaveProjectModalOpen(false)}
-        onSaveRename={handleSaveProjectRename}
-        onSaveAsCopy={handleSaveProjectAsCopy}
-      />
+        {timberModalOpen && (
+          <TimberStructureModal
+            open={timberModalOpen}
+            parts={project.parts}
+            selectedPartIds={selectedPartIds}
+            onClose={() => setTimberModalOpen(false)}
+            onInsertStructure={handleInsertTimberStructure}
+          />
+        )}
 
-      <SpacingLayoutModal
-        open={spacingModalOpen}
-        selectedParts={
-          selectedPartIds.length > 0
-            ? project.parts.filter((p) => selectedPartIds.includes(p.id))
-            : selectedPart
-              ? [selectedPart]
-              : []
-        }
-        onClose={() => setSpacingModalOpen(false)}
-        onApply={handleApplySpacingLayout}
-      />
+        {diagnosticsOpen && (
+          <DiagnosticsModal
+            open={diagnosticsOpen}
+            initialTab={diagnosticsInitialTab}
+            onClose={() => setDiagnosticsOpen(false)}
+            parts={project.parts}
+            fasteners={project.fasteners}
+            collisionReport={collisionReport}
+            fastenerAuditMap={fastenerAuditMap}
+            shelfDeflectionMap={shelfDeflectionMap}
+            timberDeflectionMap={timberDeflectionMap}
+            roomIssues={roomIssues}
+            doorSwingCollisions={doorSwingCollisions}
+            drawerPulloutCollisions={drawerPulloutCollisions}
+            countertopBridgeIssues={countertopBridgeIssues}
+            autoConstructorAudit={autoConstructorAudit}
+            structureProfile={structureProfile}
+            onChangeStructureProfile={setStructureProfile}
+            snowZone={snowZone}
+            onChangeSnowZone={setSnowZone}
+            autoConstructorOverlay={autoConstructorOverlay}
+            onToggleAutoConstructorOverlay={() =>
+              setAutoConstructorOverlay((v) => !v)
+            }
+            onPreviewConstructorFix={handlePreviewConstructorFix}
+            onApplyConstructorFix={handleApplyConstructorFix}
+            onApplyAllConstructorFixes={handleApplyAllConstructorFixes}
+            onRunAutoFasteners={() => handleAutoFasteners()}
+            onFocusPart={(partId, secondaryPartId, focusPointMm) => {
+              if (partId) {
+                const p = project.parts.find((x) => x.id === partId);
+                if (p?.groupId) setActiveGroupEditId(p.groupId);
+                setSelectedPartId(partId);
+                setSelectedPartIds(
+                  secondaryPartId ? [partId, secondaryPartId] : [partId]
+                );
+                setSelectedFastenerId(null);
+                if (focusPointMm) {
+                  viewportRef.current?.focusPoint(focusPointMm, 800);
+                } else {
+                  viewportRef.current?.focusPart(partId);
+                }
+              } else if (focusPointMm) {
+                viewportRef.current?.focusPoint(focusPointMm, 850);
+              }
+            }}
+            onOpenRoom={() => setRoomModalOpen(true)}
+            onOpenCutList={() => setCutListOpen(true)}
+          />
+        )}
 
-      {clientSharePayload && (
-        <ClientShareViewer
-          payload={clientSharePayload}
-          isPreviewFromEditor={isClientPreviewFromEditor}
-          onExitPreview={() => {
-            setClientSharePayload(null);
-            setIsClientPreviewFromEditor(false);
-          }}
-          onOpenCopyInEditor={handleOpenSharedCopyInEditor}
-        />
-      )}
+        {saveProjectModalOpen && (
+          <SaveProjectModal
+            open={saveProjectModalOpen}
+            currentName={project.name}
+            partsCount={project.parts.length}
+            isCloudSignedIn={Boolean(cloudUser)}
+            onClose={() => setSaveProjectModalOpen(false)}
+            onSaveRename={handleSaveProjectRename}
+            onSaveAsCopy={handleSaveProjectAsCopy}
+          />
+        )}
+
+        {spacingModalOpen && (
+          <SpacingLayoutModal
+            open={spacingModalOpen}
+            selectedParts={
+              selectedPartIds.length > 0
+                ? project.parts.filter((p) => selectedPartIds.includes(p.id))
+                : selectedPart
+                  ? [selectedPart]
+                  : []
+            }
+            onClose={() => setSpacingModalOpen(false)}
+            onApply={handleApplySpacingLayout}
+          />
+        )}
+
+        {clientSharePayload && (
+          <ClientShareViewer
+            payload={clientSharePayload}
+            isPreviewFromEditor={isClientPreviewFromEditor}
+            onExitPreview={() => {
+              setClientSharePayload(null);
+              setIsClientPreviewFromEditor(false);
+            }}
+            onOpenCopyInEditor={handleOpenSharedCopyInEditor}
+          />
+        )}
+      </Suspense>
 
       <PWAStatusOverlays
         needRefresh={pwa.needRefresh}

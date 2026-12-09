@@ -1,7 +1,13 @@
 import {
+  CncToolDefinition,
   FurnitureProject,
   getMaterialMeta,
 } from '../types/furniture';
+import {
+  pickDrillToolFromMagazine,
+  pickEndmillFromMagazine,
+  resolveCncMagazine,
+} from './cncSimulator';
 import {
   extractBoardDrillingMap,
   getBoardCustomHoles2D,
@@ -294,16 +300,65 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
     contourOpLines.push('');
   };
 
-  // Pre-register arch/oval cutouts, CSG customHoles, and sloped/custom outer contours
+  // Pre-register arch (true KA circular arc!) & oval cutouts, CSG customHoles, and sloped/custom outer contours
   for (const c of map.cutouts) {
-    if (c.shape === 'arch' || c.shape === 'oval') {
-      const cPts = getCutoutOutlinePointsMm(c, L, B, 24).map(
+    if (c.shape === 'arch') {
+      // Exact CW contour with true WoodWOP KA arc for the semicircular arch top (no 24-segment faceting!)
+      const cx = L / 2 + c.xMm;
+      const cy = B / 2 + c.yMm;
+      const r = Math.max(5, Math.min(c.widthMm / 2, c.heightMm));
+      const x0 = cx - c.widthMm / 2;
+      const x1 = cx + c.widthMm / 2;
+      const yBot = cy - c.heightMm / 2;
+      const yTop = cy + c.heightMm / 2;
+      const ySpring = Math.max(yBot + 1, yTop - r);
+      const cid = contourIdx++;
+      contourDefLines.push(`]${cid}`);
+      contourDefLines.push('$E0');
+      contourDefLines.push('KP');
+      contourDefLines.push(`X=${fmt(x0)}`);
+      contourDefLines.push(`Y=${fmt(yBot)}`);
+      contourDefLines.push('Z=0.0');
+      contourDefLines.push('KO=00');
+      contourDefLines.push('$E1');
+      contourDefLines.push('KL');
+      contourDefLines.push(`X=${fmt(x0)}`);
+      contourDefLines.push(`Y=${fmt(ySpring)}`);
+      contourDefLines.push('$E2');
+      contourDefLines.push('KA');
+      contourDefLines.push(`X=${fmt(x1)}`);
+      contourDefLines.push(`Y=${fmt(ySpring)}`);
+      contourDefLines.push(`R=${fmt(r)}`);
+      contourDefLines.push('DS=3'); // CW arc
+      contourDefLines.push('$E3');
+      contourDefLines.push('KL');
+      contourDefLines.push(`X=${fmt(x1)}`);
+      contourDefLines.push(`Y=${fmt(yBot)}`);
+      contourDefLines.push('$E4');
+      contourDefLines.push('KL');
+      contourDefLines.push(`X=${fmt(x0)}`);
+      contourDefLines.push(`Y=${fmt(yBot)}`);
+      contourDefLines.push('');
+
+      contourOpLines.push('<105 \\Konturfraesen\\');
+      contourOpLines.push(`EA="${cid}:0"`);
+      contourOpLines.push(`EE="${cid}:4"`);
+      contourOpLines.push('MDA="TAN"');
+      contourOpLines.push('STUFEN="0"');
+      contourOpLines.push('RK="WRKR"');
+      contourOpLines.push('T_="101"');
+      contourOpLines.push(`TI="${fmt(D + 1)}"`);
+      contourOpLines.push('XY="100"');
+      contourOpLines.push(`KM="Kontur wyciecia (luk KA): ${(c.label || 'Luk').replace(/"/g, '')}"`);
+      contourOpLines.push('');
+    } else if (c.shape === 'oval') {
+      const cPts = getCutoutOutlinePointsMm(c, L, B, 32).map(
         ([px, py]): [number, number] => [L / 2 + px, B / 2 + py]
       );
       registerWoodWopContour(
         cPts,
         'inside',
-        `Kontur wyciecia: ${c.label || (c.shape === 'arch' ? 'Luk' : 'Owal')}`
+        `Kontur wyciecia: ${c.label || 'Owal'}`
       );
     }
   }
@@ -434,7 +489,14 @@ export function generateWoodWopMpr(map: BoardDrillingMap, projectName: string): 
 
 /* ==================== 2. BIESSE bSolid / BiesseWorks (.cix) ==================== */
 
-export function generateBiesseCix(map: BoardDrillingMap, projectName: string): string {
+export function generateBiesseCix(
+  map: BoardDrillingMap,
+  projectName: string,
+  customMagazine?: CncToolDefinition[]
+): string {
+  const magazine = resolveCncMagazine(customMagazine);
+  const routerTool = pickEndmillFromMagazine(8, magazine);
+  const routerDiaFmt = fmt(routerTool.diameterMm);
   const L = map.faceWidthMm;
   const B = map.faceHeightMm;
   const D = map.thicknessMm;
@@ -477,15 +539,38 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
       const dBottom = h.yMm;
       const dTop = Math.max(0, B - h.yMm);
       const minDist = Math.min(dLeft, dRight, dBottom, dTop);
-      // Biesse side index: 1=Left(-X), 2=Top(+Y), 3=Right(+X), 4=Bottom(-Y)
-      const side = minDist === dLeft ? 1 : minDist === dTop ? 2 : minDist === dRight ? 3 : 4;
+      // BiesseWorks BH side coordinate convention:
+      // SIDE=1 (Left -X face):  local X = distance along Y (h.yMm), entry at panel X=0
+      // SIDE=2 (Top +Y face):   local X = distance along X (h.xMm), entry at panel Y=B
+      // SIDE=3 (Right +X face): local X = distance along Y (h.yMm), entry at panel X=L
+      // SIDE=4 (Bottom -Y face):local X = distance along X (h.xMm), entry at panel Y=0
+      let side = 1;
+      let bhX = 0;
+      let bhY = Math.max(0, Math.min(B, h.yMm));
+      if (minDist === dLeft) {
+        side = 1;
+        bhX = 0;
+        bhY = Math.max(0, Math.min(B, h.yMm));
+      } else if (minDist === dTop) {
+        side = 2;
+        bhX = Math.max(0, Math.min(L, h.xMm));
+        bhY = B;
+      } else if (minDist === dRight) {
+        side = 3;
+        bhX = L;
+        bhY = Math.max(0, Math.min(B, h.yMm));
+      } else {
+        side = 4;
+        bhX = Math.max(0, Math.min(L, h.xMm));
+        bhY = 0;
+      }
       lines.push('BEGIN MACRO');
       lines.push('  NAME=BH');
       lines.push(`  PARAM,NAME=ID,VALUE="BH_${opIdx++}"`);
       lines.push(`  PARAM,NAME=SIDE,VALUE=${side}`);
       lines.push('  PARAM,NAME=CRN,VALUE="1"');
-      lines.push(`  PARAM,NAME=X,VALUE=${fmt(h.xMm)}`);
-      lines.push(`  PARAM,NAME=Y,VALUE=${fmt(h.yMm)}`);
+      lines.push(`  PARAM,NAME=X,VALUE=${fmt(bhX)}`);
+      lines.push(`  PARAM,NAME=Y,VALUE=${fmt(bhY)}`);
       lines.push(`  PARAM,NAME=Z,VALUE=${fmt(D / 2)}`);
       lines.push(`  PARAM,NAME=DP,VALUE=${fmt(h.depthMm)}`);
       lines.push(`  PARAM,NAME=DIA,VALUE=${fmt(h.diameterMm)}`);
@@ -559,9 +644,44 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
       lines.push(`  PARAM,NAME=R,VALUE=${fmt(r)}`);
       lines.push('  PARAM,NAME=DIR,VALUE=dirCW');
       lines.push('END MACRO');
-    } else if (c.shape === 'arch' || c.shape === 'oval') {
+    } else if (c.shape === 'arch') {
+      // Exact Biesse ARC_EP macro for semicircular arch top (CW winding so CRC=2 cuts INSIDE)
+      const r = Math.max(5, Math.min(c.widthMm / 2, c.heightMm));
+      const x0 = cx - c.widthMm / 2;
+      const x1 = cx + c.widthMm / 2;
+      const yBot = cy - c.heightMm / 2;
+      const yTop = cy + c.heightMm / 2;
+      const ySpring = Math.max(yBot + 1, yTop - r);
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=START_POINT');
+      lines.push(`  PARAM,NAME=X,VALUE=${fmt(x0)}`);
+      lines.push(`  PARAM,NAME=Y,VALUE=${fmt(yBot)}`);
+      lines.push('END MACRO');
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=LINE_EP');
+      lines.push(`  PARAM,NAME=XE,VALUE=${fmt(x0)}`);
+      lines.push(`  PARAM,NAME=YE,VALUE=${fmt(ySpring)}`);
+      lines.push('END MACRO');
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=ARC_EP');
+      lines.push(`  PARAM,NAME=XE,VALUE=${fmt(x1)}`);
+      lines.push(`  PARAM,NAME=YE,VALUE=${fmt(ySpring)}`);
+      lines.push(`  PARAM,NAME=R,VALUE=${fmt(r)}`);
+      lines.push('  PARAM,NAME=DIR,VALUE=dirCW');
+      lines.push('END MACRO');
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=LINE_EP');
+      lines.push(`  PARAM,NAME=XE,VALUE=${fmt(x1)}`);
+      lines.push(`  PARAM,NAME=YE,VALUE=${fmt(yBot)}`);
+      lines.push('END MACRO');
+      lines.push('BEGIN MACRO');
+      lines.push('  NAME=LINE_EP');
+      lines.push(`  PARAM,NAME=XE,VALUE=${fmt(x0)}`);
+      lines.push(`  PARAM,NAME=YE,VALUE=${fmt(yBot)}`);
+      lines.push('END MACRO');
+    } else if (c.shape === 'oval') {
       const cPts = ensureRingCW(
-        getCutoutOutlinePointsMm(c, L, B, 24).map(([px, py]): [number, number] => [
+        getCutoutOutlinePointsMm(c, L, B, 32).map(([px, py]): [number, number] => [
           L / 2 + px,
           B / 2 + py,
         ])
@@ -616,7 +736,11 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
     lines.push('  PARAM,NAME=SIDE,VALUE=0');
     lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
     lines.push('  PARAM,NAME=CRC,VALUE=2');
-    lines.push('  PARAM,NAME=DIA,VALUE=8');
+    lines.push(`  PARAM,NAME=DIA,VALUE=${routerDiaFmt}`);
+    lines.push('  PARAM,NAME=TIN,VALUE=1');
+    lines.push('  PARAM,NAME=TOUT,VALUE=1');
+    lines.push('  PARAM,NAME=LTI,VALUE=6');
+    lines.push('  PARAM,NAME=LTO,VALUE=6');
     lines.push('  PARAM,NAME=THR,VALUE=YES');
     lines.push('END MACRO');
     lines.push('');
@@ -658,7 +782,11 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
     lines.push('  PARAM,NAME=SIDE,VALUE=0');
     lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
     lines.push('  PARAM,NAME=CRC,VALUE=2');
-    lines.push('  PARAM,NAME=DIA,VALUE=8');
+    lines.push(`  PARAM,NAME=DIA,VALUE=${routerDiaFmt}`);
+    lines.push('  PARAM,NAME=TIN,VALUE=1');
+    lines.push('  PARAM,NAME=TOUT,VALUE=1');
+    lines.push('  PARAM,NAME=LTI,VALUE=6');
+    lines.push('  PARAM,NAME=LTO,VALUE=6');
     lines.push('  PARAM,NAME=THR,VALUE=YES');
     lines.push('END MACRO');
     lines.push('');
@@ -699,7 +827,11 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
       lines.push('  PARAM,NAME=SIDE,VALUE=0');
       lines.push(`  PARAM,NAME=DP,VALUE=${fmt(D + 1)}`);
       lines.push('  PARAM,NAME=CRC,VALUE=2');
-      lines.push('  PARAM,NAME=DIA,VALUE=8');
+      lines.push(`  PARAM,NAME=DIA,VALUE=${routerDiaFmt}`);
+      lines.push('  PARAM,NAME=TIN,VALUE=1');
+      lines.push('  PARAM,NAME=TOUT,VALUE=1');
+      lines.push('  PARAM,NAME=LTI,VALUE=6');
+      lines.push('  PARAM,NAME=LTO,VALUE=6');
       lines.push('  PARAM,NAME=THR,VALUE=YES');
       lines.push('END MACRO');
       lines.push('');
@@ -711,7 +843,28 @@ export function generateBiesseCix(map: BoardDrillingMap, projectName: string): s
 
 /* ==================== 3. ISO G-CODE (.nc) ==================== */
 
-export function generateIsoGCode(map: BoardDrillingMap, projectName: string): string {
+export interface IsoGCodeOptions {
+  /** Emit safety holding tabs (bridges) on the final through-pass of cutouts & outer contours */
+  holdingTabs?: boolean;
+  /** Width of each holding tab in mm (default 8 mm) */
+  tabWidthMm?: number;
+  /** Remaining bridge thickness left at the bottom of the board in mm (default 2.5 mm) */
+  tabHeightMm?: number;
+  /** Lead-in / lead-out tangential offset distance in mm (default 6 mm) */
+  leadInMm?: number;
+}
+
+export function generateIsoGCode(
+  map: BoardDrillingMap,
+  projectName: string,
+  customMagazine?: CncToolDefinition[],
+  options?: IsoGCodeOptions
+): string {
+  const magazine = resolveCncMagazine(customMagazine);
+  const holdingTabs = options?.holdingTabs ?? true;
+  const tabWidthMm = Math.max(4, options?.tabWidthMm ?? 8);
+  const tabHeightMm = Math.max(1.5, Math.min(5, options?.tabHeightMm ?? 2.5));
+  const leadInMm = Math.max(0, options?.leadInMm ?? 6);
   const L = map.faceWidthMm;
   const B = map.faceHeightMm;
   const D = map.thicknessMm;
@@ -735,15 +888,14 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
   if (edgeHolesCount > 0) {
     lines.push(`(UWAGA OPERATORA: POMINIETO ${edgeHolesCount} OTW. KRAWEDZIOWYCH - FREZARKA 3-OSIOWA WYMAGA WIERTARKI POZIOMEJ LUB PRZYRZADU)`);
   }
-  if (map.part.kind === 'sloped' || map.part.kind === 'custom') {
-    lines.push(`(UWAGA MOCOWANIE: KONTUR ZEWNETRZNY BEZ MOSTKOW - ZAPEWNIJ PRZYSSAWKI LUB STOL PROZNIOWY)`);
+  if (holdingTabs) {
+    lines.push(`(BEZPIECZENSTWO: MOSTKI TRZYMAJACE ${fmt(tabWidthMm)}x${fmt(tabHeightMm)} mm + WEJSCIE LEAD-IN ${fmt(leadInMm)} mm)`);
   }
   lines.push('G21 G90 G17 G40 G49 G80');
   lines.push('G54');
   lines.push(`G00 Z${fmt(safeZ)}`);
   lines.push('');
 
-  let toolNum = 1;
   const emitVerticalDrillGroup = (groupHoles: typeof map.holes, faceLabel: string) => {
     const verticalByDia = new Map<number, typeof map.holes>();
     for (const h of groupHoles) {
@@ -753,10 +905,12 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
       verticalByDia.set(d, arr);
     }
     for (const [dia, holes] of Array.from(verticalByDia.entries()).sort((a, b) => a[0] - b[0])) {
-      const rpm = dia >= 25 ? 6000 : dia >= 12 ? 9000 : 14000;
-      const feed = dia >= 25 ? 600 : 1200;
-      lines.push(`(WIERCENIE PIONOWE [${faceLabel}] FI ${fmt(dia)} mm - ${holes.length} OTW.)`);
-      lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
+      const magTool = pickDrillToolFromMagazine(dia, magazine);
+      const rpm = magTool.rpm;
+      const feed = magTool.plungeMmMin;
+      const tNum = magTool.toolNumber;
+      lines.push(`(WIERCENIE PIONOWE [${faceLabel}] FI ${fmt(dia)} mm - ${holes.length} OTW. | ${magTool.name.replace(/[()]/g, '')})`);
+      lines.push(`T${String(tNum).padStart(2, '0')} M06`);
       lines.push(`S${rpm} M03`);
       lines.push(`G00 Z${fmt(safeZ)}`);
 
@@ -764,13 +918,12 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
         const zDepth = -Math.min(D + 1.5, h.depthMm);
         lines.push(`(OTWOR: ${h.label.replace(/[()]/g, '')})`);
         lines.push(`G00 X${fmt(h.xMm)} Y${fmt(h.yMm)}`);
-        lines.push(`G83 X${fmt(h.xMm)} Y${fmt(h.yMm)} Z${fmt(zDepth)} R${fmt(retractZ)} Q6 F${feed}`);
+        lines.push(`G83 X${fmt(h.xMm)} Y${fmt(h.yMm)} Z${fmt(zDepth)} R${fmt(retractZ)} Q${fmt(magTool.stepdownMm)} F${feed}`);
       }
       lines.push('G80');
       lines.push(`G00 Z${fmt(safeZ)}`);
       lines.push('M05');
       lines.push('');
-      toolNum++;
     }
   };
 
@@ -834,12 +987,13 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
     }
   };
 
-  // Dedicated Ø4 mm endmill for narrow 4 mm HDF dado grooves (never over-cut 4 mm dado with a Ø6 mm cutter!)
+  // Dedicated endmill for narrow <= 5.5 mm HDF dado grooves
   if (dado && map.part.dadoGroove?.enabled && dado.widthMm <= 5.5) {
-    const dadoToolDia = Math.min(4, Math.max(3, dado.widthMm));
-    lines.push(`(FREZOWANIE NUTU HDF - DEDYKOWANY FREZ PALCOWY FI ${fmt(dadoToolDia)} mm)`);
-    lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
-    lines.push('S18000 M03');
+    const dadoMill = pickEndmillFromMagazine(dado.widthMm, magazine);
+    const dadoToolDia = Math.min(dadoMill.diameterMm, Math.max(3, dado.widthMm));
+    lines.push(`(FREZOWANIE NUTU HDF - ${dadoMill.name.replace(/[()]/g, '')} FI ${fmt(dadoToolDia)} mm)`);
+    lines.push(`T${String(dadoMill.toolNumber).padStart(2, '0')} M06`);
+    lines.push(`S${dadoMill.rpm} M03`);
     lines.push(`G00 Z${fmt(safeZ)}`);
     emitSlotExactWidth(
       dado.x1,
@@ -853,7 +1007,6 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
     );
     lines.push('M05');
     lines.push('');
-    toolNum++;
   }
 
   const hasWideDado = Boolean(dado && map.part.dadoGroove?.enabled && dado.widthMm > 5.5);
@@ -865,9 +1018,10 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
     map.part.kind === 'custom';
 
   if (hasRouting) {
-    lines.push(`(FREZOWANIE KANALOW LED I WYCINANIE KONTUROW - FREZ PALCOWY FI 6 mm)`);
-    lines.push(`T${String(toolNum).padStart(2, '0')} M06`);
-    lines.push('S18000 M03');
+    const routerMill = pickEndmillFromMagazine(6, magazine);
+    lines.push(`(FREZOWANIE KANALOW LED I WYCINANIE KONTUROW - ${routerMill.name.replace(/[()]/g, '')})`);
+    lines.push(`T${String(routerMill.toolNumber).padStart(2, '0')} M06`);
+    lines.push(`S${routerMill.rpm} M03`);
     lines.push(`G00 Z${fmt(safeZ)}`);
 
     if (hasWideDado && dado) {
@@ -878,7 +1032,7 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
         dado.y2,
         dado.depthMm,
         dado.widthMm,
-        6,
+        routerMill.diameterMm,
         `NUT SZEROKI ${dado.widthMm}x${dado.depthMm} mm`
       );
     }
@@ -890,35 +1044,96 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
         led.y2,
         led.depthMm,
         led.widthMm,
-        6,
+        routerMill.diameterMm,
         `FREZ PROFIL LED ${led.widthMm}x${led.depthMm} mm`
       );
     }
 
-    const toolRadiusMm = 3; // Ø6 mm endmill centerline offset (G40 active)
+    const toolRadiusMm = routerMill.diameterMm * 0.5; // endmill centerline offset (G40 active)
+    const tabZ = -Math.max(1, D - tabHeightMm);
+
+    const emitSegmentWithOptionalTab = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      z: number,
+      feedMmMin: number,
+      putTab: boolean
+    ) => {
+      const segLen = Math.hypot(x2 - x1, y2 - y1);
+      if (!putTab || !holdingTabs || segLen < tabWidthMm * 2.5 || z >= tabZ - 0.1) {
+        lines.push(`G01 X${fmt(x2)} Y${fmt(y2)} F${feedMmMin}`);
+        return;
+      }
+      const midT = 0.5;
+      const halfSpanT = (tabWidthMm * 0.5) / segLen;
+      const tStart = midT - halfSpanT;
+      const tEnd = midT + halfSpanT;
+      const tx1 = x1 + (x2 - x1) * tStart;
+      const ty1 = y1 + (y2 - y1) * tStart;
+      const tx2 = x1 + (x2 - x1) * tEnd;
+      const ty2 = y1 + (y2 - y1) * tEnd;
+      lines.push(`G01 X${fmt(tx1)} Y${fmt(ty1)} F${feedMmMin}`);
+      lines.push(`(MOSTEK TRZYMAJACY ${fmt(tabWidthMm)}x${fmt(tabHeightMm)} mm)`);
+      lines.push(`G01 Z${fmt(tabZ)} F1200`);
+      lines.push(`G01 X${fmt(tx2)} Y${fmt(ty2)} F${feedMmMin}`);
+      lines.push(`G01 Z${fmt(z)} F900`);
+      lines.push(`G01 X${fmt(x2)} Y${fmt(y2)} F${feedMmMin}`);
+    };
+
     const emitRampedClosedLoop = (
       ring: [number, number][],
       cutDepth: number,
       passes: number,
-      feedMmMin: number
+      feedMmMin: number,
+      side: 'inside' | 'outside'
     ) => {
       if (ring.length < 3) return;
-      lines.push(`G00 X${fmt(ring[0][0])} Y${fmt(ring[0][1])}`);
+      // Compute safe lead-in point offset toward the waste side of edge 0->1
+      const [x0, y0] = ring[0];
+      const [x1, y1] = ring[1];
+      const eDx = x1 - x0;
+      const eDy = y1 - y0;
+      const eLen = Math.hypot(eDx, eDy) || 1;
+      // Right normal of travel: (eDy, -eDx)/eLen -> waste side for both CW-inside & CCW-outside!
+      const wasteNx = eDy / eLen;
+      const wasteNy = -eDx / eLen;
+      const effLead = Math.min(leadInMm, eLen * 0.35);
+      const leadX = x0 + wasteNx * effLead;
+      const leadY = y0 + wasteNy * effLead;
+
+      lines.push(`G00 X${fmt(leadX)} Y${fmt(leadY)}`);
       lines.push(`G00 Z${fmt(retractZ)}`);
       lines.push('G01 Z1 F1200');
       for (let p = 1; p <= passes; p++) {
         const z = -(cutDepth * p) / passes;
-        // Ramp smoothly down along first edge ring[0] -> ring[1] instead of stationary vertical plunge
-        lines.push(`G01 X${fmt(ring[1][0])} Y${fmt(ring[1][1])} Z${fmt(z)} F900`);
+        const isFinalPass = p === passes;
+        // Lead-in ramp from waste side onto contour start point ring[0]
+        if (effLead > 0.5) {
+          lines.push(`(LEAD-IN ${side.toUpperCase()} -> KONTUR)`);
+          lines.push(`G01 X${fmt(x0)} Y${fmt(y0)} Z${fmt(z * 0.5)} F900`);
+        }
+        // Ramp smoothly down along first edge ring[0] -> ring[1]
+        lines.push(`G01 X${fmt(x1)} Y${fmt(y1)} Z${fmt(z)} F900`);
+        let prevX = x1;
+        let prevY = y1;
+        const tabEvery = Math.max(1, Math.floor(ring.length / 2));
         for (let i = 2; i <= ring.length; i++) {
           const [px, py] = ring[i % ring.length];
-          lines.push(`G01 X${fmt(px)} Y${fmt(py)} F${feedMmMin}`);
+          const placeTab = isFinalPass && (i % tabEvery === 0);
+          emitSegmentWithOptionalTab(prevX, prevY, px, py, z, feedMmMin, placeTab);
+          prevX = px;
+          prevY = py;
         }
         // Finish-pass over the ramp segment ring[0] -> ring[1] at full pass depth z
-        lines.push(`G01 X${fmt(ring[1][0])} Y${fmt(ring[1][1])} F${feedMmMin}`);
-        // Return cleanly to ring[0] only on intermediate passes if needed; loop closes cleanly via ramp
+        emitSegmentWithOptionalTab(prevX, prevY, x1, y1, z, feedMmMin, false);
         if (p < passes) {
-          lines.push(`G01 X${fmt(ring[0][0])} Y${fmt(ring[0][1])} F${feedMmMin}`);
+          lines.push(`G01 X${fmt(x0)} Y${fmt(y0)} F${feedMmMin}`);
+        } else if (effLead > 0.5) {
+          // Clean tangential lead-out onto waste side before retracting Z
+          lines.push(`(LEAD-OUT NA ODPAD)`);
+          lines.push(`G01 X${fmt(x1 + wasteNx * effLead)} Y${fmt(y1 + wasteNy * effLead)} F${feedMmMin}`);
         }
       }
     };
@@ -931,21 +1146,50 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
       lines.push(`(WYCIECIE WEWNETRZNE [KOMPENSACJA -R${toolRadiusMm}mm]: ${(c.label || c.shape).replace(/[()]/g, '')})`);
       if (c.shape === 'circle') {
         const r = Math.max(0.5, (c.diameterMm ?? c.widthMm) / 2 - toolRadiusMm);
-        lines.push(`G00 X${fmt(cx + r)} Y${fmt(cy)}`);
+        const leadR = Math.max(0, r - Math.min(leadInMm, r * 0.4));
+        lines.push(`G00 X${fmt(cx + leadR)} Y${fmt(cy)}`);
         lines.push(`G00 Z${fmt(retractZ)}`);
         lines.push('G01 Z1 F1200');
+        lines.push(`G01 X${fmt(cx + r)} Y${fmt(cy)} F1200`);
         for (let p = 1; p <= passes; p++) {
           const z = -(cutDepth * p) / passes;
           // Helical ramp entry around full circle, followed by flat cleanup pass at z
           lines.push(`G02 X${fmt(cx + r)} Y${fmt(cy)} Z${fmt(z)} I${fmt(-r)} J0 F1400`);
           lines.push(`G02 X${fmt(cx + r)} Y${fmt(cy)} I${fmt(-r)} J0 F2000`);
         }
-      } else if (c.shape === 'arch' || c.shape === 'oval') {
-        const rawPts = getCutoutOutlinePointsMm(c, L, B, 24).map(
+        // Lead-out back toward center before Z retract
+        lines.push(`G01 X${fmt(cx + leadR)} Y${fmt(cy)} F1600`);
+      } else if (c.shape === 'arch') {
+        // Exact G02 circular arc interpolation for arch top (CW winding compensated by -R)
+        const r = Math.max(2, Math.min(c.widthMm / 2, c.heightMm) - toolRadiusMm);
+        const halfW = Math.max(2, c.widthMm / 2 - toolRadiusMm);
+        const halfH = Math.max(2, c.heightMm / 2 - toolRadiusMm);
+        const x0 = cx - halfW;
+        const x1 = cx + halfW;
+        const yBot = cy - halfH;
+        const yTop = cy + halfH;
+        const ySpring = Math.max(yBot + 1, yTop - r);
+        lines.push(`(LUK G02 INTERPOLACJA KOLOWA R=${fmt(r)} mm)`);
+        lines.push(`G00 X${fmt(cx)} Y${fmt(yBot + Math.min(leadInMm, halfH * 0.4))}`);
+        lines.push(`G00 Z${fmt(retractZ)}`);
+        lines.push('G01 Z1 F1200');
+        for (let p = 1; p <= passes; p++) {
+          const z = -(cutDepth * p) / passes;
+          const isFinalPass = p === passes;
+          lines.push(`G01 X${fmt(x0)} Y${fmt(yBot)} Z${fmt(z)} F900`);
+          emitSegmentWithOptionalTab(x0, yBot, x0, ySpring, z, 2200, isFinalPass);
+          // True CW circular arc from (x0, ySpring) to (x1, ySpring) around center (cx, ySpring)
+          lines.push(`G02 X${fmt(x1)} Y${fmt(ySpring)} I${fmt(cx - x0)} J0 F2000`);
+          emitSegmentWithOptionalTab(x1, ySpring, x1, yBot, z, 2200, isFinalPass);
+          emitSegmentWithOptionalTab(x1, yBot, x0, yBot, z, 2200, false);
+        }
+        lines.push(`G01 X${fmt(cx)} Y${fmt(yBot + Math.min(leadInMm, halfH * 0.4))} F1800`);
+      } else if (c.shape === 'oval') {
+        const rawPts = getCutoutOutlinePointsMm(c, L, B, 32).map(
           ([px, py]): [number, number] => [L / 2 + px, B / 2 + py]
         );
         const compensated = ensureRingCW(safeOffsetCncRing(rawPts, -toolRadiusMm));
-        emitRampedClosedLoop(compensated, cutDepth, passes, 2200);
+        emitRampedClosedLoop(compensated, cutDepth, passes, 2200, 'inside');
       } else {
         const halfW = Math.max(0.5, c.widthMm / 2 - toolRadiusMm);
         const halfH = Math.max(0.5, c.heightMm / 2 - toolRadiusMm);
@@ -959,7 +1203,7 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
           [x1, y1],
           [x1, y0],
         ];
-        emitRampedClosedLoop(rectCw, cutDepth, passes, 2200);
+        emitRampedClosedLoop(rectCw, cutDepth, passes, 2200, 'inside');
       }
       lines.push(`G00 Z${fmt(safeZ)}`);
     }
@@ -973,7 +1217,7 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
       const passes = Math.max(2, Math.ceil(cutDepth / 6));
       const compensatedHole = ensureRingCW(safeOffsetCncRing(ring, -toolRadiusMm));
       lines.push(`(OTWOR WEWNETRZNY CSG #${hi + 1} [KOMPENSACJA -R${toolRadiusMm}mm])`);
-      emitRampedClosedLoop(compensatedHole, cutDepth, passes, 2200);
+      emitRampedClosedLoop(compensatedHole, cutDepth, passes, 2200, 'inside');
       lines.push(`G00 Z${fmt(safeZ)}`);
     }
 
@@ -985,7 +1229,7 @@ export function generateIsoGCode(map: BoardDrillingMap, projectName: string): st
         const passes = Math.max(2, Math.ceil(cutDepth / 6));
         const compensatedOuter = ensureRingCCW(safeOffsetCncRing(poly, +toolRadiusMm));
         lines.push(`(KONTUR ZEWNETRZNY SKOS / KSZTALT 2D [KOMPENSACJA +R${toolRadiusMm}mm])`);
-        emitRampedClosedLoop(compensatedOuter, cutDepth, passes, 2400);
+        emitRampedClosedLoop(compensatedOuter, cutDepth, passes, 2400, 'outside');
         lines.push(`G00 Z${fmt(safeZ)}`);
       }
     }
@@ -1003,14 +1247,15 @@ export function exportSingleBoardCnc(
   map: BoardDrillingMap,
   projectName: string,
   format: CncMachineFormat,
-  boardIndex: number
+  boardIndex: number,
+  customMagazine?: CncToolDefinition[]
 ): string {
   const code =
     format === 'mpr'
       ? generateWoodWopMpr(map, projectName)
       : format === 'cix'
-        ? generateBiesseCix(map, projectName)
-        : generateIsoGCode(map, projectName);
+        ? generateBiesseCix(map, projectName, customMagazine)
+        : generateIsoGCode(map, projectName, customMagazine);
   const filename = `${String(boardIndex).padStart(2, '0')}_${sanitizeFileSlug(map.part.name)}_${map.faceWidthMm}x${map.faceHeightMm}.${format}`;
   triggerDownload(new Blob([code], { type: 'text/plain;charset=utf-8' }), filename);
   return filename;
@@ -1054,8 +1299,8 @@ export function exportProjectCncZip(
       format === 'mpr'
         ? generateWoodWopMpr(map, project.name)
         : format === 'cix'
-          ? generateBiesseCix(map, project.name)
-          : generateIsoGCode(map, project.name);
+          ? generateBiesseCix(map, project.name, project.cncToolMagazine)
+          : generateIsoGCode(map, project.name, project.cncToolMagazine);
     const fileName = `${String(idx + 1).padStart(2, '0')}_${sanitizeFileSlug(part.name)}_${map.faceWidthMm}x${map.faceHeightMm}.${format}`;
     entries.push({ name: fileName, content: code });
     const warnStr = map.warnings && map.warnings.length > 0 ? `  [UWAGA: ${map.warnings.join('; ')}]` : '';

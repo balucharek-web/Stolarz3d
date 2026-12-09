@@ -31,6 +31,11 @@ import {
   type MaterialNestingResult,
 } from './nesting';
 import { buildAssemblyPlan } from './assembly';
+import {
+  getCatalogHardwareBySku,
+  summarizeCatalogHardwareBom,
+  type CatalogHardwareBomLine,
+} from './hardwareCatalog';
 
 export interface DrillHole2D {
   id: string;
@@ -103,6 +108,8 @@ export interface HardwareBomSummary {
   fastenersTotal: number;
   appliancesCount: number;
   appliancesCostPln: number;
+  catalogHardwareLines?: CatalogHardwareBomLine[];
+  catalogHardwareCostPln?: number;
 }
 
 export interface CncMachiningSummary {
@@ -949,6 +956,33 @@ export function extractBoardDrillingMap(
     }
   }
 
+  // Branded Hardware Catalog CNC drilling patterns (Blum / Hettich / Simpson / Rothoblaas)
+  if (part.catalogHardwareSku) {
+    const catalogHw = getCatalogHardwareBySku(part.catalogHardwareSku);
+    if (catalogHw && catalogHw.drillingPattern.length > 0) {
+      const refY = Math.min(faceH - 40, Math.max(40, faceH * 0.5));
+      for (const dp of catalogHw.drillingPattern) {
+        const hx = Math.round(Math.max(8, Math.min(faceW - 8, dp.edgeOffsetMm)) * 10) / 10;
+        const hy = Math.round(Math.max(8, Math.min(faceH - 8, refY + dp.pitchOffsetMm)) * 10) / 10;
+        holes.push({
+          id: `${part.id}_cat_${catalogHw.sku}_${dp.label.replace(/\s+/g, '_')}`,
+          xMm: hx,
+          yMm: hy,
+          diameterMm: dp.diameterMm,
+          depthMm: Math.min(dp.depthMm, Math.max(5, Math.round(thickness - 2))),
+          face: 'Tył/Wnętrze',
+          kind:
+            dp.diameterMm >= 30
+              ? 'hinge_cup'
+              : dp.diameterMm === 5
+                ? 'shelf_pin'
+                : 'screw',
+          label: `${catalogHw.brand} ${catalogHw.sku}: ${dp.label}`,
+        });
+      }
+    }
+  }
+
   // Optional Pre-Edge-Banding CNC Nesting Coordinate Offset:
   // When drilling/routing raw saw-cut panels BEFORE applying 2 mm (or 0.8 mm) ABS edge banding,
   // shift faceW/faceH and every hole's X/Y by the exact ABS deduction on each banded edge!
@@ -1306,6 +1340,7 @@ export function computeCommercialQuote(
       miterJointsCount * (settings.countertopMiterJointPricePln ?? 120)
   );
 
+  const catalogBom = summarizeCatalogHardwareBom(project.parts);
   const cuttingCostPln = Math.round(cuttingLinearM * settings.cuttingPricePerMbPln);
   const edgeBandingCostPln = Math.round(edgeBandingOrderLinearM * settings.edgeBandingPricePerMbPln);
   const hardwareCostPln = Math.round(
@@ -1328,7 +1363,8 @@ export function computeCommercialQuote(
       plinthSealLinearM * plinthSealPrice +
       countertopBoltsCount * countertopBoltPrice +
       fastenersTotal * settings.fastenerPricePln +
-      appliancesCostPln
+      appliancesCostPln +
+      catalogBom.totalPln
   );
   const laborCostPln = Math.round(settings.laborHours * settings.laborRatePln);
   const subtotalPln =
@@ -1368,6 +1404,8 @@ export function computeCommercialQuote(
       fastenersTotal,
       appliancesCount,
       appliancesCostPln,
+      catalogHardwareLines: catalogBom.lines,
+      catalogHardwareCostPln: catalogBom.totalPln,
     },
     sheetsCostPln,
     linearBarsCount,

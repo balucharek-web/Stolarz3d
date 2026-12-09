@@ -1,5 +1,6 @@
 import React from 'react';
 import { Keyboard, Mouse, Smartphone, X } from 'lucide-react';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface ShortcutsHelpModalProps {
   open: boolean;
@@ -26,16 +27,23 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
   open,
   onClose,
 }) => {
+  const { dialogRef, dialogProps } = useModalA11y(open, onClose, 'shortcuts-help-modal');
+
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-5 backdrop-blur-[3px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 sm:p-5"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="studio-sheet animate-studio-pop w-full max-w-xl max-h-[88dvh] rounded-3xl text-zinc-100 flex flex-col overflow-hidden">
+      <div
+        ref={dialogRef}
+        {...dialogProps}
+        aria-label="Sterowanie i skróty klawiszowe"
+        className="studio-sheet animate-studio-pop w-full max-w-xl max-h-[88dvh] rounded-3xl text-zinc-100 flex flex-col overflow-hidden focus:outline-none"
+      >
         <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4 shrink-0">
           <div className="flex items-center gap-2.5">
             <Keyboard className="h-4 w-4 text-amber-400" />

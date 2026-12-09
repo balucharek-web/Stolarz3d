@@ -46,6 +46,21 @@ import {
   isValidDxfString,
 } from '../dxfExport';
 import { parseVcbInput } from '../../components/CadVcbOverlay';
+import {
+  getCatalogHardwareBySku,
+  PRO_HARDWARE_CATALOG,
+  summarizeCatalogHardwareBom,
+} from '../hardwareCatalog';
+import { generateHundeggerBtlx, generateIfc4Bim } from '../timberBimExport';
+import { buildWorkshopPartCardsHtml } from '../workshopCardsPdf';
+import {
+  buildCsgJoineryBeamGeometry,
+  buildMiteredPanelGeometry,
+} from '../csgJoinery';
+import {
+  DEFAULT_CNC_TOOL_MAGAZINE,
+  simulateBoardCncToolpath,
+} from '../cncSimulator';
 
 function makePart(overrides: Partial<FurniturePart> & { id: string }): FurniturePart {
   return {
@@ -817,4 +832,189 @@ describe('9. Independent Group & Part Duplication Isolation', () => {
     expect(mirroredInPlace.groupId).toBe('Ściana 1');
   });
 });
+
+describe('10. Professional CAD/CAM Suite (Catalog, BTLx/IFC4, 2D Cards, 3D CSG, CNC Simulator)', () => {
+  it('resolves Blum/Hettich/Simpson hardware catalog SKUs, computes BOM totals, and emits CNC holes', () => {
+    expect(PRO_HARDWARE_CATALOG.length).toBeGreaterThanOrEqual(12);
+    const blumHinge = getCatalogHardwareBySku('BLUM-71B3550');
+    expect(blumHinge).toBeDefined();
+    expect(blumHinge!.brand).toBe('Blum');
+
+    const frontPart = makePart({
+      id: 'door_blum',
+      name: 'Front Blum',
+      kind: 'door',
+      width: 500,
+      height: 700,
+      depth: 18,
+      position: [0, 350, 0],
+      catalogHardwareSku: 'BLUM-71B3550',
+    });
+    const drawerPart = makePart({
+      id: 'drawer_movento',
+      name: 'Szuflada Movento',
+      kind: 'panel',
+      width: 550,
+      height: 140,
+      depth: 450,
+      position: [0, 150, 0],
+      catalogHardwareSku: 'BLUM-760H5000S',
+    });
+
+    const bom = summarizeCatalogHardwareBom([frontPart, drawerPart]);
+    expect(bom.lines.length).toBe(2);
+    expect(bom.totalPln).toBe(
+      blumHinge!.pricePln * 2 + getCatalogHardwareBySku('BLUM-760H5000S')!.pricePln
+    );
+
+    const proj = makeProject([frontPart, drawerPart]);
+    const drillMap = extractBoardDrillingMap(frontPart, proj.parts, proj.fasteners);
+    expect(drillMap.holes.some((h) => h.label.includes('BLUM-71B3550'))).toBe(true);
+    expect(drillMap.holes.some((h) => h.diameterMm === 35)).toBe(true);
+  });
+
+  it('exports valid design2machine BTLx 2.1 XML and ISO 10303-21 IFC4 BIM STEP files', () => {
+    const beam = makePart({
+      id: 'rafter_1',
+      name: 'Krokiew główna',
+      kind: 'profile',
+      width: 80,
+      height: 160,
+      depth: 2600,
+      position: [0, 2200, 0],
+      materialId: 'timber_spruce_c24',
+      joinery: [
+        {
+          id: 'j1',
+          kind: 'dovetail_tenon',
+          end: 'start',
+          face: 'front',
+          lengthMm: 60,
+          depthMm: 28,
+        },
+        {
+          id: 'j2',
+          kind: 'birdsmouth',
+          end: 'end',
+          face: 'bottom',
+          lengthMm: 110,
+          depthMm: 35,
+        },
+      ],
+    });
+    const post = makePart({
+      id: 'post_1',
+      name: 'Słup narożny',
+      kind: 'profile',
+      width: 120,
+      height: 2400,
+      depth: 120,
+      position: [-600, 1200, 0],
+      materialId: 'timber_spruce_c24',
+    });
+    const proj = makeProject([beam, post]);
+
+    const btlx = generateHundeggerBtlx(proj);
+    expect(btlx).toContain('<?xml version="1.0"');
+    expect(btlx).toContain('<BTLx');
+    expect(btlx).toContain('DovetailTenon');
+    expect(btlx).toContain('Birdsmouth');
+    expect(btlx).toContain('Krokiew');
+
+    const ifc = generateIfc4Bim(proj);
+    expect(ifc).toContain('ISO-10303-21;');
+    expect(ifc).toContain("FILE_SCHEMA(('IFC4'));");
+    expect(ifc).toContain('IFCBEAM');
+    expect(ifc).toContain('IFCCOLUMN');
+    expect(ifc).toContain('Pset_Stolarz3D');
+    expect(ifc).toContain('END-ISO-10303-21;');
+  });
+
+  it('generates multi-page A4 workshop drawing cards HTML for both panels and timber beams', () => {
+    const panel = makePart({
+      id: 'p_card',
+      name: 'Bok szafki',
+      width: 18,
+      height: 720,
+      depth: 560,
+      position: [0, 360, 0],
+      edgeBanding: { thicknessMm: 2, top: true, bottom: false, left: false, right: false },
+    });
+    const beam = makePart({
+      id: 'b_card',
+      name: 'Krokiew A',
+      kind: 'profile',
+      width: 80,
+      height: 160,
+      depth: 2400,
+      position: [500, 1500, 0],
+      materialId: 'timber_spruce_c24',
+    });
+    const proj = makeProject([panel, beam]);
+    const cutSpecs = new Map(proj.parts.map((p) => [p.id, getCarpentryCutSpec(p)]));
+    const html = buildWorkshopPartCardsHtml(proj, cutSpecs, false);
+
+    expect(html.toLowerCase()).toContain('<!doctype html>');
+    expect(html).toContain('Bok szafki');
+    expect(html).toContain('Krokiew A');
+    expect(html).toContain('A4 landscape');
+    expect(html).toContain('<svg');
+  });
+
+  it('builds watertight 3D CSG joinery beams and 45-degree mitered panels with finite coordinates', () => {
+    const beamGeo = buildCsgJoineryBeamGeometry(80, 160, 2000, [
+      { id: 'm1', kind: 'mortise', end: 'start', face: 'front', lengthMm: 90, depthMm: 40 },
+      { id: 't1', kind: 'tenon', end: 'end', face: 'front', lengthMm: 70, depthMm: 20 },
+      { id: 'dt1', kind: 'dovetail_tenon', end: 'start', face: 'back', lengthMm: 50, depthMm: 22 },
+      { id: 'bm1', kind: 'birdsmouth', end: 'end', face: 'bottom', lengthMm: 100, depthMm: 35 },
+    ]);
+    const bPos = beamGeo.getAttribute('position');
+    expect(bPos.count).toBeGreaterThan(24);
+    for (let i = 0; i < bPos.count; i++) {
+      expect(Number.isFinite(bPos.getX(i))).toBe(true);
+      expect(Number.isFinite(bPos.getY(i))).toBe(true);
+      expect(Number.isFinite(bPos.getZ(i))).toBe(true);
+    }
+    beamGeo.dispose();
+
+    const miterGeo = buildMiteredPanelGeometry(600, 18, 400, {
+      left: true,
+      right: true,
+      top: true,
+      bottom: false,
+    });
+    const mPos = miterGeo.getAttribute('position');
+    expect(mPos.count).toBeGreaterThanOrEqual(24);
+    miterGeo.dispose();
+  });
+
+  it('simulates CNC spindle toolpaths with custom tool magazine and propagates T-codes to G-Code', () => {
+    const board = makePart({
+      id: 'cnc_sim_board',
+      name: 'Bok CNC',
+      width: 18,
+      height: 720,
+      depth: 560,
+      position: [0, 360, 0],
+      catalogHardwareSku: 'BLUM-71B3550',
+      dadoGroove: { enabled: true, edge: 'back', insetMm: 16, widthMm: 4, depthMm: 8 },
+    });
+    const proj = makeProject([board]);
+    const drillMap = extractBoardDrillingMap(board, proj.parts, proj.fasteners);
+
+    const customMag = DEFAULT_CNC_TOOL_MAGAZINE.map((t) =>
+      t.toolNumber === 4 ? { ...t, toolNumber: 14, rpm: 7500 } : t
+    );
+
+    const sim = simulateBoardCncToolpath(drillMap, customMag);
+    expect(sim.segments.length).toBeGreaterThan(3);
+    expect(sim.totalCycleSec).toBeGreaterThan(0);
+    expect(sim.cuttingDistanceM).toBeGreaterThan(0);
+
+    const gcode = generateIsoGCode(drillMap, proj.name, customMag);
+    expect(gcode).toContain('T14 M06');
+    expect(gcode).toContain('S7500 M03');
+  });
+});
+
 

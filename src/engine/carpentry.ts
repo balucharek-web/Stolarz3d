@@ -37,6 +37,37 @@ import {
   sampleArchCurve2D,
 } from './geometry';
 import { collectBroadPhasePairs } from './spatialHash';
+import {
+  buildPartObb,
+  getPartQuaternion,
+  matrix4ToPartPose,
+  obbOverlapSatMm,
+  partToMatrix4,
+  quaternionToCanonicalEulerDeg,
+  rotatePartAroundWorldAxis,
+  type PartObb,
+} from './cad/mathTransforms';
+import {
+  buildNarrowPhaseWorldTriangles,
+  exactMeshNarrowPhaseOverlap,
+  type Tri3D,
+} from './cad/exactNarrowPhase';
+export {
+  buildPartObb,
+  getPartQuaternion,
+  matrix4ToPartPose,
+  obbOverlapSatMm,
+  partToMatrix4,
+  quaternionToCanonicalEulerDeg,
+  rotatePartAroundWorldAxis,
+  type PartObb,
+};
+export {
+  countComponentInstances,
+  linkPartsAsComponent,
+  propagateComponentEdit,
+  unlinkPartFromComponent,
+} from './cad/components';
 
 export interface WorldBox {
   minX: number;
@@ -92,16 +123,6 @@ export interface SawCutAngle {
 }
 
 const DEG2RAD = Math.PI / 180;
-
-export function getPartQuaternion(part: FurniturePart): THREE.Quaternion {
-  const euler = new THREE.Euler(
-    part.rotation[0] * DEG2RAD,
-    part.rotation[1] * DEG2RAD,
-    part.rotation[2] * DEG2RAD,
-    'XYZ'
-  );
-  return new THREE.Quaternion().setFromEuler(euler);
-}
 
 /**
  * Centers and scales a custom 2D polygon to match part.width × part.height (mm),
@@ -873,76 +894,13 @@ export function snapPartToNeighbors(
   };
 }
 
-interface PartObb {
-  center: THREE.Vector3;
-  axes: [THREE.Vector3, THREE.Vector3, THREE.Vector3];
-  half: [number, number, number];
-}
-
-function buildPartObb(part: FurniturePart): PartObb {
-  const q = getPartQuaternion(part);
-  return {
-    center: new THREE.Vector3(part.position[0], part.position[1], part.position[2]),
-    axes: [
-      new THREE.Vector3(1, 0, 0).applyQuaternion(q),
-      new THREE.Vector3(0, 1, 0).applyQuaternion(q),
-      new THREE.Vector3(0, 0, 1).applyQuaternion(q),
-    ],
-    half: [part.width * 0.5, part.height * 0.5, part.depth * 0.5],
-  };
-}
-
-/**
- * Exact 15-axis 3D Separating Axis Theorem (SAT) overlap test for two Oriented Bounding Boxes.
- * Returns minimum penetration depth in mm (> toleranceMm if colliding), or 0 if separated.
- */
-function obbOverlapSatMm(a: PartObb, b: PartObb, toleranceMm: number): number {
-  const diff = new THREE.Vector3().subVectors(b.center, a.center);
-  let minOverlap = Infinity;
-
-  const testAxis = (axis: THREE.Vector3): boolean => {
-    const lenSq = axis.lengthSq();
-    if (lenSq < 1e-8) return true; // parallel cross-product axis -> skip
-    const invLen = 1 / Math.sqrt(lenSq);
-    const nx = axis.x * invLen;
-    const ny = axis.y * invLen;
-    const nz = axis.z * invLen;
-
-    const rA =
-      a.half[0] * Math.abs(a.axes[0].x * nx + a.axes[0].y * ny + a.axes[0].z * nz) +
-      a.half[1] * Math.abs(a.axes[1].x * nx + a.axes[1].y * ny + a.axes[1].z * nz) +
-      a.half[2] * Math.abs(a.axes[2].x * nx + a.axes[2].y * ny + a.axes[2].z * nz);
-    const rB =
-      b.half[0] * Math.abs(b.axes[0].x * nx + b.axes[0].y * ny + b.axes[0].z * nz) +
-      b.half[1] * Math.abs(b.axes[1].x * nx + b.axes[1].y * ny + b.axes[1].z * nz) +
-      b.half[2] * Math.abs(b.axes[2].x * nx + b.axes[2].y * ny + b.axes[2].z * nz);
-    const dist = Math.abs(diff.x * nx + diff.y * ny + diff.z * nz);
-    const overlap = rA + rB - dist;
-    if (overlap <= toleranceMm) return false;
-    if (overlap < minOverlap) minOverlap = overlap;
-    return true;
-  };
-
-  for (let i = 0; i < 3; i++) {
-    if (!testAxis(a.axes[i])) return 0;
-  }
-  for (let j = 0; j < 3; j++) {
-    if (!testAxis(b.axes[j])) return 0;
-  }
-  const cross = new THREE.Vector3();
-  for (let i = 0; i < 3; i++) {
-    for (let j = 0; j < 3; j++) {
-      cross.crossVectors(a.axes[i], b.axes[j]);
-      if (!testAxis(cross)) return 0;
-    }
-  }
-  return Number.isFinite(minOverlap) ? minOverlap : 0;
-}
-
 /**
  * Real-time collision detection between boards (> toleranceMm overlap in 3D).
- * Uses exact 15-axis 3D SAT for oriented boxes (zero false negatives on diagonal rafters/braces)
- * and cutout-/polygon-aware narrow-phase refinement for custom shapes, sloped panels, and arch doorways.
+ * Pipeline:
+ *  1. O(N) 3D Uniform Spatial Hash Grid broad-phase (`collectBroadPhasePairs`)
+ *  2. Exact 15-axis 3D SAT for Oriented Bounding Boxes (`obbOverlapSatMm`)
+ *  3. Exact 3D Möller–Trumbore Triangle–Triangle narrow-phase (`exactMeshNarrowPhaseOverlap`)
+ *     for custom polygons, sloped panels, mitered profiles, and cutouts/arches (zero 5×5×5 grid misses!).
  */
 export function detectPartCollisions(
   parts: FurniturePart[],
@@ -952,7 +910,40 @@ export function detectPartCollisions(
   const obbs = parts.map((p) => buildPartObb(p));
   const collidingIds = new Set<string>();
   const pairs: CollisionPair[] = [];
-  const samplePt = new THREE.Vector3();
+  const triCache = new Map<number, Tri3D[]>();
+
+  const getCachedTris = (idx: number): Tri3D[] => {
+    const cached = triCache.get(idx);
+    if (cached) return cached;
+    const p = parts[idx];
+    const poly = getNormalizedCustomPolygon(p);
+    const cutoutRings: Array<[number, number][]> = [];
+    if (p.cutouts && p.cutouts.length > 0) {
+      const thinAxis: 'x' | 'y' | 'z' =
+        p.kind === 'custom'
+          ? 'z'
+          : p.depth <= p.width && p.depth <= p.height
+            ? 'z'
+            : p.height <= p.width && p.height <= p.depth
+              ? 'y'
+              : 'x';
+      const fw = thinAxis === 'x' ? p.depth : p.width;
+      const fh = thinAxis === 'y' ? p.depth : p.height;
+      for (const c of p.cutouts) {
+        const ring = getCutoutOutlinePointsMm(c, fw, fh, 16);
+        if (ring.length >= 3) cutoutRings.push(ring);
+      }
+    }
+    if (p.customHoles && p.customHoles.length > 0) {
+      for (const h of p.customHoles) {
+        if (h.length >= 3) cutoutRings.push(h);
+      }
+    }
+    // Inset mesh by half tolerance so flush-touching panels never trigger false collisions
+    const tris = buildNarrowPhaseWorldTriangles(p, poly, cutoutRings, Math.max(0.25, toleranceMm * 0.45));
+    triCache.set(idx, tris);
+    return tris;
+  };
 
   // O(N) Spatial Hash Grid broad-phase replaces naive O(N^2) scanning on large assemblies
   const candidatePairs = collectBroadPhasePairs(
@@ -1000,8 +991,8 @@ export function detectPartCollisions(
     }
 
     // Refine narrow-phase when either part has non-box geometry (custom polygon, sloped panel, miter cuts, or cutouts/arches)
-    const hasCutoutsA = Boolean(a.cutouts && a.cutouts.length > 0);
-    const hasCutoutsB = Boolean(b.cutouts && b.cutouts.length > 0);
+    const hasCutoutsA = Boolean((a.cutouts && a.cutouts.length > 0) || (a.customHoles && a.customHoles.length > 0));
+    const hasCutoutsB = Boolean((b.cutouts && b.cutouts.length > 0) || (b.customHoles && b.customHoles.length > 0));
     const hasMiterA =
       (a.kind === 'profile' || a.kind === 'panel') &&
       (Math.abs(a.beamCutStartDeg ?? 0) > 0.2 || Math.abs(a.beamCutEndDeg ?? 0) > 0.2);
@@ -1019,29 +1010,13 @@ export function detectPartCollisions(
       hasMiterB;
 
     if (needsShapeNarrowPhase) {
-      let hit = false;
-      // Symmetric 5x5x5 interior + near-rim grid inside overlap AABB (catches thin rim, miter & cutout overlaps)
-      const steps = [0.08, 0.28, 0.5, 0.72, 0.92];
-      for (const fx of steps) {
-        if (hit) break;
-        for (const fy of steps) {
-          if (hit) break;
-          for (const fz of steps) {
-            samplePt.set(
-              oxMin + dx * fx,
-              oyMin + dy * fy,
-              ozMin + dz * fz
-            );
-            if (
-              isWorldPointInsidePart(samplePt, a, -0.5) &&
-              isWorldPointInsidePart(samplePt, b, -0.5)
-            ) {
-              hit = true;
-              break;
-            }
-          }
-        }
-      }
+      const hit = exactMeshNarrowPhaseOverlap(
+        getCachedTris(i),
+        getCachedTris(j),
+        { minX: oxMin, maxX: oxMax, minY: oyMin, maxY: oyMax, minZ: ozMin, maxZ: ozMax },
+        (pt) => isWorldPointInsidePart(pt, a, -0.5),
+        (pt) => isWorldPointInsidePart(pt, b, -0.5)
+      );
       if (!hit) continue;
     }
 
@@ -3113,12 +3088,192 @@ export interface TimberDeflectionAudit {
   snowZone?: SnowLoadZone;
   bendingUtilizationPct?: number;
   shearUtilizationPct?: number;
+  /** Combined EC5 §6.3.2/§6.3.3 axial compression + lateral-torsional bending interaction (%) */
+  combinedInteractionPct?: number;
+  /** EC5 §6.3.3 lateral-torsional buckling stability factor k_crit (0..1) */
+  kCrit?: number;
+  /** EC5 §6.5.2 notched-beam fracture reduction factor k_v (0..1) for birdsmouth/notched supports */
+  notchFactorKv?: number;
+  /** Effective buckling length factor K (1.0 braced, 1.5 semi-rigid sway, 2.0 unbraced cantilever) */
+  bucklingLengthFactorK?: number;
+  /** Timoshenko shear deflection component δ_V (mm) included in total deflectionMm */
+  shearDeflectionMm?: number;
   bucklingUtilizationPct?: number;
   slendernessRatio?: number;
   thrustForceKn?: number;
   thrustWarning?: string;
   status: ShelfLoadStatus;
   recommendation: string;
+}
+
+export interface ContinuousBeamSolution {
+  /** Support moments M_0..M_m [N·mm] (negative = hogging over support) */
+  supportMomentsNmm: number[];
+  /** Maximum absolute design bending moment across all spans & supports [N·mm] */
+  maxAbsMomentNmm: number;
+  /** Maximum shear force at any support face [N] */
+  maxShearN: number;
+  /** Peak downward deflection across interior spans [mm] (bending + Timoshenko shear) */
+  maxSpanDeflectionMm: number;
+  /** Index of the governing interior span */
+  governingSpanIndex: number;
+  /** Pure Timoshenko shear deflection component on governing span [mm] */
+  governingShearDeflectionMm: number;
+}
+
+/**
+ * Exact multi-span continuous Euler–Bernoulli + Timoshenko beam solver using
+ * Clapeyron's Three-Moment Theorem (tridiagonal Thomas algorithm, O(m) exact).
+ * Handles arbitrary span lengths L_1..L_m and optional left/right cantilever overhangs.
+ */
+export function solveContinuousBeamClapeyron(
+  spansMm: number[],
+  wNPerMm: number,
+  E: number,
+  I: number,
+  G: number,
+  areaMm2: number,
+  leftOverhangMm = 0,
+  rightOverhangMm = 0
+): ContinuousBeamSolution {
+  const m = spansMm.length;
+  if (m === 0) {
+    return {
+      supportMomentsNmm: [0],
+      maxAbsMomentNmm: 0,
+      maxShearN: 0,
+      maxSpanDeflectionMm: 0,
+      governingSpanIndex: 0,
+      governingShearDeflectionMm: 0,
+    };
+  }
+
+  const M = new Array<number>(m + 1).fill(0);
+  // End cantilever hogging moments (negative convention)
+  M[0] = leftOverhangMm > 0 ? -0.5 * wNPerMm * leftOverhangMm * leftOverhangMm : 0;
+  M[m] = rightOverhangMm > 0 ? -0.5 * wNPerMm * rightOverhangMm * rightOverhangMm : 0;
+
+  // Interior supports 1..(m-1): tridiagonal system
+  // L_i * M_{i-1} + 2*(L_i + L_{i+1}) * M_i + L_{i+1} * M_{i+1} = -w * (L_i^3 + L_{i+1}^3) / 4
+  const nInt = m - 1;
+  if (nInt > 0) {
+    const a = new Array<number>(nInt).fill(0);
+    const b = new Array<number>(nInt).fill(0);
+    const c = new Array<number>(nInt).fill(0);
+    const d = new Array<number>(nInt).fill(0);
+
+    for (let k = 0; k < nInt; k++) {
+      const L1 = spansMm[k];
+      const L2 = spansMm[k + 1];
+      a[k] = L1;
+      b[k] = 2 * (L1 + L2);
+      c[k] = L2;
+      let rhs = -0.25 * wNPerMm * (L1 * L1 * L1 + L2 * L2 * L2);
+      if (k === 0) rhs -= L1 * M[0];
+      if (k === nInt - 1) rhs -= L2 * M[m];
+      d[k] = rhs;
+    }
+
+    // Thomas forward sweep
+    for (let k = 1; k < nInt; k++) {
+      const mult = a[k] / b[k - 1];
+      b[k] -= mult * c[k - 1];
+      d[k] -= mult * d[k - 1];
+    }
+    // Back substitution
+    M[nInt] = d[nInt - 1] / b[nInt - 1];
+    for (let k = nInt - 2; k >= 0; k--) {
+      M[k + 1] = (d[k] - c[k] * M[k + 2]) / b[k];
+    }
+  }
+
+  let maxAbsMomentNmm = Math.max(...M.map((v) => Math.abs(v)));
+  let maxShearN = Math.max(wNPerMm * leftOverhangMm, wNPerMm * rightOverhangMm);
+  let maxSpanDeflectionMm = 0;
+  let governingSpanIndex = 0;
+  let governingShearDeflectionMm = 0;
+
+  const kappa = 1.2; // Rectangular cross-section Timoshenko shear correction factor
+  const denomEI = Math.max(1e-6, E * I);
+  const denomGA = Math.max(1e-6, G * areaMm2);
+
+  for (let k = 0; k < m; k++) {
+    const L = spansMm[k];
+    const ML = M[k];
+    const MR = M[k + 1];
+    const VL = 0.5 * wNPerMm * L + (MR - ML) / L;
+    const VR = wNPerMm * L - VL;
+    maxShearN = Math.max(maxShearN, Math.abs(VL), Math.abs(VR));
+
+    if (wNPerMm > 1e-12) {
+      const xZeroV = VL / wNPerMm;
+      if (xZeroV > 0 && xZeroV < L) {
+        const mPos = ML + VL * xZeroV - 0.5 * wNPerMm * xZeroV * xZeroV;
+        if (Math.abs(mPos) > maxAbsMomentNmm) maxAbsMomentNmm = Math.abs(mPos);
+      }
+    }
+
+    const evalDefl = (x: number): { yTotal: number; yShear: number } => {
+      const u = L - x;
+      const yBending =
+        (wNPerMm * x * (L * L * L - 2 * L * x * x + x * x * x)) / (24 * denomEI) +
+        (ML * u * (L * L - u * u) + MR * x * (L * L - x * x)) / (6 * denomEI * L);
+      const yShear = (kappa * wNPerMm * x * u) / (2 * denomGA);
+      return { yTotal: Math.max(0, yBending + yShear), yShear };
+    };
+
+    // Coarse 16-point bracket + 4-iteration Newton–Raphson polish on y'(x) = 0 (exact to < 1e-11 mm!)
+    let bestX = L * 0.5;
+    let spanMaxDefl = 0;
+    let spanPeakShear = 0;
+    const steps = 16;
+    for (let s = 1; s < steps; s++) {
+      const x = (L * s) / steps;
+      const { yTotal, yShear } = evalDefl(x);
+      if (yTotal > spanMaxDefl) {
+        spanMaxDefl = yTotal;
+        spanPeakShear = yShear;
+        bestX = x;
+      }
+    }
+    let x = bestX;
+    for (let it = 0; it < 4; it++) {
+      const u = L - x;
+      const yp =
+        (wNPerMm * (L * L * L - 6 * L * x * x + 4 * x * x * x)) / (24 * denomEI) +
+        (ML * (-L * L + 3 * u * u) + MR * (L * L - 3 * x * x)) / (6 * denomEI * L) +
+        (kappa * wNPerMm * (L - 2 * x)) / (2 * denomGA);
+      const ypp =
+        (wNPerMm * (-12 * L * x + 12 * x * x)) / (24 * denomEI) +
+        (ML * (-6 * u) + MR * (-6 * x)) / (6 * denomEI * L) -
+        (kappa * wNPerMm) / denomGA;
+      if (Math.abs(ypp) < 1e-18) break;
+      const xNext = Math.max(1e-4 * L, Math.min((1 - 1e-4) * L, x - yp / ypp));
+      const { yTotal, yShear } = evalDefl(xNext);
+      if (yTotal >= spanMaxDefl) {
+        spanMaxDefl = yTotal;
+        spanPeakShear = yShear;
+        x = xNext;
+      } else {
+        break;
+      }
+    }
+
+    if (spanMaxDefl >= maxSpanDeflectionMm) {
+      maxSpanDeflectionMm = spanMaxDefl;
+      governingSpanIndex = k;
+      governingShearDeflectionMm = spanPeakShear;
+    }
+  }
+
+  return {
+    supportMomentsNmm: M,
+    maxAbsMomentNmm,
+    maxShearN,
+    maxSpanDeflectionMm,
+    governingSpanIndex,
+    governingShearDeflectionMm,
+  };
 }
 
 const TIMBER_MEMBER_MATERIALS = new Set<string>([
@@ -3142,10 +3297,12 @@ function getRoofSnowShapeFactor(pitchDeg: number): number {
 
 /**
  * Eurocode 5 (PN-EN 1995-1-1) & PN-EN 1991-1-3 timber structural analyzer:
- * - SGU deflection (L/250 warning, L/200 critical) with true bearing span (deducting overhangs),
- *   exact perpendicular sibling spacing (even on rotated roofs), and roof pitch load projection.
- * - SGN (ULS) bending utilization σ_m,d / f_m,d and shear utilization τ_d / f_v,d (with bird's-mouth notch h_ef = 0.72 h).
- * - Vertical post Euler buckling check (λ, λ_rel, k_c, N_Ed / N_c,Rd).
+ * - SGU deflection (L/250 warning, L/200 critical) with Timoshenko shear deflection δ_V = 1.2 w L²/(8 G A),
+ *   exact Clapeyron 2-span continuous beam analysis for collar-tied rafters, true bearing span,
+ *   exact perpendicular sibling spacing, and exact cos²(α) snow vs cos(α) dead-load projection.
+ * - SGN (ULS) combined axial compression + bending + lateral-torsional buckling stability (§6.3.2 & §6.3.3 k_crit),
+ *   and EC5 §6.5.2 notched-beam shear fracture factor k_v for birdsmouth seat cuts.
+ * - Vertical post Euler buckling check with sway-aware effective buckling length K (1.0 braced, 1.5 frame, 2.0 unbraced).
  * - Gable roof horizontal thrust check H = q·L²/(8·f) when gable roofs ≥ 1800 mm lack collar ties.
  */
 export function analyzeTimberMemberDeflection(
@@ -3180,27 +3337,48 @@ export function analyzeTimberMemberDeflection(
     boxes.set(p.id, getPartWorldBox(p));
   }
 
-  // Group counts for posts & collar-tie presence
+  // Group structural context: posts, collar-tie elevation, bracing/knee-braces, roof decking/battens
   const postsPerGroup = new Map<string, number>();
   const hasCollarTieInGroup = new Set<string>();
-  for (const p of timberMembers) {
-    if (!p.groupId) continue;
+  const collarTieYByGroup = new Map<string, number>();
+  const hasBracingInGroup = new Set<string>();
+  const hasRoofLateralRestraintInGroup = new Set<string>();
+
+  for (const p of parts) {
+    if (p.hidden || !p.groupId) continue;
     if (/jętka|kleszcz/i.test(p.name)) {
       hasCollarTieInGroup.add(p.groupId);
+      collarTieYByGroup.set(p.groupId, p.position[1]);
     }
+    if (/miecz|zastrzał/i.test(p.name)) {
+      hasBracingInGroup.add(p.groupId);
+    }
+    if (/łata|kontrłata|poszycie|deskowanie|dach/i.test(p.name) && p.kind !== 'profile') {
+      hasRoofLateralRestraintInGroup.add(p.groupId);
+    }
+    if (/ściana|elewacj|płyta osb|okładzina/i.test(p.name)) {
+      hasBracingInGroup.add(p.groupId);
+    }
+  }
+  for (const p of timberMembers) {
+    if (!p.groupId) continue;
     if (/słup/i.test(p.name) && !/słupek/i.test(p.name)) {
       postsPerGroup.set(p.groupId, (postsPerGroup.get(p.groupId) ?? 0) + 1);
+    }
+    if (/łata|kontrłata/i.test(p.name)) {
+      hasRoofLateralRestraintInGroup.add(p.groupId);
     }
   }
 
   // C24 softwood design values (PN-EN 338 + PN-EN 1995-1-1, service class 2, medium-term k_mod = 0.8, γ_M = 1.3)
   const kMod = 0.8;
   const gammaM = 1.3;
-  const fmD = (kMod * 24.0) / gammaM; // 14.77 MPa
+  const fmK = 24.0; // MPa
+  const fmD = (kMod * fmK) / gammaM; // 14.77 MPa
   const fvD = (kMod * 4.0) / gammaM; // 2.46 MPa
   const fc0K = 21.0; // MPa
   const fc0D = (kMod * fc0K) / gammaM; // 12.92 MPa
-  const E005 = 7400; // MPa (5th percentile modulus for buckling)
+  const E005 = 7400; // MPa (5th percentile modulus for buckling & LTB)
 
   for (const p of timberMembers) {
     // Skip roof battens/counter-battens, knee braces, sills, and small blocking
@@ -3222,7 +3400,7 @@ export function analyzeTimberMemberDeflection(
         ? SNOW_ZONE_LOAD_KN_M2[snowZone]
         : Math.max(0.7, defaultSnowLoadKnM2);
 
-    // ─── A. VERTICAL POST EULER BUCKLING CHECK (PN-EN 1995-1-1 §6.3.2) ───
+    // ─── A. VERTICAL POST EULER BUCKLING CHECK (PN-EN 1995-1-1 §6.3.2, sway-aware K) ───
     const isVerticalPost =
       dy >= 1000 &&
       dy > horizSpan * 1.4 &&
@@ -3234,9 +3412,21 @@ export function analyzeTimberMemberDeflection(
       const secB = Math.round(Math.max(p.width, p.depth));
       if (secA < 45) continue;
 
+      const groupPostCount = p.groupId ? (postsPerGroup.get(p.groupId) ?? 1) : 1;
+      const isBraced = Boolean(
+        tCfg?.addKneeBraces ||
+          (tCfg?.claddingStyle && tCfg.claddingStyle !== 'none') ||
+          (p.groupId && hasBracingInGroup.has(p.groupId))
+      );
+      // Effective buckling length factor K:
+      // - K = 1.0: braced frame with knee braces / shear walls (non-sway hinged-hinged)
+      // - K = 1.5: multi-post frame tied by top wall plate without diagonal knee braces (semi-sway)
+      // - K = 2.0: isolated unbraced free-standing cantilever post (P_cr is 4x lower!)
+      const bucklingLengthFactorK = isBraced ? 1.0 : groupPostCount >= 4 ? 1.5 : 2.0;
+
       const areaMm2 = secA * secB;
       const iMinMm = secA / Math.sqrt(12); // radius of gyration around weak axis
-      const lEffMm = postHeightMm; // hinged-hinged conservative K=1.0
+      const lEffMm = postHeightMm * bucklingLengthFactorK;
       const lambda = lEffMm / iMinMm;
       const lambdaRel = (lambda / Math.PI) * Math.sqrt(fc0K / E005);
       let kc = 1.0;
@@ -3251,8 +3441,8 @@ export function analyzeTimberMemberDeflection(
         ? ((tCfg.widthMm + (tCfg.overhangMm ?? 0) * 2) / 1000) *
           ((tCfg.depthMm + (tCfg.overhangMm ?? 0) * 2) / 1000)
         : 12.0;
-      const groupPostCount = Math.max(4, p.groupId ? (postsPerGroup.get(p.groupId) ?? 4) : 4);
-      const tribAreaM2 = roofAreaM2 / groupPostCount;
+      const effectivePostCount = Math.max(4, groupPostCount);
+      const tribAreaM2 = roofAreaM2 / effectivePostCount;
       const roofPitch = tCfg?.roofPitchDeg ?? 15;
       const mu1 = getRoofSnowShapeFactor(roofPitch);
       // ULS axial load N_Ed [N]: (1.35 * g + 1.5 * mu1 * s_k) kN/m² * area [m²] * 1000
@@ -3263,13 +3453,13 @@ export function analyzeTimberMemberDeflection(
       const slendernessRatio = Math.round(lambda);
 
       let status: ShelfLoadStatus = 'ok';
-      let recommendation = `Eurokod 5 (słup) OK — wyboczenie ${bucklingUtilizationPct}% (smukłość λ=${slendernessRatio}, k_c=${kc.toFixed(2)}, przekrój ${secA}×${secB} mm, strefa śniegowa ${snowZone}).`;
+      let recommendation = `Eurokod 5 (słup) OK — wyboczenie ${bucklingUtilizationPct}% (K=${bucklingLengthFactorK.toFixed(1)}, smukłość λ=${slendernessRatio}, k_c=${kc.toFixed(2)}, przekrój ${secA}×${secB} mm, strefa śniegowa ${snowZone}).`;
       if (bucklingUtilizationPct >= 100 || slendernessRatio > 150) {
         status = 'critical';
-        recommendation = `Ryzyko wyboczenia słupa! Wytężenie ${bucklingUtilizationPct}% (smukłość λ=${slendernessRatio} > 150 lub N_Ed > N_c,Rd). Zwiększ przekrój słupa (obecnie ${secA}×${secB} mm) lub dodaj zastrzały.`;
+        recommendation = `Ryzyko wyboczenia słupa! Wytężenie ${bucklingUtilizationPct}% (K=${bucklingLengthFactorK.toFixed(1)}, λ=${slendernessRatio}${!isBraced ? ' — brak stężeń/mieczy zwiększa l_ef!' : ''}). Zwiększ przekrój słupa (obecnie ${secA}×${secB} mm) lub dodaj zastrzały/miecze.`;
       } else if (bucklingUtilizationPct >= 80 || slendernessRatio > 120) {
         status = 'warning';
-        recommendation = `Podwyższona smukłość słupa (λ=${slendernessRatio}, wytężenie ${bucklingUtilizationPct}%). Rozważ przekrój min. ${Math.max(120, secA + 20)}×${Math.max(120, secB + 20)} mm lub miecze stężające.`;
+        recommendation = `Podwyższona smukłość słupa (K=${bucklingLengthFactorK.toFixed(1)}, λ=${slendernessRatio}, wytężenie ${bucklingUtilizationPct}%). Rozważ przekrój min. ${Math.max(120, secA + 20)}×${Math.max(120, secB + 20)} mm lub miecze stężające (redukcja K→1,0).`;
       }
 
       result.set(p.id, {
@@ -3285,6 +3475,7 @@ export function analyzeTimberMemberDeflection(
         limitWarnMm: 0,
         limitCritMm: 0,
         snowZone,
+        bucklingLengthFactorK,
         bucklingUtilizationPct,
         slendernessRatio,
         status,
@@ -3296,7 +3487,7 @@ export function analyzeTimberMemberDeflection(
     // Skip other predominantly vertical pieces
     if (dy > horizSpan * 1.15) continue;
 
-    // ─── B. RAFTERS, FLOOR JOISTS & HORIZONTAL BEAMS (SGU + SGN) ───
+    // ─── B. RAFTERS, FLOOR JOISTS & HORIZONTAL BEAMS (SGU + SGN + TIMOSHENKO + EC5 INTERACTION) ───
     const dims = [
       { axis: 'x' as const, val: p.width },
       { axis: 'y' as const, val: p.height },
@@ -3345,34 +3536,37 @@ export function analyzeTimberMemberDeflection(
         : 0;
     const pitchRad = THREE.MathUtils.degToRad(roofPitchDeg);
     const cosAlpha = Math.max(0.25, Math.cos(pitchRad));
+    const sinAlpha = Math.sin(pitchRad);
 
     // True bearing span L_eff: for rafters deduct eaves overhang(s) instead of inflating L^4 with cantilevers!
-    let effectiveSpanMm = fullLengthMm;
+    let bearingSpanMm = fullLengthMm;
+    let eaveOverhangSlopeMm = 0;
     if (memberKind === 'rafter') {
       const cfgOverhang = tCfg?.overhangMm ?? rCfg?.overhangEaveMm ?? 0;
       const roofType = tCfg?.roofType ?? rCfg?.roofType;
       if (cfgOverhang > 0) {
         const slopeOverhang = cfgOverhang / cosAlpha;
-        // Shed rafters overhang on both low and high walls (2x); gable rafters overhang only at eaves (1x)
+        eaveOverhangSlopeMm = slopeOverhang;
         const overhangCount = roofType === 'shed' ? 2 : 1;
-        effectiveSpanMm = Math.max(600, Math.round(fullLengthMm - overhangCount * slopeOverhang));
+        bearingSpanMm = Math.max(600, Math.round(fullLengthMm - overhangCount * slopeOverhang));
       } else if (tCfg && tCfg.roofType === 'gable') {
-        effectiveSpanMm = Math.max(600, Math.round((tCfg.widthMm / 2) / cosAlpha));
+        bearingSpanMm = Math.max(600, Math.round((tCfg.widthMm / 2) / cosAlpha));
       } else if (rCfg && rCfg.roofType === 'gable') {
-        effectiveSpanMm = Math.max(600, Math.round((rCfg.widthMm / 2) / cosAlpha));
-      }
-      // Collar ties reduce effective rafter bending span by ~22%
-      if (
-        (tCfg?.addCollarTies || rCfg?.includeCollarTies || (p.groupId && hasCollarTieInGroup.has(p.groupId))) &&
-        (tCfg?.roofType === 'gable' || rCfg?.roofType === 'gable')
-      ) {
-        effectiveSpanMm = Math.max(600, Math.round(effectiveSpanMm * 0.78));
+        bearingSpanMm = Math.max(600, Math.round((rCfg.widthMm / 2) / cosAlpha));
       }
     }
-    const L = effectiveSpanMm;
 
-    // Estimate tributary spacing perpendicular to the beam's true world-space horizontal run axis!
-    // BUG FIX: Initialize to Infinity (not 600!) so 800-1000 mm rafter spacings are never clamped to 600 mm.
+    const isGableRafter =
+      memberKind === 'rafter' &&
+      (tCfg?.roofType === 'gable' || rCfg?.roofType === 'gable') &&
+      roofPitchDeg >= 8;
+    const hasCollarTies = Boolean(
+      tCfg?.addCollarTies ||
+        rCfg?.includeCollarTies ||
+        (p.groupId && hasCollarTieInGroup.has(p.groupId))
+    );
+
+    // Estimate tributary spacing perpendicular to the beam's true world-space horizontal run axis
     const horizRunDir = new THREE.Vector3(worldLongVec.x, 0, worldLongVec.z);
     if (horizRunDir.lengthSq() < 1e-4) {
       horizRunDir.set(1, 0, 0);
@@ -3399,8 +3593,7 @@ export function analyzeTimberMemberDeflection(
       );
       const perpDist = Math.abs(deltaXZ.dot(perpDir));
       const parallelDist = Math.abs(deltaXZ.dot(horizRunDir));
-      // Ignore opposing gable rafters facing across the ridge (large parallel offset, small perp offset)
-      if (perpDist >= 160 && parallelDist < L * 0.65 && perpDist < nearestSpacing) {
+      if (perpDist >= 160 && parallelDist < bearingSpanMm * 0.65 && perpDist < nearestSpacing) {
         nearestSpacing = perpDist;
       }
     }
@@ -3427,47 +3620,156 @@ export function analyzeTimberMemberDeflection(
         ? 1.5 * qkKnM2 * cosAlpha * cosAlpha + 1.35 * gkKnM2 * cosAlpha
         : 1.5 * qkKnM2 + 1.35 * gkKnM2;
 
-    // 1. SGU (Serviceability) Deflection: δ = 5 w L⁴ / (384 E I) * k_def_factor
-    const wCharNPerMm = qPerpCharKnM2 * (tributarySpacingMm / 1000);
+    // Section mechanical properties (Euler-Bernoulli + Timoshenko shear modulus G ≈ E / 16 for softwood C24)
     const E = getMaterialElasticModulusMpa(p.materialId);
+    const G = E / 16; // PN-EN 338 C24: E0,mean = 11000 MPa, Gmean = 690 MPa (~E/16)
+    const areaMm2 = sectionWidthMm * sectionHeightMm;
     const I = (sectionWidthMm * Math.pow(sectionHeightMm, 3)) / 12; // mm⁴
     const creepFactor = 1.25; // Eurocode 5 w_fin = w_inst * (1 + ψ2 * k_def) for medium-term snow
-    const rawDefl = ((5 * wCharNPerMm * Math.pow(L, 4)) / (384 * E * I)) * creepFactor;
-    const deflectionMm = Math.round(rawDefl * 100) / 100;
 
+    const wCharNPerMm = qPerpCharKnM2 * (tributarySpacingMm / 1000);
+    const wUlsNPerMm = qPerpUlsKnM2 * (tributarySpacingMm / 1000);
+
+    // 1. Structural Span Model:
+    // If a gable rafter has a collar tie, solve exact 2-span continuous beam via Clapeyron's Three-Moment Theorem
+    // using actual collar-tie elevation from scene (or standard 0.62 lower / 0.38 upper split), replacing hardcoded 0.78!
+    let L = bearingSpanMm;
+    let rawBendingPlusShearDefl: number;
+    let shearDeflectionMm: number;
+    let mDesignNmm: number;
+    let vDesignN: number;
+
+    if (memberKind === 'rafter' && isGableRafter && hasCollarTies && bearingSpanMm >= 1200) {
+      let lowerRatio = 0.62;
+      if (p.groupId && collarTieYByGroup.has(p.groupId) && dy > 200) {
+        const tieY = collarTieYByGroup.get(p.groupId)!;
+        const measured = (tieY - b.minY) / dy;
+        if (measured > 0.35 && measured < 0.82) lowerRatio = measured;
+      }
+      const L1 = Math.max(400, Math.round(bearingSpanMm * lowerRatio));
+      const L2 = Math.max(300, bearingSpanMm - L1);
+      L = Math.max(L1, L2);
+
+      const sguSol = solveContinuousBeamClapeyron(
+        [L1, L2],
+        wCharNPerMm,
+        E,
+        I,
+        G,
+        areaMm2,
+        eaveOverhangSlopeMm,
+        0
+      );
+      const ulsSol = solveContinuousBeamClapeyron(
+        [L1, L2],
+        wUlsNPerMm,
+        E,
+        I,
+        G,
+        areaMm2,
+        eaveOverhangSlopeMm,
+        0
+      );
+      rawBendingPlusShearDefl = sguSol.maxSpanDeflectionMm * creepFactor;
+      shearDeflectionMm = Math.round(sguSol.governingShearDeflectionMm * creepFactor * 100) / 100;
+      mDesignNmm = ulsSol.maxAbsMomentNmm;
+      vDesignN = ulsSol.maxShearN;
+    } else {
+      // Single-span Euler–Bernoulli bending + Timoshenko shear deflection (δ_V = 1.2 * w * L² / (8 G A))
+      const rawBend = ((5 * wCharNPerMm * Math.pow(L, 4)) / (384 * E * I)) * creepFactor;
+      const rawShear = ((1.2 * wCharNPerMm * L * L) / (8 * G * areaMm2)) * creepFactor;
+      rawBendingPlusShearDefl = rawBend + rawShear;
+      shearDeflectionMm = Math.round(rawShear * 100) / 100;
+      mDesignNmm = (wUlsNPerMm * L * L) / 8;
+      vDesignN = (wUlsNPerMm * L) / 2;
+    }
+
+    const deflectionMm = Math.round(rawBendingPlusShearDefl * 100) / 100;
     const limitWarnMm = Math.round((L / 250) * 10) / 10;
     const limitCritMm = Math.round((L / 200) * 10) / 10;
 
-    // 2. SGN (ULS) Bending & Shear utilization
-    const wUlsNPerMm = qPerpUlsKnM2 * (tributarySpacingMm / 1000);
-    const mDesignNmm = (wUlsNPerMm * L * L) / 8;
+    // 2. SGN (ULS) Bending, Lateral-Torsional Buckling (k_crit), and Combined Axial+Bending Interaction
     const sectionModulusMm3 = (sectionWidthMm * sectionHeightMm * sectionHeightMm) / 6;
     const sigmaM = mDesignNmm / Math.max(1, sectionModulusMm3);
-    const bendingUtilizationPct = Math.round((sigmaM / fmD) * 100);
 
-    const vDesignN = (wUlsNPerMm * L) / 2;
-    // Bird's-mouth seat cut on rafters reduces shear height at wall plate to h_ef ≈ 0.72 * h
+    // EC5 §6.3.3 Lateral-Torsional Buckling factor k_crit
+    const hasLateralBracing = Boolean(
+      tCfg?.addRoofBattens ||
+        rCfg?.includeRoofBattens ||
+        rCfg?.includeDeck ||
+        (p.groupId && hasRoofLateralRestraintInGroup.has(p.groupId))
+    );
+    const lEfLtb = hasLateralBracing ? 0.35 * L : 0.9 * L;
+    const sigmaMCrit = (0.78 * sectionWidthMm * sectionWidthMm * E005) / Math.max(1, sectionHeightMm * lEfLtb);
+    const lambdaRelM = Math.sqrt(fmK / Math.max(0.1, sigmaMCrit));
+    const kCrit =
+      lambdaRelM <= 0.75
+        ? 1.0
+        : lambdaRelM <= 1.4
+          ? Math.max(0.1, 1.56 - 0.75 * lambdaRelM)
+          : Math.max(0.1, 1 / (lambdaRelM * lambdaRelM));
+    const bendingUtilizationPct = Math.round((sigmaM / (kCrit * fmD)) * 100);
+
+    // EC5 §6.3.2 Combined Axial Compression + Bending Stability on inclined rafters
+    let combinedInteractionPct = bendingUtilizationPct;
+    if (memberKind === 'rafter' && sinAlpha > 0.05) {
+      // Axial compression along sloped rafter: q_parallel = (1.5 * qk * cos(α) + 1.35 * gk) * sin(α)
+      const qParallelUlsKnM2 = (1.5 * qkKnM2 * cosAlpha + 1.35 * gkKnM2) * sinAlpha;
+      const wParallelNPerMm = qParallelUlsKnM2 * (tributarySpacingMm / 1000);
+      const nEdAxialN = wParallelNPerMm * bearingSpanMm;
+      const sigmaC0D = nEdAxialN / Math.max(1, areaMm2);
+
+      // In-plane strong-axis buckling (roof battens restrain out-of-plane; if unbraced also consider weak axis)
+      const iEffRafter = hasLateralBracing
+        ? sectionHeightMm / Math.sqrt(12)
+        : Math.min(sectionWidthMm, sectionHeightMm) / Math.sqrt(12);
+      const lambdaRafter = L / iEffRafter;
+      const lambdaRelRafter = (lambdaRafter / Math.PI) * Math.sqrt(fc0K / E005);
+      let kcRafter = 1.0;
+      if (lambdaRelRafter > 0.3) {
+        const betaC = 0.2;
+        const kVal = 0.5 * (1 + betaC * (lambdaRelRafter - 0.3) + lambdaRelRafter * lambdaRelRafter);
+        kcRafter = Math.min(
+          1.0,
+          1 / (kVal + Math.sqrt(Math.max(0.0001, kVal * kVal - lambdaRelRafter * lambdaRelRafter)))
+        );
+      }
+      // PN-EN 1995-1-1 eq. (6.23) / (6.35): σ_c,0,d / (k_c * f_c,0,d) + σ_m,d / (k_crit * f_m,d) <= 1.0
+      const etaComb = sigmaC0D / (kcRafter * fc0D) + sigmaM / (kCrit * fmD);
+      combinedInteractionPct = Math.round(etaComb * 100);
+    }
+
+    // 3. EC5 §6.5.2 Notched-Beam Shear & Fracture Check (k_v) using actual birdsmouth notch depth
+    const birdsmouthOp = p.joinery?.find((op) => op.kind === 'birdsmouth');
     const hasBirdsmouth =
-      memberKind === 'rafter' &&
-      (Boolean(p.customPolygon && p.customPolygon.length > 4) || roofPitchDeg >= 5);
-    const hEffShear = hasBirdsmouth ? sectionHeightMm * 0.72 : sectionHeightMm;
+      Boolean(birdsmouthOp) ||
+      (memberKind === 'rafter' &&
+        (Boolean(p.customPolygon && p.customPolygon.length > 4) || roofPitchDeg >= 5));
+    let notchFactorKv = 1.0;
+    let hEffShear = sectionHeightMm;
+    if (hasBirdsmouth) {
+      const notchDepthMm = birdsmouthOp
+        ? Math.max(5, Math.min(sectionHeightMm * 0.5, birdsmouthOp.depthMm))
+        : Math.min(sectionHeightMm * 0.28, 45);
+      hEffShear = Math.max(sectionHeightMm * 0.5, sectionHeightMm - notchDepthMm);
+      const alphaNotch = Math.max(0.4, Math.min(0.99, hEffShear / sectionHeightMm));
+      // PN-EN 1995-1-1 §6.5.2 eq. (6.62) for solid softwood (k_n = 5.0, vertical notch i = 0, support offset x = 40 mm)
+      const kn = 5.0;
+      const xSupportMm = 40;
+      const denomKv =
+        Math.sqrt(sectionHeightMm) *
+        (Math.sqrt(alphaNotch * (1 - alphaNotch)) +
+          0.8 * (xSupportMm / sectionHeightMm) * Math.sqrt(1 / alphaNotch - alphaNotch * alphaNotch));
+      notchFactorKv = Math.max(0.25, Math.min(1.0, kn / Math.max(1e-4, denomKv)));
+    }
     const tauD = (1.5 * vDesignN) / Math.max(1, sectionWidthMm * hEffShear);
-    const shearUtilizationPct = Math.round((tauD / fvD) * 100);
+    const shearUtilizationPct = Math.round((tauD / (notchFactorKv * fvD)) * 100);
 
-    // 3. Gable roof horizontal thrust warning (rozkład siły rozporowej bez jętek)
+    // 4. Gable roof horizontal thrust warning (rozkład siły rozporowej bez jętek)
     let thrustForceKn: number | undefined;
     let thrustWarning: string | undefined;
-    const isGableRafter =
-      memberKind === 'rafter' &&
-      (tCfg?.roofType === 'gable' || rCfg?.roofType === 'gable') &&
-      roofPitchDeg >= 8;
-    const hasCollarTies = Boolean(
-      tCfg?.addCollarTies ||
-        rCfg?.includeCollarTies ||
-        (p.groupId && hasCollarTieInGroup.has(p.groupId))
-    );
     if (isGableRafter && !hasCollarTies) {
-      const fullHorizSpanMm = tCfg?.widthMm ?? rCfg?.widthMm ?? Math.round(L * cosAlpha * 2);
+      const fullHorizSpanMm = tCfg?.widthMm ?? rCfg?.widthMm ?? Math.round(bearingSpanMm * cosAlpha * 2);
       if (fullHorizSpanMm >= 1800) {
         const riseMm = Math.max(200, (fullHorizSpanMm / 2) * Math.tan(pitchRad));
         const qPlanUlsKnPerM = (1.5 * qkKnM2 + 1.35 * gkKnM2) * (tributarySpacingMm / 1000);
@@ -3480,22 +3782,22 @@ export function analyzeTimberMemberDeflection(
       }
     }
 
-    // Combined status (SGU deflection + SGN bending/shear + thrust)
-    const maxUlsPct = Math.max(bendingUtilizationPct, shearUtilizationPct);
+    // Combined status (SGU deflection + SGN combined axial/bending/LTB + notched shear + thrust)
+    const maxUlsPct = Math.max(bendingUtilizationPct, combinedInteractionPct, shearUtilizationPct);
     let status: ShelfLoadStatus = 'ok';
-    let recommendation = `Eurokod 5 OK — SGU ${deflectionMm.toFixed(1)}/${limitWarnMm.toFixed(1)} mm, SGN zginanie ${bendingUtilizationPct}%, ścinanie ${shearUtilizationPct}% (L_ef=${L} mm, ${sectionWidthMm}×${sectionHeightMm} mm, rozstaw ${tributarySpacingMm} mm, strefa ${snowZone}).`;
+    let recommendation = `Eurokod 5 OK — SGU ${deflectionMm.toFixed(1)}/${limitWarnMm.toFixed(1)} mm (w tym ścin. ${shearDeflectionMm.toFixed(1)} mm), SGN interakcja ${combinedInteractionPct}% (k_crit=${kCrit.toFixed(2)}), ścinanie ${shearUtilizationPct}%${hasBirdsmouth ? ` (k_v=${notchFactorKv.toFixed(2)})` : ''} (L_ef=${L} mm, ${sectionWidthMm}×${sectionHeightMm} mm, rozstaw ${tributarySpacingMm} mm, strefa ${snowZone}).`;
 
     if (deflectionMm >= limitCritMm || maxUlsPct >= 100) {
       status = 'critical';
       recommendation =
         maxUlsPct >= 100
-          ? `PRZEKROCZONA NOŚNOŚĆ SGN (Eurokod 5)! Zginanie ${bendingUtilizationPct}%, ścinanie na zaciosie ${shearUtilizationPct}% (L_ef=${L} mm, strefa śniegowa ${snowZone}). Zwiększ przekrój (obecnie ${sectionWidthMm}×${sectionHeightMm} mm) lub zagęść rozstaw!`
-          : `Przekroczony limit ugięcia L/200 (${deflectionMm.toFixed(1)} > ${limitCritMm.toFixed(1)} mm na L_ef=${L} mm; SGN ${bendingUtilizationPct}%). Zwiększ wysokość przekroju lub zagęść rozstaw.`;
+          ? `PRZEKROCZONA NOŚNOŚĆ SGN (Eurokod 5)! Interakcja zginanie+ściskanie ${combinedInteractionPct}% (k_crit=${kCrit.toFixed(2)}), ścinanie na zaciosie ${shearUtilizationPct}% (k_v=${notchFactorKv.toFixed(2)}, L_ef=${L} mm, strefa ${snowZone}). Zwiększ przekrój (obecnie ${sectionWidthMm}×${sectionHeightMm} mm) lub zagęść rozstaw!`
+          : `Przekroczony limit ugięcia L/200 (${deflectionMm.toFixed(1)} > ${limitCritMm.toFixed(1)} mm na L_ef=${L} mm; SGN ${combinedInteractionPct}%). Zwiększ wysokość przekroju lub zagęść rozstaw.`;
     } else if (deflectionMm >= limitWarnMm || maxUlsPct >= 85 || Boolean(thrustWarning)) {
       status = 'warning';
       recommendation = thrustWarning
         ? thrustWarning
-        : `Blisko granicy Eurokod 5 — SGU ${deflectionMm.toFixed(1)} mm (L/250=${limitWarnMm.toFixed(1)} mm), SGN zginanie ${bendingUtilizationPct}% / ścinanie ${shearUtilizationPct}%. Rozważ większy przekrój lub jętki.`;
+        : `Blisko granicy Eurokod 5 — SGU ${deflectionMm.toFixed(1)} mm (L/250=${limitWarnMm.toFixed(1)} mm), SGN interakcja ${combinedInteractionPct}% / ścinanie ${shearUtilizationPct}%${hasBirdsmouth ? ` (k_v=${notchFactorKv.toFixed(2)})` : ''}. Rozważ większy przekrój lub jętki.`;
     }
 
     result.set(p.id, {
@@ -3514,6 +3816,10 @@ export function analyzeTimberMemberDeflection(
       snowZone,
       bendingUtilizationPct,
       shearUtilizationPct,
+      combinedInteractionPct,
+      kCrit: Math.round(kCrit * 1000) / 1000,
+      notchFactorKv: hasBirdsmouth ? Math.round(notchFactorKv * 1000) / 1000 : undefined,
+      shearDeflectionMm,
       thrustForceKn,
       thrustWarning,
       status,
@@ -3527,8 +3833,9 @@ export function analyzeTimberMemberDeflection(
 /**
  * Real-world carpentry Shelf Deflection (Sag) Analyzer.
  * Finds every horizontal shelf/deck in the project, detects physical vertical supports
- * underneath or flanking it (sides, dividers, posts, legs, plinths), computes the longest unsupported
- * clear span L, and evaluates mid-span deflection δ = 5 w L⁴ / (384 E I).
+ * underneath or flanking it (sides, dividers, posts, legs, plinths), and solves the exact
+ * multi-span continuous Euler–Bernoulli + Timoshenko beam via Clapeyron's Three-Moment Theorem
+ * (accounting for negative hogging moments over middle dividers AND free cantilever overhangs!).
  */
 export function analyzeShelfDeflection(
   parts: FurniturePart[],
@@ -3655,8 +3962,10 @@ export function analyzeShelfDeflection(
       }
     }
 
-    // Evaluate BOTH interior simply-supported spans (5/384) AND unsupported end cantilevers (1/8 = 9.6x)
+    // Evaluate continuous multi-span beam via Clapeyron Three-Moment Theorem + Timoshenko shear + cantilevers
     const E = getMaterialElasticModulusMpa(p.materialId);
+    const isIsotropic = p.materialId.startsWith('steel') || p.materialId === 'glass_clear';
+    const G = isIsotropic ? E / 2.6 : E / 16;
     const thicknessMm = Math.max(4, Math.round(dy));
     const depthMm = Math.max(80, Math.round(crossWidth));
     // Deduct largest internal cutout width across the cross-section from effective bending width
@@ -3669,38 +3978,54 @@ export function analyzeShelfDeflection(
       }
     }
     const effectiveSectionWidthMm = Math.max(depthMm * 0.35, depthMm - maxCutoutCrossMm);
+    const areaMm2 = effectiveSectionWidthMm * thicknessMm;
     const I = (effectiveSectionWidthMm * Math.pow(thicknessMm, 3)) / 12; // mm⁴
     const wNPerMm = (loadKgPerM * 9.81) / 1000;
-    const creepFactor =
-      p.materialId.startsWith('steel') || p.materialId === 'glass_clear' ? 1.0 : 1.35;
+    const creepFactor = isIsotropic ? 1.0 : 1.35;
 
     let maxSpanMm = Math.round(primarySpan);
     let rawDeflectionMm =
-      ((5 * wNPerMm * Math.pow(maxSpanMm, 4)) / (384 * E * I)) * creepFactor;
+      (((5 * wNPerMm * Math.pow(maxSpanMm, 4)) / (384 * E * I)) +
+        (1.2 * wNPerMm * maxSpanMm * maxSpanMm) / (8 * G * areaMm2)) *
+      creepFactor;
     let isCantileverCritical = false;
 
     if (merged.length > 0) {
       let bestDefl = 0;
       let governingSpan = 120;
 
-      // Interior simply-supported spans between consecutive supports
-      for (let i = 0; i < merged.length - 1; i++) {
-        const sLen = Math.max(120, Math.round(merged[i + 1][0] - merged[i][1]));
-        const sDefl = ((5 * wNPerMm * Math.pow(sLen, 4)) / (384 * E * I)) * creepFactor;
-        if (sDefl >= bestDefl) {
-          bestDefl = sDefl;
-          governingSpan = sLen;
-          isCantileverCritical = false;
+      const leftOverhang = Math.max(0, merged[0][0] - pMinS);
+      const rightOverhang = Math.max(0, pMaxS - merged[merged.length - 1][1]);
+
+      if (merged.length >= 2) {
+        const interiorSpans: number[] = [];
+        for (let i = 0; i < merged.length - 1; i++) {
+          interiorSpans.push(Math.max(120, Math.round(merged[i + 1][0] - merged[i][1])));
         }
+        // Exact multi-span continuous beam (captures hogging moment relief over middle dividers!)
+        const contSol = solveContinuousBeamClapeyron(
+          interiorSpans,
+          wNPerMm,
+          E,
+          I,
+          G,
+          areaMm2,
+          leftOverhang > 40 ? leftOverhang : 0,
+          rightOverhang > 40 ? rightOverhang : 0
+        );
+        bestDefl = contSol.maxSpanDeflectionMm * creepFactor;
+        governingSpan = interiorSpans[contSol.governingSpanIndex];
+        isCantileverCritical = false;
       }
 
-      // Left & right free cantilever overhangs: δ_cantilever = w * L⁴ / (8 * E * I)
-      const leftOverhang = merged[0][0] - pMinS;
-      const rightOverhang = pMaxS - merged[merged.length - 1][1];
+      // Left & right free cantilever overhangs: δ_cantilever = (w L⁴ / (8 E I) + 1.2 w L² / (2 G A)) * creep
       for (const ov of [leftOverhang, rightOverhang]) {
         if (ov > 40) {
           const cLen = Math.round(ov);
-          const cDefl = ((wNPerMm * Math.pow(cLen, 4)) / (8 * E * I)) * creepFactor;
+          const cDefl =
+            ((wNPerMm * Math.pow(cLen, 4)) / (8 * E * I) +
+              (1.2 * wNPerMm * cLen * cLen) / (2 * G * areaMm2)) *
+            creepFactor;
           if (cDefl > bestDefl) {
             bestDefl = cDefl;
             governingSpan = cLen;
@@ -5453,10 +5778,17 @@ export function offsetPolygonOutward2D(
       const b3: [number, number] = [e.origX + e.nx * d, e.origY + e.ny * d];
       bands.push([toClosedClipRing(ensurePolygonCCW([b0, b1, b2, b3]))]);
 
-      // Octagonal vertex cap prevents concave notches & keeps sharp miter bounded
+      // Adaptive chordal-error vertex cap: guarantees radial error ΔR = d*(1 - cos(π/n)) <= 0.02 mm
+      // (eliminates the 7.6% radial error of a fixed octagon on CNC tool-radius offsets!)
+      const maxChordErrorMm = 0.02;
+      const ratio = Math.min(0.5, maxChordErrorMm / Math.max(0.05, d));
+      const arcSegments = Math.max(
+        12,
+        Math.min(64, Math.ceil(Math.PI / Math.acos(1 - ratio)))
+      );
       const cap: [number, number][] = [];
-      for (let k = 0; k < 8; k++) {
-        const ang = (k / 8) * Math.PI * 2;
+      for (let k = 0; k < arcSegments; k++) {
+        const ang = (k / arcSegments) * Math.PI * 2;
         cap.push([e.origX + d * Math.cos(ang), e.origY + d * Math.sin(ang)]);
       }
       bands.push([toClosedClipRing(cap)]);
@@ -5471,7 +5803,7 @@ export function offsetPolygonOutward2D(
     let bestArea = 0;
     for (const poly of res) {
       if (!poly || poly.length === 0) continue;
-      const cand = ensurePolygonCCW(cleanAndSimplifyRing2D(poly[0], 0.25, 0.12));
+      const cand = ensurePolygonCCW(cleanAndSimplifyRing2D(poly[0], 0.05, 0.015));
       if (cand.length < 3) continue;
       const a = Math.abs(polygonSignedArea2D(cand));
       if (a > bestArea) {

@@ -19,6 +19,32 @@ export interface SpatialAabb {
  *
  * For very small scenes (`boxes.length <= 24`), falls back to a tight direct loop to avoid hash overhead.
  */
+/**
+ * Computes a robust spatial hash cell size using the true statistical median (50th percentile)
+ * of part maximum extents rather than the arithmetic mean, preventing a single giant beam or
+ * wall slab from skewing cell sizes and degrading broad-phase hashing toward O(N^2).
+ */
+export function computeMedianSpatialCellSize(
+  boxes: SpatialAabb[],
+  skipPredicate?: (index: number) => boolean
+): number {
+  const extents: number[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    if (skipPredicate?.(i)) continue;
+    const b = boxes[i];
+    const ex = Math.max(10, b.maxX - b.minX);
+    const ey = Math.max(10, b.maxY - b.minY);
+    const ez = Math.max(10, b.maxZ - b.minZ);
+    extents.push(Math.max(ex, ey, ez));
+  }
+  if (extents.length === 0) return 600;
+  extents.sort((a, b) => a - b);
+  const mid = extents.length >> 1;
+  const medianDim =
+    extents.length % 2 === 1 ? extents[mid] : (extents[mid - 1] + extents[mid]) * 0.5;
+  return Math.max(250, Math.min(1800, Math.round(medianDim * 0.9)));
+}
+
 export function collectBroadPhasePairs(
   boxes: SpatialAabb[],
   toleranceMm = 0,
@@ -52,20 +78,8 @@ export function collectBroadPhasePairs(
     return pairs;
   }
 
-  // Adaptive cell size derived from median part extent (clamped to sensible architectural/furniture scale)
-  let sumExtent = 0;
-  let validCount = 0;
-  for (let i = 0; i < n; i++) {
-    if (skipPredicate?.(i)) continue;
-    const b = boxes[i];
-    const ex = Math.max(10, b.maxX - b.minX);
-    const ey = Math.max(10, b.maxY - b.minY);
-    const ez = Math.max(10, b.maxZ - b.minZ);
-    sumExtent += Math.max(ex, ey, ez);
-    validCount++;
-  }
-  const avgMaxDim = validCount > 0 ? sumExtent / validCount : 600;
-  const cellSize = Math.max(250, Math.min(1800, Math.round(avgMaxDim * 0.9)));
+  // Adaptive cell size derived from true median part extent (outlier-resistant breakdown point 50%)
+  const cellSize = computeMedianSpatialCellSize(boxes, skipPredicate);
   const invCell = 1 / cellSize;
   const pad = toleranceMm < 0 ? -toleranceMm : 0;
 

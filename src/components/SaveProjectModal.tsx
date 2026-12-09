@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Cloud, CopyPlus, HardDrive, Save, X } from 'lucide-react';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface SaveProjectModalProps {
   open: boolean;
@@ -22,6 +23,7 @@ export const SaveProjectModal: React.FC<SaveProjectModalProps> = ({
 }) => {
   const [name, setName] = useState(currentName);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const { dialogRef, dialogProps } = useModalA11y(open, onClose, 'save-project-modal');
 
   useEffect(() => {
     if (!open) return;
@@ -33,18 +35,6 @@ export const SaveProjectModal: React.FC<SaveProjectModalProps> = ({
     return () => window.clearTimeout(id);
   }, [open, currentName]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const trimmed = name.trim();
@@ -52,12 +42,12 @@ export const SaveProjectModal: React.FC<SaveProjectModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[3px] p-4"
+      ref={dialogRef}
+      {...dialogProps}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 focus:outline-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      role="dialog"
-      aria-modal="true"
       aria-label="Zapisz projekt pod własną nazwą"
     >
       <form

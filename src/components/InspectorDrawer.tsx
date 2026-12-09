@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -35,6 +35,14 @@ import {
   type GlobalCabinetParamsPatch,
 } from './CabinetInspectorContent';
 import { TimberInspectorContent } from './TimberInspectorContent';
+const ParametricMatesModal = lazy(() =>
+  import('./ParametricMatesModal').then((m) => ({ default: m.ParametricMatesModal }))
+);
+import {
+  getCatalogHardwareBySku,
+  getSuggestedHardwareForPart,
+  PRO_HARDWARE_CATALOG,
+} from '../engine/hardwareCatalog';
 import {
   ArchCutoutStyle,
   CutoutOpenEdge,
@@ -139,6 +147,8 @@ interface InspectorDrawerProps {
   onSaveCabinetAsTemplate?: (config: ParametricCabinetConfig) => void;
   onGroupSelected?: () => void;
   onUngroupSelected?: () => void;
+  onLinkComponent?: () => void;
+  onUnlinkComponent?: (partId: string) => void;
   onSmartResizeGroup: (groupId: string, width: number, height: number, depth: number) => void;
   onDuplicatePart: (id: string) => void;
   onDeletePart: (id: string) => void;
@@ -193,6 +203,7 @@ interface InspectorDrawerProps {
   onStartRegionSelect?: () => void;
   constraints?: PartConstraint[];
   onAddConstraints?: (items: PartConstraint[]) => void;
+  onUpdateConstraint?: (id: string, patch: Partial<PartConstraint>) => void;
   onDeleteConstraint?: (id: string) => void;
 }
 
@@ -269,7 +280,7 @@ function NumberStepper({
   );
 }
 
-export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
+export const InspectorDrawer: React.FC<InspectorDrawerProps> = React.memo(({
   open,
   uiMode = 'expert',
   part,
@@ -311,6 +322,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onSaveCabinetAsTemplate,
   onGroupSelected,
   onUngroupSelected,
+  onLinkComponent,
+  onUnlinkComponent,
   onSmartResizeGroup,
   onDuplicatePart,
   onDeletePart,
@@ -337,6 +350,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onStartRegionSelect,
   constraints = [],
   onAddConstraints,
+  onUpdateConstraint,
   onDeleteConstraint,
 }) => {
   const textureFileRef = useRef<HTMLInputElement | null>(null);
@@ -350,6 +364,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   >(null);
   const [clearanceDraft, setClearanceDraft] = useState<string>('');
   const [mateAnchorId, setMateAnchorId] = useState<string>('');
+  const [matesModalOpen, setMatesModalOpen] = useState<boolean>(false);
 
   const [shelfCopies, setShelfCopies] = useState(3);
   const [shelfSpanMm, setShelfSpanMm] = useState(1100);
@@ -1029,6 +1044,17 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     </button>
                   )}
                 </div>
+                {onLinkComponent && (
+                  <button
+                    type="button"
+                    onClick={onLinkComponent}
+                    className="flex w-full min-h-[34px] items-center justify-center gap-1.5 rounded-lg border border-violet-500/45 bg-violet-500/15 px-2.5 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/25 transition-colors cursor-pointer"
+                    title="Powiąż zaznaczone elementy jako instancje jednego komponentu CAD — zmiana wymiaru, materiału, złączy lub otworów w jednej automatycznie zaktualizuje pozostałe"
+                  >
+                    <Link2 className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                    <span>Powiąż jako Komponent ({selectedParts.length} instancji)</span>
+                  </button>
+                )}
               </div>
 
               {/* Batch Material Swatches */}
@@ -1456,6 +1482,46 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   <span>Edytuj całą szafkę w kreatorze</span>
                 </button>
               )}
+
+              {/* Linked CAD Component / Instance Status Banner */}
+              {part.componentDefId && (() => {
+                const siblingIds = allParts
+                  .filter((p) => p.componentDefId === part.componentDefId)
+                  .map((p) => p.id);
+                if (siblingIds.length < 2) return null;
+                return (
+                  <div className="rounded-xl border border-violet-500/40 bg-violet-950/25 px-3 py-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[11px] font-semibold text-violet-200">
+                        <Link2 className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                        <span>Komponent CAD ({siblingIds.length} instancji)</span>
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onSelectPartIds(siblingIds)}
+                          className="rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25 cursor-pointer"
+                        >
+                          Zaznacz wszystkie
+                        </button>
+                        {onUnlinkComponent && (
+                          <button
+                            type="button"
+                            onClick={() => onUnlinkComponent(part.id)}
+                            className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                            title="Odłącz ten element, aby był unikalną kopią"
+                          >
+                            Odłącz
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-violet-300/80 leading-snug">
+                      Zmiany wymiarów, materiału, okleiny, złączy i otworów synchronizują się ze wszystkimi instancjami (pozycja i obrót pozostają niezależne).
+                    </p>
+                  </div>
+                );
+              })()}
 
               {/* Universal Smart Fit-to-Target / Surface / Cavity Tool */}
               {(onFitPartToSpace || onStartFitTargetPick) && part.kind !== 'appliance' && (
@@ -2704,11 +2770,21 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           <Link2 className="h-3.5 w-3.5 text-amber-400" />
                           <span>Więzy parametryczne (Mates)</span>
                         </span>
-                        {partConstraints.length > 0 && (
-                          <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono-num font-semibold text-amber-300">
-                            {partConstraints.length}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1.5">
+                          {partConstraints.length > 0 && (
+                            <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono-num font-semibold text-amber-300">
+                              {partConstraints.length}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setMatesModalOpen(true)}
+                            className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                            title="Otwórz pełny edytor więzów parametrycznych (Styk, Rozpięcie, Przepisy 1-klik)"
+                          >
+                            Edytor PRO
+                          </button>
+                        </div>
                       </div>
 
                       <div className="space-y-1.5">
@@ -3591,11 +3667,86 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 </div>
               </div>
 
-              {/* Carpentry Timber Joinery Editor (Half-Lap, Tenon, Mortise, Dovetail Notch) */}
+              {/* Branded Industrial Hardware Catalog PRO (Blum / Hettich / Simpson / Rothoblaas) */}
+              {(() => {
+                const activeCatalogHw = getCatalogHardwareBySku(part.catalogHardwareSku);
+                const suggestedHw = getSuggestedHardwareForPart(part);
+                return (
+                  <div className="space-y-2 border-t border-zinc-800/80 pt-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-sky-200">
+                        Katalog okuć PRO (Blum / Hettich / Simpson)
+                      </h3>
+                      {activeCatalogHw && (
+                        <button
+                          type="button"
+                          onClick={() => onUpdatePart(part.id, { catalogHardwareSku: undefined })}
+                          className="text-[10px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                        >
+                          Wyczyść
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      aria-label="Katalog okuć przemysłowych SKU"
+                      value={part.catalogHardwareSku ?? ''}
+                      onChange={(e) =>
+                        onUpdatePart(part.id, {
+                          catalogHardwareSku: e.target.value || undefined,
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-100 focus:border-sky-500 focus:outline-none"
+                    >
+                      <option value="">— Brak przypisanego okucia katalogowego —</option>
+                      {suggestedHw.length > 0 && (
+                        <optgroup label="Polecane dla tego elementu">
+                          {suggestedHw.map((item) => (
+                            <option key={`sug_${item.sku}`} value={item.sku}>
+                              {item.brand} {item.sku} — {item.name} ({item.pricePln} zł)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="Pełny katalog (15 systemów)">
+                        {PRO_HARDWARE_CATALOG.map((item) => (
+                          <option key={item.sku} value={item.sku}>
+                            {item.brand} {item.sku} — {item.name} ({item.pricePln} zł)
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                    {activeCatalogHw && (
+                      <div className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-2.5 space-y-1 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-white">
+                            {activeCatalogHw.brand} · {activeCatalogHw.sku}
+                          </span>
+                          <span className="font-mono-num text-emerald-300 font-semibold">
+                            {activeCatalogHw.pricePln} zł / {activeCatalogHw.unitLabel}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-zinc-300">
+                          {activeCatalogHw.clearanceRuleSummary}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10px] font-mono-num text-sky-300">
+                          {activeCatalogHw.loadRating && (
+                            <span>Nośność: {activeCatalogHw.loadRating}</span>
+                          )}
+                          {activeCatalogHw.drillingPattern.length > 0 && (
+                            <span>Wiercenia CNC: {activeCatalogHw.drillingPattern.length} otw. (auto)</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Carpentry Timber Joinery Editor (3D CSG Half-Lap, Tenon, Mortise, Dovetail, Birdsmouth) */}
               <div className="space-y-2.5 border-t border-zinc-800/80 pt-3.5">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-semibold text-amber-200">
-                    Połączenia ciesielskie 3D (nakładka / czop / gniazdo)
+                    Połączenia ciesielskie 3D CSG (czop / gniazdo / jaskółczy)
                   </h3>
                   {(part.joinery?.length ?? 0) > 0 && (
                     <button
@@ -3619,10 +3770,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           {j.kind === 'half_lap'
                             ? 'Nakładka'
                             : j.kind === 'tenon'
-                              ? 'Czop'
+                              ? 'Czop 3D'
                               : j.kind === 'mortise'
-                                ? 'Gniazdo'
-                                : 'Jaskółczy ogon'}{' '}
+                                ? 'Gniazdo 3D'
+                                : j.kind === 'dovetail_tenon'
+                                  ? 'Czop jaskółczy'
+                                  : j.kind === 'birdsmouth'
+                                    ? 'Zacios krokwiowy'
+                                    : 'Gniazdo jaskółcze'}{' '}
                           ({j.end === 'start' ? 'pocz.' : 'koniec'} · {j.lengthMm}×{j.depthMm} mm)
                         </span>
                         <button
@@ -3646,9 +3801,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     {(
                       [
                         { id: 'half_lap', label: 'Nakładka' },
-                        { id: 'tenon', label: 'Czop' },
-                        { id: 'mortise', label: 'Gniazdo' },
-                        { id: 'dovetail_notch', label: 'Jaskółczy ogon' },
+                        { id: 'tenon', label: 'Czop 3D' },
+                        { id: 'mortise', label: 'Gniazdo 3D' },
+                        { id: 'dovetail_notch', label: 'Gniazdo jaskółcze' },
+                        { id: 'dovetail_tenon', label: 'Czop jaskółczy' },
+                        { id: 'birdsmouth', label: 'Zacios krokwiowy' },
                       ] as Array<{ id: CarpentryJoineryKind; label: string }>
                     ).map((jk) => (
                       <button
@@ -4026,6 +4183,21 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         </>
         )}
       </aside>
+      {onAddConstraints && onDeleteConstraint && matesModalOpen && (
+        <Suspense fallback={null}>
+          <ParametricMatesModal
+            open={matesModalOpen}
+            parts={allParts}
+            constraints={constraints}
+            initialTargetPartId={part?.id ?? null}
+            onAddConstraints={onAddConstraints}
+            onUpdateConstraint={onUpdateConstraint}
+            onDeleteConstraint={onDeleteConstraint}
+            onClose={() => setMatesModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </>
   );
-};
+});
+InspectorDrawer.displayName = 'InspectorDrawer';

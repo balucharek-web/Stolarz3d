@@ -473,7 +473,22 @@ function createSheetBuilder(
 }
 
 /**
- * 2D Guillotine Best-Short-Side-Fit placement with saw kerf allowance.
+ * Deterministic fast PRNG (Mulberry32) so multi-start Simulated Annealing layouts
+ * are 100% reproducible across renders with zero visual flicker.
+ */
+function createSeededRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * 2D Guillotine placement (Best-Short-Side-Fit or Best-Area-Fit) with saw kerf allowance
+ * and adaptive minimum remnant preservation.
  */
 function tryPlaceOnSheet(
   sheet: SheetBuilder,
@@ -481,7 +496,9 @@ function tryPlaceOnSheet(
   hMm: number,
   allowRotation: boolean,
   kerfMm: number,
-  splitRule: 'shorter_leftover' | 'longer_leftover' = 'shorter_leftover'
+  splitRule: 'shorter_leftover' | 'longer_leftover' = 'shorter_leftover',
+  fitRule: 'bssf' | 'baf' = 'bssf',
+  minRemnantMm = 15
 ): { rectIndex: number; rotated: boolean; placeW: number; placeH: number } | null {
   let bestScore = Infinity;
   let bestSecondary = Infinity;
@@ -503,12 +520,15 @@ function tryPlaceOnSheet(
         const leftoverV = fr.h - ori.h;
         const shortSide = Math.min(leftoverH, leftoverV);
         const longSide = Math.max(leftoverH, leftoverV);
+        const areaWaste = fr.w * fr.h - ori.w * ori.h;
+        const primary = fitRule === 'baf' ? areaWaste : shortSide;
+        const secondary = fitRule === 'baf' ? shortSide : longSide;
         if (
-          shortSide < bestScore ||
-          (shortSide === bestScore && longSide < bestSecondary)
+          primary < bestScore ||
+          (primary === bestScore && secondary < bestSecondary)
         ) {
-          bestScore = shortSide;
-          bestSecondary = longSide;
+          bestScore = primary;
+          bestSecondary = secondary;
           bestChoice = {
             rectIndex: i,
             rotated: ori.rotated,
@@ -531,7 +551,7 @@ function tryPlaceOnSheet(
 
   if (horizontalFirst) {
     // Horizontal cut first (wider bottom strip)
-    if (rightW > 15) {
+    if (rightW >= minRemnantMm) {
       sheet.freeRects.push({
         x: fr.x + bestChoice.placeW + kerfMm,
         y: fr.y,
@@ -539,7 +559,7 @@ function tryPlaceOnSheet(
         h: bestChoice.placeH,
       });
     }
-    if (bottomH > 15) {
+    if (bottomH >= minRemnantMm) {
       sheet.freeRects.push({
         x: fr.x,
         y: fr.y + bestChoice.placeH + kerfMm,
@@ -549,7 +569,7 @@ function tryPlaceOnSheet(
     }
   } else {
     // Vertical cut first (taller right strip)
-    if (bottomH > 15) {
+    if (bottomH >= minRemnantMm) {
       sheet.freeRects.push({
         x: fr.x,
         y: fr.y + bestChoice.placeH + kerfMm,
@@ -557,7 +577,7 @@ function tryPlaceOnSheet(
         h: bottomH,
       });
     }
-    if (rightW > 15) {
+    if (rightW >= minRemnantMm) {
       sheet.freeRects.push({
         x: fr.x + bestChoice.placeW + kerfMm,
         y: fr.y,
@@ -655,9 +675,19 @@ export function nestMaterialSheets(
     const usableW = Math.max(100, sheetW - trimXMm * 2);
     const usableH = Math.max(100, sheetH - trimYMm * 2);
 
+    // Adaptive remnant threshold: never discard a strip that could still hold the narrowest piece!
+    const minPieceDim = indexedItems.reduce(
+      (m, it) => Math.min(m, it.spec.sawLenMm, it.spec.sawWidMm),
+      Infinity
+    );
+    const adaptiveMinRemnantMm = Number.isFinite(minPieceDim)
+      ? Math.max(8, Math.min(15, minPieceDim - 1))
+      : 15;
+
     const runPackingStrategy = (
       ordered: typeof indexedItems,
-      splitRule: 'shorter_leftover' | 'longer_leftover'
+      splitRule: 'shorter_leftover' | 'longer_leftover',
+      fitRule: 'bssf' | 'baf' = 'bssf'
     ): ExtendedBuilder[] => {
       const builders: ExtendedBuilder[] = [];
       for (const off of matchingOffcuts) {
@@ -683,7 +713,16 @@ export function nestMaterialSheets(
         let placed = false;
         for (const builder of builders) {
           const frBefore = [...builder.freeRects];
-          const hit = tryPlaceOnSheet(builder, w, h, allowRotation, kerfMm, splitRule);
+          const hit = tryPlaceOnSheet(
+            builder,
+            w,
+            h,
+            allowRotation,
+            kerfMm,
+            splitRule,
+            fitRule,
+            adaptiveMinRemnantMm
+          );
           if (hit) {
             const placedRect = frBefore[hit.rectIndex];
             builder.placements.push({
@@ -708,7 +747,16 @@ export function nestMaterialSheets(
           fresh.boardH = sheetH;
           fresh.boardTrimMm = trimMm;
           const frBefore = [...fresh.freeRects];
-          const hit = tryPlaceOnSheet(fresh, w, h, allowRotation, kerfMm, splitRule);
+          const hit = tryPlaceOnSheet(
+            fresh,
+            w,
+            h,
+            allowRotation,
+            kerfMm,
+            splitRule,
+            fitRule,
+            adaptiveMinRemnantMm
+          );
           if (hit) {
             const placedRect = frBefore[hit.rectIndex];
             fresh.placements.push({
@@ -744,7 +792,7 @@ export function nestMaterialSheets(
       return builders.filter((b) => b.placements.length > 0);
     };
 
-    // Multi-heuristic portfolio: compare 3 sort criteria x 2 guillotine split axes and pick best layout
+    // Multi-heuristic portfolio: compare 4 sort criteria x 2 guillotine split axes x 2 fit scorers (16 starts)
     const orderings: Array<typeof indexedItems> = [
       [...indexedItems].sort((a, b) => {
         const maxA = Math.max(a.spec.sawLenMm, a.spec.sawWidMm);
@@ -763,40 +811,140 @@ export function nestMaterialSheets(
         if (perimDiff !== 0) return perimDiff;
         return b.spec.sawLenMm * b.spec.sawWidMm - a.spec.sawLenMm * a.spec.sawWidMm;
       }),
+      [...indexedItems].sort((a, b) => {
+        const minA = Math.min(a.spec.sawLenMm, a.spec.sawWidMm);
+        const minB = Math.min(b.spec.sawLenMm, b.spec.sawWidMm);
+        if (minB !== minA) return minB - minA;
+        return b.spec.sawLenMm * b.spec.sawWidMm - a.spec.sawLenMm * a.spec.sawWidMm;
+      }),
     ];
 
     const splitRules: Array<'shorter_leftover' | 'longer_leftover'> = [
       'shorter_leftover',
       'longer_leftover',
     ];
+    const fitRules: Array<'bssf' | 'baf'> = ['bssf', 'baf'];
+
+    const scoreLayout = (cand: ExtendedBuilder[]) => {
+      const freshCnt = cand.filter((b) => !b.isOffcut).length;
+      const totArea = cand.reduce((sum, b) => sum + b.boardW * b.boardH, 0);
+      const lastFresh = [...cand].reverse().find((b) => !b.isOffcut);
+      // Prefer layouts that leave the final fresh sheet as empty as possible (maximizes reusable offcut remnant!)
+      const lastOcc = lastFresh
+        ? lastFresh.placements.reduce((s, p) => s + p.wMm * p.hMm, 0)
+        : 0;
+      const usableSheetArea = Math.max(1, usableW * usableH);
+      return {
+        freshCnt,
+        totArea,
+        lastOcc,
+        energy: freshCnt * 1000 + (totArea / usableSheetArea) * 10 + lastOcc / usableSheetArea,
+      };
+    };
 
     let activeBuilders: ExtendedBuilder[] = [];
-    let bestFresh = Infinity;
-    let bestTotalArea = Infinity;
-    let bestLastSheetOccupancy = Infinity;
+    let bestOrder = orderings[0];
+    let bestSplit: 'shorter_leftover' | 'longer_leftover' = 'shorter_leftover';
+    let bestFit: 'bssf' | 'baf' = 'bssf';
+    let bestScore = {
+      freshCnt: Infinity,
+      totArea: Infinity,
+      lastOcc: Infinity,
+      energy: Infinity,
+    };
+
+    const isScoreBetter = (
+      a: ReturnType<typeof scoreLayout>,
+      b: ReturnType<typeof scoreLayout>
+    ) =>
+      a.freshCnt < b.freshCnt ||
+      (a.freshCnt === b.freshCnt && a.totArea < b.totArea - 1) ||
+      (a.freshCnt === b.freshCnt &&
+        Math.abs(a.totArea - b.totArea) <= 1 &&
+        a.lastOcc < b.lastOcc);
 
     for (const ordered of orderings) {
       for (const splitRule of splitRules) {
-        const cand = runPackingStrategy(ordered, splitRule);
-        const freshCnt = cand.filter((b) => !b.isOffcut).length;
-        const totArea = cand.reduce((sum, b) => sum + b.boardW * b.boardH, 0);
-        const lastFresh = [...cand].reverse().find((b) => !b.isOffcut);
-        // Prefer layouts that leave the final fresh sheet as empty as possible (maximizes reusable offcut remnant!)
-        const lastOcc = lastFresh
-          ? lastFresh.placements.reduce((s, p) => s + p.wMm * p.hMm, 0)
-          : 0;
-        const isBetter =
-          freshCnt < bestFresh ||
-          (freshCnt === bestFresh && totArea < bestTotalArea - 1) ||
-          (freshCnt === bestFresh &&
-            Math.abs(totArea - bestTotalArea) <= 1 &&
-            lastOcc < bestLastSheetOccupancy);
-        if (isBetter) {
-          bestFresh = freshCnt;
-          bestTotalArea = totArea;
-          bestLastSheetOccupancy = lastOcc;
-          activeBuilders = cand;
+        for (const fitRule of fitRules) {
+          const cand = runPackingStrategy(ordered, splitRule, fitRule);
+          const sc = scoreLayout(cand);
+          if (isScoreBetter(sc, bestScore)) {
+            bestScore = sc;
+            activeBuilders = cand;
+            bestOrder = ordered;
+            bestSplit = splitRule;
+            bestFit = fitRule;
+          }
         }
+      }
+    }
+
+    // Deterministic Simulated Annealing metaheuristic over part orderings & guillotine rules
+    // (explores non-monotonic orderings to eliminate wasted sheets & maximize final remnant area)
+    const totalNeededArea = indexedItems.reduce(
+      (s, it) => s + it.spec.sawLenMm * it.spec.sawWidMm,
+      0
+    );
+    const areaLowerBoundSheets = Math.max(1, Math.ceil(totalNeededArea / Math.max(1, usableW * usableH)));
+    if (indexedItems.length >= 4 && indexedItems.length <= 120) {
+      let seed = 2166136261;
+      for (const it of indexedItems) {
+        seed = Math.imul(seed ^ it.spec.sawLenMm, 16777619);
+        seed = Math.imul(seed ^ it.spec.sawWidMm, 16777619);
+      }
+      const rand = createSeededRng(seed);
+      const saIterations = bestScore.freshCnt > areaLowerBoundSheets ? 90 : 35;
+
+      let curOrder = [...bestOrder];
+      let curSplit = bestSplit;
+      let curFit = bestFit;
+      let curEnergy = bestScore.energy;
+      let temp = 12.0;
+
+      for (let step = 0; step < saIterations; step++) {
+        const nextOrder = [...curOrder];
+        let nextSplit = curSplit;
+        let nextFit = curFit;
+        const moveRoll = rand();
+
+        if (moveRoll < 0.55) {
+          // Swap two distinct parts
+          const i = Math.floor(rand() * nextOrder.length);
+          const j = Math.floor(rand() * nextOrder.length);
+          if (i !== j) {
+            const tmp = nextOrder[i];
+            nextOrder[i] = nextOrder[j];
+            nextOrder[j] = tmp;
+          }
+        } else if (moveRoll < 0.85) {
+          // Relocate a part to a new rank
+          const from = Math.floor(rand() * nextOrder.length);
+          const to = Math.floor(rand() * nextOrder.length);
+          if (from !== to) {
+            const [moved] = nextOrder.splice(from, 1);
+            nextOrder.splice(to, 0, moved);
+          }
+        } else if (moveRoll < 0.93) {
+          nextSplit = nextSplit === 'shorter_leftover' ? 'longer_leftover' : 'shorter_leftover';
+        } else {
+          nextFit = nextFit === 'bssf' ? 'baf' : 'bssf';
+        }
+
+        const cand = runPackingStrategy(nextOrder, nextSplit, nextFit);
+        const sc = scoreLayout(cand);
+        const deltaE = sc.energy - curEnergy;
+
+        if (deltaE < 0 || rand() < Math.exp(-deltaE / Math.max(0.05, temp))) {
+          curOrder = nextOrder;
+          curSplit = nextSplit;
+          curFit = nextFit;
+          curEnergy = sc.energy;
+          if (isScoreBetter(sc, bestScore)) {
+            bestScore = sc;
+            activeBuilders = cand;
+          }
+        }
+        temp *= 0.94;
       }
     }
 
@@ -875,9 +1023,131 @@ export function nestMaterialSheets(
 }
 
 /**
- * 1D Linear Bar Cutting Optimization (Best-Fit-Decreasing) for steel profiles,
- * aluminum tracks, and wooden battens (`kind === 'profile'`).
- * Groups by material + cross-section (e.g. 40×40 mm) onto standard stock lengths (6000 mm / 3000 mm).
+ * Exact 1D Cutting-Stock Branch-and-Bound solver with Martello–Toth duplicate-bin
+ * symmetry breaking and exact continuous lower bound:
+ *   L0 = ceil( sum(l_i + kerf) / (usableLen + kerf) )
+ * Outperforms Best-Fit-Decreasing (11/9 OPT worst case) and proves global optimality
+ * in milliseconds for typical carpentry/steel bar lists (<= 80 pieces).
+ */
+export function solveExact1DCuttingStock(
+  lengthsMm: number[],
+  usableLenMm: number,
+  kerfMm: number,
+  maxNodes = 30_000
+): { bins: number[][]; lowerBound: number; optimal: boolean } {
+  const n = lengthsMm.length;
+  if (n === 0) return { bins: [], lowerBound: 0, optimal: true };
+
+  // Sort piece indices descending by length
+  const order = lengthsMm
+    .map((len, idx) => ({ len, idx }))
+    .sort((a, b) => b.len - a.len);
+
+  const capWithKerf = usableLenMm + kerfMm;
+  const itemWeights = order.map((o) => o.len + kerfMm);
+
+  // Suffix sums for fast O(1) dynamic lower-bound pruning
+  const suffixSum = new Array<number>(n + 1).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    suffixSum[i] = suffixSum[i + 1] + itemWeights[i];
+  }
+  const lowerBound = Math.max(1, Math.ceil(suffixSum[0] / capWithKerf));
+
+  // Initial BFD upper bound (guaranteed valid starting solution)
+  const bfdRem: number[] = [];
+  const bfdBins: number[][] = [];
+  for (let i = 0; i < n; i++) {
+    const w = itemWeights[i];
+    let bestIdx = -1;
+    let bestLeft = Infinity;
+    for (let b = 0; b < bfdRem.length; b++) {
+      if (w <= bfdRem[b] && bfdRem[b] - w < bestLeft) {
+        bestLeft = bfdRem[b] - w;
+        bestIdx = b;
+      }
+    }
+    if (bestIdx >= 0) {
+      bfdRem[bestIdx] -= w;
+      bfdBins[bestIdx].push(order[i].idx);
+    } else {
+      bfdRem.push(capWithKerf - w);
+      bfdBins.push([order[i].idx]);
+    }
+  }
+
+  let bestBins: number[][] = bfdBins;
+  let bestCount = bfdBins.length;
+  if (bestCount <= lowerBound || n > 80) {
+    return { bins: bestBins, lowerBound, optimal: bestCount <= lowerBound };
+  }
+
+  let nodesVisited = 0;
+  let solvedOptimal = false;
+  const curRem: number[] = [];
+  const curBins: number[][] = [];
+
+  const dfs = (itemPos: number, totalFree: number) => {
+    if (solvedOptimal || nodesVisited >= maxNodes) return;
+    nodesVisited++;
+
+    if (itemPos === n) {
+      if (curBins.length < bestCount) {
+        bestCount = curBins.length;
+        bestBins = curBins.map((b) => [...b]);
+        if (bestCount <= lowerBound) {
+          solvedOptimal = true;
+        }
+      }
+      return;
+    }
+
+    // Dynamic continuous lower-bound prune
+    const remNeed = suffixSum[itemPos];
+    const extraNeeded = Math.max(0, remNeed - totalFree);
+    const minPossibleBins = curBins.length + Math.ceil(extraNeeded / capWithKerf);
+    if (minPossibleBins >= bestCount) return;
+
+    const w = itemWeights[itemPos];
+    const origIdx = order[itemPos].idx;
+
+    // Try placing into existing open bins with Martello–Toth duplicate-capacity symmetry breaking
+    const triedRem = new Set<number>();
+    for (let b = 0; b < curBins.length; b++) {
+      const rem = curRem[b];
+      if (w <= rem && !triedRem.has(rem)) {
+        triedRem.add(rem);
+        curRem[b] = rem - w;
+        curBins[b].push(origIdx);
+        dfs(itemPos + 1, totalFree - w);
+        curBins[b].pop();
+        curRem[b] = rem;
+        if (solvedOptimal || nodesVisited >= maxNodes) return;
+      }
+    }
+
+    // Open a new bin only if it can still beat bestCount
+    if (curBins.length + 1 < bestCount) {
+      curRem.push(capWithKerf - w);
+      curBins.push([origIdx]);
+      dfs(itemPos + 1, totalFree + (capWithKerf - w));
+      curBins.pop();
+      curRem.pop();
+    }
+  };
+
+  dfs(0, 0);
+
+  return {
+    bins: bestBins,
+    lowerBound,
+    optimal: solvedOptimal || nodesVisited < maxNodes,
+  };
+}
+
+/**
+ * 1D Linear Bar Cutting Optimization (Exact Branch-and-Bound + Best-Fit-Decreasing + Bevel Nesting)
+ * for steel profiles, aluminum tracks, and wooden beams (`kind === 'profile'`).
+ * Groups by material + cross-section (e.g. 40×40 mm) onto standard stock lengths (3/4/5/6 m).
  */
 export function nestLinearProfiles(
   parts: FurniturePart[],
@@ -973,15 +1243,6 @@ export function nestLinearProfiles(
 
     const usableLen = Math.max(200, stockLengthMm - endTrimMm * 2);
 
-    // Sort longest pieces first for Best-Fit-Decreasing 1D bin packing
-    const sorted = [...g.items].sort((a, b) => b.lengthMm - a.lengthMm);
-
-    const openBars: Array<{
-      cursorMm: number;
-      remainingMm: number;
-      cuts: LinearCutPlacement[];
-    }> = [];
-
     const computeBevelOverlapMm = (
       prevEndDeg: number | undefined,
       nextStartDeg: number | undefined,
@@ -997,14 +1258,22 @@ export function nestLinearProfiles(
       return Math.max(0, Math.min(triangleOverlap, Math.round(pieceLenMm * 0.25)));
     };
 
+    // 1. Run BFD with bevel-nesting (handles bevel overlaps & oversized pieces seamlessly)
+    const sorted = [...g.items].sort((a, b) => b.lengthMm - a.lengthMm);
+    const bfdBars: Array<{
+      cursorMm: number;
+      remainingMm: number;
+      cuts: LinearCutPlacement[];
+    }> = [];
+
     for (const piece of sorted) {
       const needMm = piece.lengthMm;
       let bestBarIdx = -1;
       let bestLeftover = Infinity;
       let bestBevelSaved = 0;
 
-      for (let i = 0; i < openBars.length; i++) {
-        const bar = openBars[i];
+      for (let i = 0; i < bfdBars.length; i++) {
+        const bar = bfdBars[i];
         const extraKerf = bar.cuts.length > 0 ? kerfMm : 0;
         const prevCut = bar.cuts.length > 0 ? bar.cuts[bar.cuts.length - 1] : undefined;
         const bevelSaved = prevCut
@@ -1022,7 +1291,7 @@ export function nestLinearProfiles(
       }
 
       if (bestBarIdx >= 0) {
-        const bar = openBars[bestBarIdx];
+        const bar = bfdBars[bestBarIdx];
         const advanceKerf = bar.cuts.length > 0 ? kerfMm : 0;
         const startMm = Math.max(endTrimMm, bar.cursorMm + advanceKerf - bestBevelSaved);
         bar.cuts.push({
@@ -1039,7 +1308,7 @@ export function nestLinearProfiles(
         bar.remainingMm = Math.max(0, stockLengthMm - endTrimMm - bar.cursorMm);
       } else {
         const oversized = needMm > usableLen;
-        openBars.push({
+        bfdBars.push({
           cursorMm: endTrimMm + Math.min(needMm, usableLen),
           remainingMm: Math.max(0, usableLen - needMm),
           cuts: [
@@ -1058,6 +1327,72 @@ export function nestLinearProfiles(
             },
           ],
         });
+      }
+    }
+
+    // 2. Run Exact Branch-and-Bound Cutting Stock on all fitting pieces and adopt if it saves bars!
+    const fittingItems = sorted.filter((it) => it.lengthMm <= usableLen);
+    const oversizedItems = sorted.filter((it) => it.lengthMm > usableLen);
+    let openBars = bfdBars;
+
+    if (fittingItems.length >= 2 && fittingItems.length <= 80) {
+      const exactSol = solveExact1DCuttingStock(
+        fittingItems.map((it) => it.lengthMm),
+        usableLen,
+        kerfMm
+      );
+      const exactTotalBars = exactSol.bins.length + oversizedItems.length;
+      if (exactTotalBars < bfdBars.length) {
+        const rebuilt: typeof bfdBars = [];
+        for (const binIdxs of exactSol.bins) {
+          let cursorMm = endTrimMm;
+          const cuts: LinearCutPlacement[] = [];
+          for (const idx of binIdxs) {
+            const piece = fittingItems[idx];
+            const prevCut = cuts.length > 0 ? cuts[cuts.length - 1] : undefined;
+            const bevelSaved = prevCut
+              ? computeBevelOverlapMm(prevCut.beamCutEndDeg, piece.beamCutStartDeg, piece.lengthMm)
+              : 0;
+            const advanceKerf = cuts.length > 0 ? kerfMm : 0;
+            const startMm = Math.max(endTrimMm, cursorMm + advanceKerf - bevelSaved);
+            cuts.push({
+              partId: piece.partId,
+              partName: piece.partName,
+              labelIndex: piece.labelIndex,
+              startMm,
+              lengthMm: piece.lengthMm,
+              beamCutStartDeg: piece.beamCutStartDeg,
+              beamCutEndDeg: piece.beamCutEndDeg,
+              bevelSavedMm: bevelSaved > 0 ? bevelSaved : undefined,
+            });
+            cursorMm = startMm + piece.lengthMm;
+          }
+          rebuilt.push({
+            cursorMm,
+            remainingMm: Math.max(0, stockLengthMm - endTrimMm - cursorMm),
+            cuts,
+          });
+        }
+        for (const piece of oversizedItems) {
+          rebuilt.push({
+            cursorMm: endTrimMm + usableLen,
+            remainingMm: 0,
+            cuts: [
+              {
+                partId: piece.partId,
+                partName: piece.partName,
+                labelIndex: piece.labelIndex,
+                startMm: endTrimMm,
+                lengthMm: piece.lengthMm,
+                oversized: true,
+                beamCutStartDeg: piece.beamCutStartDeg,
+                beamCutEndDeg: piece.beamCutEndDeg,
+                spliceNote: `Długość ${piece.lengthMm} mm > sztanga ${stockLengthMm} mm: połącz na nakładkę skośną nad podporą lub zamów dłużycę KVH/BSH.`,
+              },
+            ],
+          });
+        }
+        openBars = rebuilt;
       }
     }
 

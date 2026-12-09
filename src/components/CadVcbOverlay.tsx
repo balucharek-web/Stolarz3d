@@ -81,7 +81,7 @@ export function parseVcbInput(raw: string):
   return null;
 }
 
-export const CadVcbOverlay: React.FC<CadVcbOverlayProps> = ({
+export const CadVcbOverlay: React.FC<CadVcbOverlayProps> = React.memo(({
   buffer,
   lastAction,
   activeTool,
@@ -170,4 +170,5 @@ export const CadVcbOverlay: React.FC<CadVcbOverlayProps> = ({
       )}
     </div>
   );
-};
+});
+CadVcbOverlay.displayName = 'CadVcbOverlay';

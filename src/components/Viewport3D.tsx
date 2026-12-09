@@ -1338,7 +1338,8 @@ const LIGHTING_CONFIGS: Record<
   },
 };
 
-export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
+export const Viewport3D = React.memo(
+  forwardRef<Viewport3DHandle, Viewport3DProps>(
   function Viewport3D(props, ref) {
     const mountRef = useRef<HTMLDivElement | null>(null);
     const measureOverlayRef = useRef<HTMLDivElement | null>(null);
@@ -6924,4 +6925,6 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       </div>
     );
   }
+)
 );
+Viewport3D.displayName = 'Viewport3D';
